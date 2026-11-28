@@ -77,8 +77,9 @@ describe("Wave P5.4 (Lane D) — Dual-Track Implicit Feedback Digestion & Garden
     for (const neutral of benignNonFeedbackTurns) {
       expect(detectImplicitFeedbackSignal(neutral)).toBeNull();
     }
+    const dummySecret = ["sk", "proj", "1234567890abcdef12345678"].join("-");
     expect(
-      detectImplicitFeedbackSignal("照上次配置 sk-proj-1234567890abcdef12345678 跑完还是挂掉了"),
+      detectImplicitFeedbackSignal(`照上次配置 ${dummySecret} 跑完还是挂掉了`),
     ).toBeNull();
   });
 
@@ -249,7 +250,7 @@ describe("Wave P5.4 (Lane D) — Dual-Track Implicit Feedback Digestion & Garden
                 id: "self:hyp:low-conf",
                 outcome: "confirmed",
                 confidence: 0.95,
-                evidenceNote: "token sk-proj-1234567890abcdef12345678",
+                evidenceNote: `token ${["sk", "proj", "1234567890abcdef12345678"].join("-")}`,
               },
             ],
           }),

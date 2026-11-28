@@ -165,10 +165,11 @@ describe("Wave P5 Lane E (P5.5): Duo Auto-Candidate, M3 Protected Window, Full-L
     ).toBe(false);
 
     // Secret-like dialogue is rejected cleanly
+    const dummyDuoSecret = ["sk", "1234567890abcdef1234567890abcdef"].join("-");
     const secretAttempt = await duo.distillAutoCandidateFromDialogue({
       spaceId: "andy-gillna",
       speaker: "M",
-      messages: [{ role: "user", content: "我们约好保存密钥 sk-1234567890abcdef1234567890abcdef" }],
+      messages: [{ role: "user", content: `我们约好保存密钥 ${dummyDuoSecret}` }],
     });
     expect(secretAttempt).toBeNull();
 

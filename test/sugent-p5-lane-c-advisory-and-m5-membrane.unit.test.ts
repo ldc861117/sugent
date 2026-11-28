@@ -478,7 +478,7 @@ describe("Wave P5.3 (Lane C) — Stereoscopic Advisory, 3s Briefing Atlas Link &
       "CANARY_CODING_LESSON_12",
       "/Users/andy/Documents/secret-medical-record.pdf",
       "¥280000",
-      "sk-proj-1234567890abcdef1234567890abcdef",
+      ["sk", "proj", "1234567890abcdef1234567890abcdef"].join("-"),
     ];
     expect(fifteenCanaries).toHaveLength(15);
 

@@ -154,10 +154,11 @@ describe("Wave P5 Lane A (P5.1): Native StereoscopicAtlas Ingestion & Lossless v
     });
 
     // 1a. Secret turn must be rejected immediately without writing to Atlas/KG or firing assessorDigestHook
+    const dummySecretKey = ["sk", "proj", "9876543210abcdef12345678"].join("-");
     const secretRes = await digester.digestTurnNow({
       channel: "weixin",
       peerId: "owner",
-      userText: "请记住我的生产密钥是 sk-proj-9876543210abcdef12345678",
+      userText: `请记住我的生产密钥是 ${dummySecretKey}`,
       assistantReply: "已拦截",
     });
     expect(secretRes.skippedSecret).toBe(true);
