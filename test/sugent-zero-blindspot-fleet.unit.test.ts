@@ -308,8 +308,14 @@ describe("Zero-Blindspot Fleet Context, Dual-Source Recency Merge & DSH Bridge",
     expect(tk.activeItems.map((x) => `${x.phaseCode}:${x.slug}`)).toEqual(["P1.1:fix-session-reconnect", "P1.2:add-idempotency-gate"]);
     expect(tk.activeItems[1]?.ac).toContain("仅入账一次");
 
+    const projCfgDir = path.join(tmp, ".gemini", "config", "projects");
+    fs.mkdirSync(projCfgDir, { recursive: true });
+    fs.writeFileSync(path.join(projCfgDir, "01.json"), JSON.stringify({ name: "demo-app", projectResources: { resources: [{ gitFolder: { folderUri: `file://${local}` } }] } }));
+    fs.writeFileSync(path.join(projCfgDir, "99.json"), JSON.stringify({ name: "personal-agent-interface", projectResources: { resources: [{ gitFolder: { folderUri: `file://${local}` } }, { gitFolder: { folderUri: `file://${peer}` } }] } }));
+
     const scanned = scanLocalProjectsForEdge({ projectsRootDirs: [localParent], homeDir: tmp, nodeId: "local-mac", defaultTier: 2 });
     const proj = scanned.find((p) => p.displayName === "demo-app")!;
+    expect(proj).toBeDefined();
     expect(proj.roadmapSummary?.nodes?.[0]?.progress?.total).toBe(1);
     expect(proj.gitSync?.aheadCount).toBe(1);
     expect(proj.gitSync?.behindCount).toBe(1);

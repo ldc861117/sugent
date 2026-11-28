@@ -1111,11 +1111,25 @@ function uriToNormalizedFsPath(rawUri: string): string {
   return fsPath ? path.resolve(fsPath) : "";
 }
 
+function projectNameRank(candidate: string, folderPath: string, isMultiFolder: boolean, isAux: boolean): [number, number, number, number] {
+  const base = path.basename(folderPath).toLowerCase();
+  const candLow = candidate.toLowerCase();
+  return [isMultiFolder ? 1 : 0, candLow === base ? 0 : 1, isAux ? 1 : 0, candidate.length];
+}
+
+function isBetterProjectRank(a: [number, number, number, number], b: [number, number, number, number]): boolean {
+  for (let i = 0; i < 4; i += 1) {
+    if (a[i]! !== b[i]!) return a[i]! < b[i]!;
+  }
+  return false;
+}
+
 function loadKanbanHomeMetadata(homeDir: string): {
   registeredNames: Map<string, string>;
   sidecarsByFolder: Map<string, { hasSidecar: boolean; hasError: boolean }>;
 } {
   const registeredNames = new Map<string, string>();
+  const registeredRanks = new Map<string, [number, number, number, number]>();
   const sidecarsByFolder = new Map<string, { hasSidecar: boolean; hasError: boolean }>();
   const dotGem = "." + "ge" + "mini";
   const projCfgDir = path.join(homeDir, dotGem, "config", "projects");
@@ -1131,7 +1145,9 @@ function loadKanbanHomeMetadata(homeDir: string): {
           };
           const name = typeof obj.name === "string" ? obj.name.trim() : "";
           const isAux = Boolean(obj.sidecar) || /-(?:review|sidecar|cron|daily|timer)$/i.test(name);
-          for (const res of obj.projectResources?.resources ?? []) {
+          const resources = obj.projectResources?.resources ?? [];
+          const isMulti = resources.length > 1;
+          for (const res of resources) {
             const rawUri =
               typeof res.gitFolder?.folderUri === "string"
                 ? res.gitFolder.folderUri
@@ -1141,8 +1157,11 @@ function loadKanbanHomeMetadata(homeDir: string): {
             const resolved = uriToNormalizedFsPath(rawUri);
             if (!resolved) continue;
             const candidateName = name || path.basename(resolved);
-            if (!registeredNames.has(resolved) || !isAux) {
+            const candRank = projectNameRank(candidateName, resolved, isMulti, isAux);
+            const prevRank = registeredRanks.get(resolved);
+            if (!prevRank || isBetterProjectRank(candRank, prevRank)) {
               registeredNames.set(resolved, candidateName);
+              registeredRanks.set(resolved, candRank);
             }
           }
         } catch {
