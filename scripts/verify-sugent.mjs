@@ -195,6 +195,8 @@ import {
   validatePackPolicyTightening,
   parseAndValidateDomainPackJson,
   executeRigidMembraneOperator,
+  executeEnvelopedWebSearchBrief,
+  STEWARD_LLM_TOOLS,
 } from "../dist/src/sugent/index.js";
 import { normalizeSettings } from "../dist/src/agent/settings.js";
 import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/weixin/channel.js";
@@ -2791,8 +2793,134 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
   }
 }
 
+// ---------------------------------------------------------------------------
+// 42. Wave P9.2 安全信封 search_web_brief、单槽 BDI 内生自驱、7天轻探引子与 3 行单选卡闭环契约
+// ---------------------------------------------------------------------------
+{
+  const s42Dir = fs.mkdtempSync(path.join(os.tmpdir(), "verify-sugent-s42-"));
+  try {
+    assert.equal(STEWARD_LLM_TOOLS.some((t) => t.function.name === "search_web_brief"), true);
+
+    const sealDir42 = path.join(s42Dir, "seal");
+    const blockedSecretSearch = await executeEnvelopedWebSearchBrief({
+      query: ["sk", "live", "1234567890abcdef123456"].join("-"),
+      callerDomain: "owner_private",
+      sealWorkspaceDir: sealDir42,
+    });
+    assert.equal(blockedSecretSearch.ok, false);
+    assert.equal(blockedSecretSearch.errorCode, "SEARCH_QUERY_SECRET_BLOCKED");
+
+    const okSearch = await executeEnvelopedWebSearchBrief({
+      query: "eBPF ringbuf observability",
+      callerDomain: "owner_private",
+      sealWorkspaceDir: sealDir42,
+      searchPort: {
+        async search() {
+          return {
+            backend: "exa",
+            sources: [{ url: "https://ebpf.io", title: "eBPF Docs", snippet: "Zero-copy kernel telemetry" }],
+          };
+        },
+      },
+    });
+    assert.equal(okSearch.ok, true);
+    assert.equal(
+      (fs.statSync(path.join(sealDir42, okSearch.sealedContextPath)).mode & 0o777) === 0o400,
+      true,
+    );
+
+    let nowMs42 = Date.parse("2026-11-29T15:00:00.000Z");
+    const cards42 = [];
+    const host42 = new SugentStewardHostService({
+      dataDir: s42Dir,
+      homeDir: s42Dir,
+      knowledgeGraph: new SugentKnowledgeGraph(":memory:"),
+      localBudgets: new LocalBudgetLedger(s42Dir),
+      webSearch: {
+        async search(q) {
+          return {
+            backend: "exa",
+            sources: [{ url: "https://ebpf.io", title: `${q} 概览`, snippet: "亚微秒级零拷贝采集" }],
+          };
+        },
+      },
+      notifyOwner: (txt) => {
+        cards42.push(txt);
+        return true;
+      },
+      getGatewayConfig: () => ({
+        mode: "external",
+        baseUrl: "https://mock-llm.local/v1",
+        apiKey: "tok-mock",
+        unlockSubscriptions: false,
+        privacyMasking: false,
+        routing: { assessor: "m", executor: "m", computerUse: "m", steward: "m" },
+      }),
+      nowIso: () => new Date(nowMs42).toISOString(),
+    });
+
+    // Zero quota-stuffer on empty state
+    const emptyTick42 = await host42.runAutonomousIdleTick();
+    assert.equal(emptyTick42.executed, false);
+    assert.equal(emptyTick42.skippedReason, "NO_ACTIONABLE_INTENTION");
+
+    // Curiosity whisper + <=5 morning digest cap + 深挖 upgrade
+    host42.autonomousLoop.ingestTurnForCuriosity({
+      userText: "有空了解一下 eBPF 零拷贝观测机制",
+      nowIso: new Date(nowMs42).toISOString(),
+    });
+    const wTick42 = await host42.runAutonomousIdleTick({ forceIgnoreIdleGrace: true });
+    assert.equal(wTick42.kind, "curiosity_micro_whisper_ready");
+    assert.equal(host42.atlas.allNodes().some((n) => n.id.startsWith("curiosity:deepdive:")), false);
+
+    for (let i = 1; i <= 6; i++) {
+      host42.mutateCommitment({
+        action: "upsert",
+        partition: "work_project",
+        direction: "expiring",
+        summary: `到期事项 #${i}`,
+        counterpartyOrRef: "系统",
+        dueAt: new Date(nowMs42 + i * 3600_000).toISOString(),
+      });
+    }
+    host42.setQuietHours(true);
+    host42.scanCadence({ quietHoursActive: true });
+    host42.setQuietHours(false);
+    const md42 = host42.drainMorning({ nextDateKey: "2026-11-30" });
+    assert.equal(md42.emitNow.length <= 5, true);
+    assert.equal(md42.emitNow[md42.emitNow.length - 1]?.kind, "curiosity_whisper");
+
+    const dd42 = await host42.converse({ text: "深挖", callerDomain: "owner_private", channel: "weixin" });
+    assert.equal(dd42.intent, "curiosity_deep_dive");
+    assert.equal(host42.atlas.allNodes().some((n) => n.id.startsWith("curiosity:deepdive:")), true);
+
+    // 2x gate failure circuit breaker -> 3-line card -> reply 3 halts & cools down 7 days
+    host42.autonomousLoop.reportExecutionFeedback({
+      projectKey: "repo:owner/svc42",
+      taskTitle: "重构导出器",
+      gatePassed: false,
+      nowIso: new Date(nowMs42).toISOString(),
+    });
+    const cb42 = host42.autonomousLoop.reportExecutionFeedback({
+      projectKey: "repo:owner/svc42",
+      taskTitle: "重构导出器",
+      gatePassed: false,
+      nowIso: new Date(nowMs42 + 1000).toISOString(),
+    });
+    assert.equal(cb42.circuitBroken, true);
+    assert.equal(cards42[cards42.length - 1].split("\n").length, 3);
+    const esc42 = await host42.converse({ text: "3", callerDomain: "owner_private", channel: "weixin" });
+    assert.equal(esc42.intent, "autonomous_escalation_reply");
+    assert.equal(host42.getWorkbench("owner_private").autonomousInitiative.activeCooldownTopics.length >= 1, true);
+
+    host42.dispose();
+  } finally {
+    fs.rmSync(s42Dir, { recursive: true, force: true });
+  }
+}
+
 console.log(
-  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包)",
+  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包 / Wave P9.2 安全信封轻量直搜、单槽 BDI 三速内生自驱、7天轻探引子与 3 行单选卡闭环)",
 );
 
 

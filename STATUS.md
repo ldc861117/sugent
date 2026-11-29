@@ -3,31 +3,31 @@ status_version: 1
 project: sugent
 review_state: pending_review
 updated_by: agent@remote-devbox
-updated_at: "2026-11-29T20:38:00+08:00"
+updated_at: "2026-11-29T21:25:00+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
 
 ## 阶段目标
 
-Wave P9.1 含跨年原话合龙，待启 P9.2
+Wave P9.2 三速自驱已合龙，推进 P9.3
 
 ## 最近完成
 
-- 补齐 `Wave P9.1` 针对 11.7 万轮跨年 Takeout 原话层的 3 项关键死角并合龙：将 `steward-web-turns.jsonl` 以 `4 MB` 分块流式单事务幂等迁入 `atlas.db` 的 `transcript_turns` + `transcript_turns_fts` 双语倒排索引（彻底移除 `webTurnsCache` 常驻数组，释放 `200+ MB` Node 堆至 `0 MB`，原文件置 `.migrated.bak` `0o400` 留底 14 天）；在 [`chat-transcript-recall.ts`](./src/sugent/chat-transcript-recall.ts) 与 [`gemini-connected-mcp.ts`](./src/sugent/gemini-connected-mcp.ts) 解除关键词检索的 3 天默认窗与 365 天上限截断，并在 [`steward-llm-agent.ts`](./src/sugent/steward-llm-agent.ts) `recall_chat_history` 补入 `"gemini_app"` 渠道枚举；在 [`stereoscopic-atlas.ts`](./src/sugent/stereoscopic-atlas.ts) 落地幂等 `backfillNeverDecayNodes()` 自动回填早于 `P9.0c` 落盘的存量 `gemini:takeout:*` 节点 `decay_policy = 'never'`。
-- 完成并合龙 `Wave P9.1` 微内核净减法收口与本地声明式领域包（`53d98da`，[`test/sugent-p9-1-microkernel-and-packs.unit.test.ts`](./test/sugent-p9-1-microkernel-and-packs.unit.test.ts) 与 `verify:sugent` 第 41 节全绿）：6 份活跃 JSON 单事务迁入 `atlas.db`、清零 17 处全量轮询与双写、增量 `atlas_sync_changelog` E2EE、零 I/O [`policy-and-preflight-kernel.ts`](./src/sugent/policy-and-preflight-kernel.ts)、防顺杆爬 `Promotable` 状态机、园丁受控睡眠提炼与 4 个 `<= 8KB` 本地声明式领域包。
-- 完成并合龙 `Wave P9.0` 安全止血、云端直发续跑焊死与 `atlas.db` 衰减/内存急诊（`2d9c3ef`）。
+- 完成并合龙 `Wave P9.2` 三速内生自驱与「轻探引子制」闭环（[`test/sugent-p9-2-autonomous-initiative.unit.test.ts`](./test/sugent-p9-2-autonomous-initiative.unit.test.ts) 与 `verify:sugent` 第 42 节全绿）：在 [`steward-llm-agent.ts`](./src/sugent/steward-llm-agent.ts) 挂载 `0o400` 安全信封包裹的只读 `search_web_brief`；新增 [`autonomous-initiative-loop.ts`](./src/sugent/autonomous-initiative-loop.ts) 落地单槽 BDI 空闲自驱（零比例凑单器，状态落 `atlas.db` 零新 JSON，主理人活跃抢占 + `rel-duo` 护窗让路 + `$0.60/天` 独立预算）、私域防外泄的 72h 承诺前 80% 资料齐套、`confirmed + AC + 本地零脏改动` 门控的 `sugent/auto-*` 云端预跑 vs 3 行请缨卡、晨报硬限 `<= 5` 条的 7 天自毁好奇引子（「深挖」升格入图）以及门禁连败 2 次 3 行微信 `1/2/3` 熔断与 `Promotable` 后验回流。
+- 补齐 `Wave P9.1` 针对 11.7 万轮跨年 Takeout 原话层的 3 项关键死角并合龙（`d65d406`）：`steward-web-turns.jsonl` `4 MB` 流式迁入 `atlas.db` `transcript_turns_fts` 释放 `200+ MB` 常驻堆，解除跨年检索 3 天/365 天截断并补入 `gemini_app` 枚举，幂等回填存量 `gemini:takeout:*` 节点 `decay_policy = 'never'`。
+- 完成并合龙 `Wave P9.0`（`2d9c3ef`）与 `Wave P9.1`（`53d98da`）微内核净减法收口与本地声明式领域包。
 
 ## 在途
 
+- [AI] 实施 `Wave P9.3` 评测真实性四盲区修复与 `#/steward` `EffectiveProactiveShare` 只读遥测验收
 - [观察窗·2026-12-02] 备用机助理微信号 5–7 天移动流量日常养号静默期（关联 P3.6）
 
 ## 下一步
 
-1. [我] 待 Watchtower 自动滚更 `sugent-gce-hub` 后，确认 GCE 存量 11.7 万轮 `steward-web-turns.jsonl` 已无感迁入 `atlas.db` FTS5 且存量 `gemini:takeout:*` 已自动回填 `decay_policy = 'never'`
-2. [AI] 启动 `Wave P9.2`（在 `StewardLlmAgent` 挂载安全信封包裹的 `search_web_brief`，落地单槽 BDI `autonomous-initiative-loop.ts` `S/M/L` 三速内生自驱与 7 天 TTL 轻探引子制，以及遇阻/分叉 3 行微信单选卡闭环）
+1. [AI] 完成 `Wave P9.3`（Suite E 10 条对抗提示真实入模验证 4 膜算子 `0.0%` 泄露、Suite C/L2 接通 Track 1 LLM、Suite F 真 `>= 384d` 向量 `2,000` 节点压测 P95 `<= 30ms` & RSS `<= 900 MB`、L3 跨领域校准集与 SIM 回滚基准，以及 `#/steward` 只读遥测面板）
+2. [我] 待 Watchtower 自动滚更 `sugent-gce-hub` 后，抽检 GCE 存量 11.7 万轮原话跨年检索与空闲自驱脉搏运行态
 3. [我·2026-12-02] 养号满期当天拿备用手机扫一次二维码确认登录助理微信号（关联 P3.7，外事撤回窗已由 `steward_pending_gates` SQLite 守护）
-4. [AI] 推进 `Wave P9.3`（升级 `eval:memory` 四大真实性盲区：Suite E 10 条对抗提示真实入模、Suite C/L2 Track 1 LLM、Suite F 真 `>= 384d` 向量 `2,000` 节点压测与 `#/steward` 只读 `EffectiveProactiveShare` 遥测验收）
 
 ## 卡点
 

@@ -23,7 +23,8 @@ export type ProactiveMomentKind =
   | "commitment_expiring"
   | "review_ready"
   | "periodic_calibration"
-  | "fleet_collision_or_alert";
+  | "fleet_collision_or_alert"
+  | "curiosity_whisper";
 
 export interface CadenceFleetPulseInput {
   id: string;

@@ -234,6 +234,16 @@ import {
   buildAirTokenBridgeMethods,
   type AirTokenOpsToolInput,
 } from "./airtoken-ops-bridge.js";
+import {
+  AutonomousInitiativeLoop,
+  executeEnvelopedWebSearchBrief,
+  MAX_MORNING_DIGEST_ITEMS,
+  resolveStewardSealWorkspaceDir,
+  type AutonomousInitiativeSnapshot,
+  type AutonomousTickResult,
+  type HostWebSearchPort,
+  type SearchWebBriefResult,
+} from "./autonomous-initiative-loop.js";
 
 export interface SugentStewardHostServiceOptions {
   dataDir: string;
@@ -284,6 +294,9 @@ export interface SugentStewardHostServiceOptions {
   remoteOnlyDispatcher?: boolean;
   remoteLauncherAvailable?: boolean;
   geminiOAuthEnv?: Record<string, string | undefined>;
+  webSearch?: HostWebSearchPort;
+  autonomousDailyBudgetUsd?: number;
+  autonomousOwnerIdleGraceMs?: number;
 }
 
 export interface RecentDropRecord {
@@ -373,6 +386,7 @@ export interface StewardWorkbenchSnapshot {
       W: DuoPocketPartnerSummary;
     };
   };
+  autonomousInitiative?: AutonomousInitiativeSnapshot;
 }
 
 function writeJsonAtomic600(filePath: string, data: unknown): void {
@@ -574,8 +588,11 @@ export class SugentStewardHostService {
   readonly postTurnDigester: PostTurnDigester;
   readonly mindLoop: EpistemicDigestionLoop;
   readonly directorSynergy: DirectorSynergyOrchestrator;
+  readonly autonomousLoop: AutonomousInitiativeLoop;
   readonly geminiOAuth: GeminiConnectedOAuthBroker;
   readonly geminiMcpServer: GeminiConnectedMcpServer;
+  private webSearchPort: HostWebSearchPort | undefined;
+  private lastOwnerActivityMs = 0;
   private readonly unsubscribeKgDelta: () => void;
   private readonly airtokenOpsMethods: ReturnType<typeof buildAirTokenBridgeMethods>;
   private readonly homeDir: string;
@@ -934,10 +951,12 @@ export class SugentStewardHostService {
         analyzeForwardedChat: (input) => this.ingestForwardedWeixinChat(input),
         manageWeChatEnvoy: (input) => this.executeWeChatEnvoyToolAction(input),
         manageAirTokenOps: (input) => this.executeAirTokenOpsToolAction(input),
+        searchWebBrief: (input) => this.searchWebBrief(input),
         ...(opts.delegateLocalTask ? { delegateLocalTask: opts.delegateLocalTask } : {}),
         ...(opts.conciergeBridge ? { executeConciergeCommand: (cmd, ch) => opts.conciergeBridge!.executeOwnerCommand(cmd, ch) } : {}),
       },
     });
+    this.webSearchPort = opts.webSearch;
     this.duoCrystallizer = new DuoStewardCrystallizer({
       dataDir: opts.dataDir,
       atlas: this.atlas,
@@ -966,6 +985,86 @@ export class SugentStewardHostService {
       dataDir: opts.dataDir,
       mindLoop: this.mindLoop,
       nowIso: this.nowIsoFn,
+    });
+    this.autonomousLoop = new AutonomousInitiativeLoop({
+      dataDir: opts.dataDir,
+      atlas: this.atlas,
+      mindLoop: this.mindLoop,
+      ...(opts.autonomousDailyBudgetUsd !== undefined ? { dailyBudgetUsd: opts.autonomousDailyBudgetUsd } : {}),
+      ...(opts.autonomousOwnerIdleGraceMs !== undefined ? { ownerIdleGraceMs: opts.autonomousOwnerIdleGraceMs } : {}),
+      nowIso: this.nowIsoFn,
+      getLedgerSnapshot: () => this.ledger.snapshotForCaller("owner_private"),
+      getFleetProjects: () => this.getMergedOpsFleetSnapshot()?.projects ?? [],
+      getProjectPrivacyTier: (projectKey) => {
+        const tier = this.privacy.resolveProjectPolicy({ projectKey, title: projectKey }).tier;
+        return tier === 0 ? "local_only" : tier === 1 ? "metadata_only" : "summary_allowed";
+      },
+      getRuntimeCapabilities: (project) => {
+        const gw = this.opts.getGatewayConfig?.() ?? resolveSugentGatewayConfig(undefined, {});
+        const hasLiveLlm = Boolean(this.resolveLiveLlmEndpoint()) || this.getRoutingDashboard().pool.healthyChatModels > 0;
+        const localOnline = this.edgeHub
+          .listNodes()
+          .some((n) => n.nodeId === "local-mac" && n.online);
+        return {
+          modeNoneOffline: !hasLiveLlm && !gw.baseUrl,
+          hasLiveLlmEndpoint: hasLiveLlm,
+          searchAvailable: Boolean(this.webSearchPort),
+          remoteAgyAvailable: this.dispatcher.hasRemoteLauncherAvailable() || localOnline,
+          localNodeOnline: localOnline,
+          gitDirtyCount: project?.gitSync?.dirtyCount ?? 0,
+          gitAheadCount: project?.gitSync?.aheadCount ?? 0,
+          statusReviewState: project?.statusCard?.reviewState,
+        };
+      },
+      isProtectedWindowOrQuiet: (checkIso) => ({
+        quietHoursActive: this.quietHoursActive,
+        inDuoProtectedWindow: matchActiveDuoProtectedWindow(checkIso, this.getOwnerDuoAnchors()).active,
+      }),
+      getLastOwnerActivityMs: () => this.lastOwnerActivityMs,
+      searchWebBrief: (query, maxResults) =>
+        executeEnvelopedWebSearchBrief({
+          query,
+          maxResults,
+          callerDomain: "owner_private",
+          sealWorkspaceDir: resolveStewardSealWorkspaceDir(this.opts.dataDir),
+          searchPort: this.webSearchPort,
+        }),
+      recordAutonomousSpendUsd: (usd) => this.opts.recordUsageUsd?.(usd),
+      dispatchRemoteBranchCoding: async (req) => {
+        const out = await this.dispatchDirectorCoding({
+          mode: req.conversationId ? "resume" : "new",
+          ...(req.conversationId ? { conversationId: req.conversationId } : {}),
+          title: req.title,
+          prompt: req.prompt,
+          projectQuery: req.projectDisplayName || req.projectKey,
+          workspaceHint: req.projectDisplayName,
+        });
+        if (!out.ok) {
+          return { ok: false, reason: "errorCode" in out ? String(out.errorCode) : "dispatch_failed" };
+        }
+        return {
+          ok: true,
+          commandId: out.command.id,
+          ...(req.conversationId ? { conversationId: req.conversationId } : {}),
+        };
+      },
+      ...(opts.delegateLocalTask
+        ? {
+            delegateDeepDiveTask: async (taskReq) => {
+              const del = await opts.delegateLocalTask!({
+                title: taskReq.title,
+                instruction: taskReq.instruction,
+                channel: "web_ui",
+              });
+              return { ok: del.ok, ...(del.taskId ? { taskId: del.taskId } : {}) };
+            },
+          }
+        : {}),
+      synthesizeWithStewardLlm: (system, user) => {
+        const fn = this.buildRoleCompleteFn("steward");
+        return fn ? fn(system, user) : Promise.resolve("");
+      },
+      ...(opts.notifyOwner ? { notifyOwner: opts.notifyOwner } : {}),
     });
     this.postTurnDigester = new PostTurnDigester({
       knowledgeGraph: opts.knowledgeGraph,
@@ -1110,6 +1209,32 @@ export class SugentStewardHostService {
     const next = this.takeoutImportChain.then(run, run);
     this.takeoutImportChain = next.catch(() => undefined);
     return next;
+  }
+
+  attachWebSearch(port: HostWebSearchPort | undefined): void {
+    this.webSearchPort = port;
+  }
+
+  async searchWebBrief(input: {
+    query: string;
+    maxResults?: number;
+    callerDomain?: CallerAccessDomain;
+  }): Promise<SearchWebBriefResult & Record<string, unknown>> {
+    const res = await executeEnvelopedWebSearchBrief({
+      query: input.query,
+      maxResults: input.maxResults,
+      callerDomain: input.callerDomain ?? "owner_private",
+      sealWorkspaceDir: resolveStewardSealWorkspaceDir(this.opts.dataDir),
+      searchPort: this.webSearchPort,
+    });
+    return { ...res };
+  }
+
+  async runAutonomousIdleTick(opts?: {
+    nowIso?: string;
+    forceIgnoreIdleGrace?: boolean;
+  }): Promise<AutonomousTickResult> {
+    return this.autonomousLoop.runIdleTick(opts);
   }
 
   dispose(): void {
@@ -1351,6 +1476,7 @@ export class SugentStewardHostService {
       this.adaptiveRouter.recordAttemptOutcome({ decisionId: this.lastRouteTurn.decisionId, targetId: this.lastRouteTurn.targetId, archetype: this.lastRouteTurn.archetype, ok: false, signalSource: "user_correction" });
     }
     if (callerDomain === "owner_private") {
+      this.lastOwnerActivityMs = Date.parse(this.nowIsoFn()) || Date.now();
       try {
         const tier0Hit = this.mindLoop.digestUserFeedbackTurn(
           {
@@ -1368,6 +1494,15 @@ export class SugentStewardHostService {
       } catch {
         /* ignore secret-like content */
       }
+      try {
+        this.autonomousLoop.ingestTurnForCuriosity({
+          userText: input.text,
+          channel: input.channel,
+          nowIso: this.nowIsoFn(),
+        });
+      } catch {
+        /* ignore curiosity ingestion errors */
+      }
       const snap = this.ledger.snapshotForCaller("owner_private");
       this.lastLoyalDissent = detectLoyalDissentSignal({
         userText: input.text,
@@ -1378,6 +1513,22 @@ export class SugentStewardHostService {
         nowIso: this.nowIsoFn(),
       });
       const trimmedTurn = input.text.trim();
+      if (/^(?:深挖|展开聊聊|深入查查|继续深挖)(?:\s+[\s\S]+)?$/i.test(trimmedTurn)) {
+        const deepRes = await this.autonomousLoop.triggerDeepDiveFromWhisper({
+          replyText: trimmedTurn,
+          nowIso: this.nowIsoFn(),
+        });
+        if (deepRes.ok) {
+          this.recentStewardTurns.push({ role: "user", content: input.text });
+          this.recentStewardTurns.push({ role: "assistant", content: deepRes.replyMarkdown });
+          return {
+            ok: true,
+            intent: "curiosity_deep_dive",
+            reply: deepRes.replyMarkdown,
+            workbench: this.getWorkbench(callerDomain),
+          };
+        }
+      }
       const synSnap = this.directorSynergy.getStatusSnapshot();
       if (
         Object.keys(synSnap.proxyTrails).length > 0 &&
@@ -1407,6 +1558,26 @@ export class SugentStewardHostService {
           this.recentStewardTurns.push({ role: "user", content: input.text });
           this.recentStewardTurns.push({ role: "assistant", content: replyMsg });
           return { ok: true, intent: "director_pause_reply", reply: replyMsg, workbench: this.getWorkbench(callerDomain) };
+        }
+      }
+      if (
+        !hasPendingVibe &&
+        synSnap.pendingPauses.length === 0 &&
+        /^(?:[1-3]|\/auto\s+[1-3]|(?:选|就按|采用)\s*[1-3].*|(?:叫停|别弄了|忽略|取消自驱|暂缓吧)[！!。\s]*)$/i.test(trimmedTurn)
+      ) {
+        const autoResolved = await this.autonomousLoop.resolveEscalationReply({
+          replyText: trimmedTurn,
+          nowIso: this.nowIsoFn(),
+        });
+        if (autoResolved.handled) {
+          this.recentStewardTurns.push({ role: "user", content: input.text });
+          this.recentStewardTurns.push({ role: "assistant", content: autoResolved.replyText });
+          return {
+            ok: true,
+            intent: "autonomous_escalation_reply",
+            reply: autoResolved.replyText,
+            workbench: this.getWorkbench(callerDomain),
+          };
         }
       }
     }
@@ -1677,6 +1848,7 @@ export class SugentStewardHostService {
             duoAnchors: this.getOwnerDuoAnchors(),
             loyalDissent: this.lastLoyalDissent,
             disambiguationCards: this.gardenerStore.getState().pendingDisambiguationCards ?? [],
+            autonomousInitiative: this.autonomousLoop.getStatusSnapshot(nowIso),
             duoSummary: (() => {
               const vault = this.duoCrystallizer.getVaultSnapshot();
               return {
@@ -1876,6 +2048,7 @@ export class SugentStewardHostService {
     let roadmapItemId: string | undefined;
     let nextAiHint: string | undefined;
     if (input.action === "status" && input.status === "closed") {
+      this.autonomousLoop.recordCommitmentCompleted(commitment.id, nowIso);
       const ownerRel = this.ledger.snapshotForCaller("owner_private").relationships.find((r) => r.subjectType === "owner_trust");
       if (ownerRel) this.ledger.recordVerifiedObservation(ownerRel.id, nowIso);
       const prevMeta = this.opsCommitmentsMeta[commitment.id];
@@ -1985,14 +2158,15 @@ export class SugentStewardHostService {
       const ref = c.targetRefId ?? "";
       return closedCommitIds.has(ref) || supersededConvIds.has(ref);
     });
+    const boundedMorning = this.autonomousLoop.composeBoundedMorningDigest(drained.emitNow, nowIso);
     this.lastMorningDrain = {
       atIso: nowIso,
       dateKey: targetDateKey,
-      emitNow: drained.emitNow,
+      emitNow: boundedMorning.emitNow,
       supersededIds: drained.supersededIds,
     };
     return {
-      emitNow: drained.emitNow,
+      emitNow: boundedMorning.emitNow,
       supersededIds: drained.supersededIds,
       workbench: this.getWorkbench(input.callerDomain ?? "owner_private"),
     };
@@ -2748,13 +2922,17 @@ export class SugentStewardHostService {
 
     const scanned = this.scanCadence();
     if (morningDrain && wakeupIds.size > 0) {
+      const whisperTail = morningDrain.emitNow.filter((c) => c.kind === "curiosity_whisper");
+      const regularItems = morningDrain.emitNow.filter((c) => c.kind !== "curiosity_whisper");
       const seenKeys = new Set(morningDrain.emitNow.map((c) => c.dedupeKey));
       for (const cand of [...scanned.emitNow, ...scanned.foldToMorningDigest]) {
         if (cand.targetRefId && wakeupIds.has(cand.targetRefId) && !seenKeys.has(cand.dedupeKey)) {
-          morningDrain.emitNow.push(cand);
+          regularItems.push(cand);
           seenKeys.add(cand.dedupeKey);
         }
       }
+      const regularCap = whisperTail.length > 0 ? MAX_MORNING_DIGEST_ITEMS - 1 : MAX_MORNING_DIGEST_ITEMS;
+      morningDrain.emitNow = [...regularItems.slice(0, regularCap), ...whisperTail.slice(0, 1)];
     }
     const scan = {
       emitNow: scanned.emitNow,

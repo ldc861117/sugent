@@ -508,6 +508,7 @@ export class App {
         : { baseUrl: config.magpie.externalBaseUrl.replace(/\/+$/, ""), apiKey: config.magpie.externalApiKey };
     this.webSearch = loadWebSearch(this.store);
     this.search = new SearchService({ settings: () => this.webSearch, fetch: () => this.desktop?.fetch });
+    this.stewardService.attachWebSearch(this.search);
     this.connections = new ConnectionService({ kv: this.store, fetch: () => this.desktop?.fetch });
     this.agent = new AgentManager({
       store: this.store,
@@ -806,6 +807,7 @@ export class App {
     drainBoundary?: boolean;
     forceGardener?: boolean;
     gardenerIntervalMs?: number;
+    enableAutonomousTick?: boolean;
   } = {}) {
     await this.syncOpsBridgeTick().catch((e) => log.warn("ops bridge tick failed", { message: (e as Error).message }));
     const autoDigests = await this.stewardService.autoDistillGroupScribeTick({ nowMs: input.nowMs }).catch(() => []);
@@ -815,6 +817,13 @@ export class App {
         ...autoDigests.slice(0, 3).map((d) => `- ${d.groupName}: ${d.waitingForCommitments.length + d.iOweCommitments.length} 项待办`),
       ];
       await this.pushToOwner(digestLines.join("\n")).catch(() => false);
+    }
+    if (input.enableAutonomousTick ?? !process.env.VITEST) {
+      await this.stewardService
+        .runAutonomousIdleTick({
+          ...(input.nowMs !== undefined ? { nowIso: new Date(input.nowMs).toISOString() } : {}),
+        })
+        .catch((e) => log.warn("autonomous initiative tick failed", { message: (e as Error).message }));
     }
     const res = this.stewardService.runScheduledPulse(input);
     if (

@@ -138,13 +138,13 @@ flowchart TD
 ### Wave P9.2（第 8–11 天 · 生长在微内核上的三速内生自驱与轻探引子闭环）
 **目标**：在不制造任何阅读噪音与越权风险的前提下，让云端主脑在合盖与空闲期主动扛起前 80% 铺垫与研发预跑。
 
-- [ ] **P9.2a [AI] 顶层幕僚轻量直搜工具 `search_web_brief` 挂载**
-  - 将宿主 [`SearchService`](../../src/agent/search.ts) 以 `0o400` 安全信封包裹后的轻量只读工具 `search_web_brief(query, maxResults)` 挂载至 [`StewardLlmAgent`](../../src/sugent/steward-llm-agent.ts)，支撑 `< 60s` 单步微查证而无需拉起重型 DSH 任务目录。
-- [ ] **P9.2b [AI] 单槽 BDI 内生自驱编排器（`autonomous-initiative-loop.ts`）**
+- [x] **P9.2a [AI] 顶层幕僚轻量直搜工具 `search_web_brief` 挂载**
+  - 将宿主 [`SearchService`](../../src/agent/search.ts) 以 `0o400` 安全信封包裹后的轻量只读工具 `search_web_brief(query, maxResults)` 挂载至 [`StewardLlmAgent`](../../src/sugent/steward-llm-agent.ts)（拦截非 `owner_private` 调用与含私密凭证查询，离线优雅降级），支撑 `< 60s` 单步微查证而无需拉起重型 DSH 任务目录。
+- [x] **P9.2b [AI] 单槽 BDI 内生自驱编排器（`autonomous-initiative-loop.ts`）**
   - 接入宿主空闲脉搏（避开主理人活跃输入与 `rel-duo` 留白护窗，单并发自主 Intention 槽位，主理人实时任务随时抢占，独立自主日预算默认 `$0.60/天`）：
-    1. **务实欠账轨**：扫描全舰队已 `confirmed` 的 `STATUS.md`/`TASKS.md` `[AI]` 停滞项与 72h 临期承诺 → `S/M` 自动齐套前置资料；满足 `confirmed + 明确 AC + 本地零脏改动` 的编码项自动拉 `Antigravity Remote` 云端隔离分支预跑全门禁交干净 Diff，缺 `AC` 或未 `confirmed` 必先发 3 行微信请缨卡；
-    2. **好奇轻探轨（Whisper-Before-Deep-Dive）**：对近 7 天高显著未展开好奇词仅跑 `S · Micro`（`<= $0.03`）快探，存入 `atlas.db` 7 天 TTL 短期引子表，在次日晨报（整份晨报硬限 `<= 5` 条）末尾附 **1 行发现引子**；主理人回「深挖」后才派发 `M · Meso` DSH `web_search + web_fetch` 产出完整带信源简报并入图，7 天无响应自动销毁。
-- [ ] **P9.2c [AI] 遇阻/分叉 3 行微信单选卡与后验动机反馈闭环**
+    1. **务实欠账轨**：扫描全舰队已 `confirmed` 的 `STATUS.md`/`TASKS.md` `[AI]` 停滞项与 72h 临期承诺 → `S/M` 自动齐套前置资料（私域对端/报价禁止外发公网搜索）；满足 `confirmed + 明确 AC + 本地零脏改动` 的编码项自动拉 `Antigravity Remote` `sugent/auto-*` 云端隔离分支预跑全门禁交干净 Diff，缺 `AC` 或未 `confirmed` 必先发 3 行微信请缨卡；
+    2. **好奇轻探轨（Whisper-Before-Deep-Dive）**：对近 7 天高显著未展开好奇词仅跑 `S · Micro`（`<= $0.03`）快探，存入 `atlas.db` 7 天 TTL 短期引子表，在次日晨报（整份晨报硬限 `<= 5` 条）末尾附 **1 行发现引子**；主理人回「深挖」后才升格产出完整带信源简报并入图，7 天无响应自动销毁。
+- [x] **P9.2c [AI] 遇阻/分叉 3 行微信单选卡与后验动机反馈闭环**
   - 预检命中高优 `BLOCKED_CAPABILITY`、调研发现架构分叉或客观门禁连败 2 次时立即熔断，经 `steward_pending_gates` + `pushToOwner` 推送带默认推荐项的 3 行微信单选卡（回 `1/2/3` 续跑）；将主理人「采纳/深挖」与「叫停/忽略」信号回流 `Promotable` 调整主题冷却与优先级。
 
 ---

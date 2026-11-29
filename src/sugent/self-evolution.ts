@@ -596,6 +596,7 @@ export const APPROVAL_REQUIRED_PATHS: readonly string[] = [
   "src/sugent/e2ee-sync.ts",
   "src/sugent/executive-arbiter.ts",
   "src/sugent/policy-and-preflight-kernel.ts",
+  "src/sugent/autonomous-initiative-loop.ts",
   "src/core/access.ts",
   "electron/main.ts",
 ];
