@@ -197,6 +197,8 @@ import {
   executeRigidMembraneOperator,
   executeEnvelopedWebSearchBrief,
   STEWARD_LLM_TOOLS,
+  ThinkTankSparksService,
+  OpsBridgeCanonPublisher,
 } from "../dist/src/sugent/index.js";
 import { normalizeSettings } from "../dist/src/agent/settings.js";
 import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/weixin/channel.js";
@@ -2250,7 +2252,7 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
     });
     assert.equal(p2.decision, "ask_owner");
 
-    const svc36 = new SugentStewardHostService({ dataDir: s36Dir, homeDir: s36Dir, knowledgeGraph: new SugentKnowledgeGraph(path.join(s36Dir, "kg")), localBudgets: new LocalBudgetLedger(s36Dir) });
+    const svc36 = new SugentStewardHostService({ dataDir: s36Dir, homeDir: s36Dir, knowledgeGraph: new SugentKnowledgeGraph(path.join(s36Dir, "kg")), localBudgets: new LocalBudgetLedger(s36Dir), remoteLauncherAvailable: false });
     const synRes = await svc36.executeDshStewardFleetOp({ op: "director_synergy", args: { subAction: "status" } });
     assert.equal(synRes.ok, true);
     const pulseIdle = svc36.ingestEdgeNodePulse({
@@ -2919,8 +2921,53 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
   }
 }
 
+// 43. P3.2 Sugent <-> /ops <-> andylyu.com 智库 Topic Sparks 捕捞与 Canon 真站发布契约
+{
+  const s38Dir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-v38-"));
+  try {
+    const pushedSparks = [];
+    const proposedCanons = [];
+    const mockFetch = async (url, init) => {
+      const u = String(url);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (u.endsWith("/api/ops/node/auth")) {
+        return new Response(JSON.stringify({ ok: true, bridgeJwt: "jwt-v38", expiresInSeconds: 3600 }), { status: 200 });
+      }
+      if (u.endsWith("/api/ops/bridge/sparks") && init?.method === "POST") {
+        const sp = { id: body.id || "SPK-v38", status: "spark", ...body };
+        pushedSparks.push(sp);
+        return new Response(JSON.stringify({ ok: true, spark: sp }), { status: 200 });
+      }
+      if (u.endsWith("/api/ops/bridge/canon/propose")) {
+        proposedCanons.push(body);
+        return new Response(JSON.stringify({ ok: true, confirmHash: "h38ok", diffText: `+++ ${body.title}`, redactionWarnings: [] }), { status: 200 });
+      }
+      if (u.endsWith("/api/ops/bridge/canon/publish")) {
+        if (body.ownerConfirmedHash !== "h38ok") return new Response(JSON.stringify({ ok: false }), { status: 400 });
+        return new Response(JSON.stringify({ ok: true, publishedUrl: `/insights/${body.slug}`, at: "2026-11-29T14:00:00Z" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, sparks: pushedSparks, weeklyBrief: { totalActiveSparks: pushedSparks.length } }), { status: 200 });
+    };
+    const bridge38 = new OpsBridgeClient({ baseUrl: "https://andylyu.com", nodeToken: "tok38", nodeId: "local-mac", fetchImpl: mockFetch });
+    const tt38 = new ThinkTankSparksService({ opsBridge: bridge38, stateFilePath: path.join(s38Dir, "sparks.json") });
+    assert.equal(tt38.canonPublisher instanceof OpsBridgeCanonPublisher, true);
+
+    const pii = await tt38.captureSpark({ title: "personal_life 体检报告" });
+    assert.equal(pii.ok, false);
+    const cap = await tt38.captureSpark({ title: "为什么 AI 报价不能裸跑", counterIntuitiveHook: "必须人工落锁", evidenceAnchor: "/Users/me/x.txt sk-abc12345678" });
+    assert.equal(cap.ok && cap.syncedToOps, true);
+    assert.equal(pushedSparks[0].evidenceAnchor.includes("/Users/me/"), false);
+    const prop = await tt38.proposeDraft({ kind: "tombstone", slug: "v38-tomb", title: "测试墓碑", carbonVerdict: "拒绝裸跑" });
+    assert.equal(prop.ok && prop.confirmHash === "h38ok", true);
+    const pub = await tt38.publishConfirmed({ targetIdOrSlug: "v38-tomb", ownerConfirmedHash: "h38ok" });
+    assert.equal(pub.ok && pub.publishedUrl === "https://andylyu.com/insights/v38-tomb", true);
+  } finally {
+    fs.rmSync(s38Dir, { recursive: true, force: true });
+  }
+}
+
 console.log(
-  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包 / Wave P9.2 安全信封轻量直搜、单槽 BDI 三速内生自驱、7天轻探引子与 3 行单选卡闭环)",
+  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包 / Wave P9.2 安全信封轻量直搜、单槽 BDI 三速内生自驱、7天轻探引子与 3 行单选卡闭环 / Andy-web P3.2 Topic Sparks 选题池与 Canon 真站签发)",
 );
 
 

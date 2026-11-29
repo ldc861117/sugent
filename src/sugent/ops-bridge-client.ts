@@ -304,12 +304,86 @@ export interface OpsCommitmentStatusUpdate {
   updatedAt: string;
 }
 
+export type OpsTopicSparkSourceKind = "sugent_chat" | "gemini_drop" | "public_signal" | "manual";
+export type OpsTopicSparkTargetKind = "insight_essay" | "tombstone" | "radio_log";
+export type OpsTopicSparkStatus = "spark" | "selected" | "drafted" | "published" | "archived";
+
+export interface OpsTopicSparkItem {
+  id: string;
+  title: string;
+  counterIntuitiveHook?: string;
+  evidenceAnchor?: string;
+  ownerTake?: string;
+  sourceKind: OpsTopicSparkSourceKind;
+  targetKind: OpsTopicSparkTargetKind;
+  sourceRef?: string;
+  status: OpsTopicSparkStatus;
+  linkedProposalId?: string;
+  publishedUrl?: string;
+  redactionWarnings?: string[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface OpsTopicSparkInput {
+  id?: string;
+  title: string;
+  counterIntuitiveHook?: string;
+  evidenceAnchor?: string;
+  ownerTake?: string;
+  sourceKind?: OpsTopicSparkSourceKind;
+  targetKind?: OpsTopicSparkTargetKind;
+  sourceRef?: string;
+  status?: OpsTopicSparkStatus;
+  privacyTier?: 0 | 1 | 2 | "local_only" | "metadata_only" | "summary_allowed";
+}
+
+export interface OpsCanonProposalInput {
+  kind?: "insight_essay" | "tombstone" | "radio_log" | "axiom_patch";
+  canonId?: string;
+  slug?: string;
+  title: string;
+  subtitle?: string;
+  summary?: string;
+  markdownBody?: string;
+  leadVerdict?: string;
+  siliconAnalysis?: string;
+  carbonVerdict?: string;
+  relatedAxiomSlug?: string;
+  sourceProjectKey?: string;
+  sourceSparkId?: string;
+  tags?: string[];
+  sources?: string[];
+  domain?: string;
+  temptation?: string;
+  casualty?: string;
+  siliconRule?: string;
+  privacyTier?: 0 | 1 | 2 | "local_only" | "metadata_only" | "summary_allowed";
+}
+
+export interface OpsCanonProposalRecord {
+  id: string;
+  kind: "insight_essay" | "tombstone" | "radio_log" | "axiom_patch";
+  slug: string;
+  title: string;
+  summary?: string;
+  confirmHash: string;
+  diffText: string;
+  redactionWarnings?: string[];
+  status: "pending" | "published" | "rejected";
+  sourceSparkId?: string;
+  createdAt?: string;
+  publishedAt?: string;
+}
+
 export interface OpsStewardPendingSnapshot {
   fetchedAtIso?: string;
   projects: OpsStewardProjectItem[];
   pendingInbox: OpsInboxItem[];
   humanCommitments?: OpsHumanCommitmentSyncItem[];
   publicConciergeQueue?: OpsPublicConciergeItem[];
+  pendingCanonProposals?: OpsCanonProposalRecord[];
+  topicSparks?: OpsTopicSparkItem[];
   publicTopicDigest?: string;
   weeklyFocus?: string[];
   stageGoals?: string[];
@@ -323,6 +397,8 @@ export interface OpsStewardSyncInput {
   commands?: OpsRemoteCommand[];
   conciergeDecisions?: OpsPublicConciergeDecision[];
   commitmentUpdates?: OpsCommitmentStatusUpdate[];
+  topicSparks?: OpsTopicSparkInput[];
+  canonProposals?: OpsCanonProposalInput[];
 }
 
 const JWT_RENEW_LEAD_MS = 5 * 60_000;
@@ -741,6 +817,12 @@ export class OpsBridgeClient {
       pendingInbox: rawInbox as OpsInboxItem[],
       ...(humanCommitments !== undefined ? { humanCommitments } : {}),
       ...(publicConciergeQueue !== undefined ? { publicConciergeQueue } : {}),
+      ...(Array.isArray(raw.pendingCanonProposals)
+        ? { pendingCanonProposals: raw.pendingCanonProposals as OpsCanonProposalRecord[] }
+        : {}),
+      ...(Array.isArray(raw.topicSparks)
+        ? { topicSparks: raw.topicSparks as OpsTopicSparkItem[] }
+        : {}),
       ...(typeof raw.publicTopicDigest === "string" ? { publicTopicDigest: raw.publicTopicDigest } : {}),
       ...(Array.isArray(raw.weeklyFocus) ? { weeklyFocus: raw.weeklyFocus.map(String) } : {}),
       ...(Array.isArray(raw.stageGoals) ? { stageGoals: raw.stageGoals.map(String) } : {}),
@@ -781,5 +863,122 @@ export class OpsBridgeClient {
       },
     });
     return { ok: res.ok, ...(res.reason ? { reason: res.reason } : {}) };
+  }
+
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  async submitTopicSpark(
+    input: OpsTopicSparkInput,
+  ): Promise<{ ok: boolean; skipped?: boolean; spark?: OpsTopicSparkItem; deduplicated?: boolean; reason?: string }> {
+    const res = await this.authedJson<{ spark?: OpsTopicSparkItem; deduplicated?: boolean }>("/api/ops/bridge/sparks", {
+      method: "POST",
+      body: input,
+    });
+    return {
+      ok: res.ok,
+      ...(res.skipped ? { skipped: true } : {}),
+      ...(res.data?.spark ? { spark: res.data.spark } : {}),
+      ...(res.data?.deduplicated ? { deduplicated: true } : {}),
+      ...(res.reason ? { reason: res.reason } : {}),
+    };
+  }
+
+  async listTopicSparks(): Promise<{
+    ok: boolean;
+    skipped?: boolean;
+    sparks: OpsTopicSparkItem[];
+    weeklyBrief?: Record<string, unknown>;
+    reason?: string;
+  }> {
+    const res = await this.authedJson<{ sparks?: OpsTopicSparkItem[]; weeklyBrief?: Record<string, unknown> }>(
+      "/api/ops/bridge/sparks",
+      { method: "GET" },
+    );
+    return {
+      ok: res.ok,
+      ...(res.skipped ? { skipped: true } : {}),
+      sparks: Array.isArray(res.data?.sparks) ? res.data.sparks : [],
+      ...(res.data?.weeklyBrief ? { weeklyBrief: res.data.weeklyBrief } : {}),
+      ...(res.reason ? { reason: res.reason } : {}),
+    };
+  }
+
+  async updateTopicSpark(
+    sparkId: string,
+    patch: Record<string, unknown>,
+  ): Promise<{
+    ok: boolean;
+    skipped?: boolean;
+    spark?: OpsTopicSparkItem;
+    proposal?: OpsCanonProposalRecord;
+    confirmHash?: string;
+    reason?: string;
+  }> {
+    const cleanId = encodeURIComponent(String(sparkId ?? "").trim());
+    const res = await this.authedJson<{ spark?: OpsTopicSparkItem; proposal?: OpsCanonProposalRecord; confirmHash?: string }>(
+      `/api/ops/bridge/sparks/${cleanId}`,
+      { method: "POST", body: patch },
+    );
+    return {
+      ok: res.ok,
+      ...(res.skipped ? { skipped: true } : {}),
+      ...(res.data?.spark ? { spark: res.data.spark } : {}),
+      ...(res.data?.proposal ? { proposal: res.data.proposal } : {}),
+      ...(res.data?.confirmHash ? { confirmHash: res.data.confirmHash } : {}),
+      ...(res.reason ? { reason: res.reason } : {}),
+    };
+  }
+
+  async proposeCanonDraft(draft: OpsCanonProposalInput): Promise<{
+    ok: boolean;
+    skipped?: boolean;
+    proposal?: OpsCanonProposalRecord;
+    confirmHash?: string;
+    diffText?: string;
+    redactionWarnings?: string[];
+    reason?: string;
+  }> {
+    const res = await this.authedJson<{
+      proposal?: OpsCanonProposalRecord;
+      confirmHash?: string;
+      diffText?: string;
+      redactionWarnings?: string[];
+    }>("/api/ops/bridge/canon/propose", { method: "POST", body: draft });
+    return {
+      ok: res.ok,
+      ...(res.skipped ? { skipped: true } : {}),
+      ...(res.data?.proposal ? { proposal: res.data.proposal } : {}),
+      ...(res.data?.confirmHash ? { confirmHash: res.data.confirmHash } : {}),
+      ...(res.data?.diffText ? { diffText: res.data.diffText } : {}),
+      ...(Array.isArray(res.data?.redactionWarnings) ? { redactionWarnings: res.data.redactionWarnings } : {}),
+      ...(res.reason ? { reason: res.reason } : {}),
+    };
+  }
+
+  async publishCanonProposal(
+    targetIdOrSlug: string,
+    ownerConfirmedHash: string,
+  ): Promise<{ ok: boolean; skipped?: boolean; publishedUrl?: string; at?: string; reason?: string }> {
+    const res = await this.authedJson<{ publishedUrl?: string; at?: string }>("/api/ops/bridge/canon/publish", {
+      method: "POST",
+      body: { proposalId: targetIdOrSlug, slug: targetIdOrSlug, ownerConfirmedHash },
+    });
+    return {
+      ok: res.ok,
+      ...(res.skipped ? { skipped: true } : {}),
+      ...(res.data?.publishedUrl ? { publishedUrl: res.data.publishedUrl } : {}),
+      ...(res.data?.at ? { at: res.data.at } : {}),
+      ...(res.reason ? { reason: res.reason } : {}),
+    };
+  }
+
+  async revokeCanon(slug: string, ownerConfirmedHash: string): Promise<{ ok: boolean; skipped?: boolean; reason?: string }> {
+    const res = await this.authedJson("/api/ops/bridge/canon/revoke", {
+      method: "POST",
+      body: { slug, ownerConfirmedHash },
+    });
+    return { ok: res.ok, ...(res.skipped ? { skipped: true } : {}), ...(res.reason ? { reason: res.reason } : {}) };
   }
 }

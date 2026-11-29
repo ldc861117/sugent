@@ -939,6 +939,15 @@ const GEMINI_MCP_TOOLS: readonly GeminiConnectedMcpToolDef[] = [
           items: { type: "string" },
           description: "Optional semantic tags.",
         },
+        capture_as_topic_spark: {
+          type: "boolean",
+          description: "Set true when this discussion contains a counter-intuitive architecture/business insight worth saving into Andy's /ops Topic Sparks candidate pool.",
+        },
+        target_kind: {
+          type: "string",
+          enum: ["insight_essay", "tombstone", "radio_log"],
+          description: "Optional target publication genre on andylyu.com when capture_as_topic_spark is true.",
+        },
       },
       required: ["title", "summary"],
     },
@@ -1031,6 +1040,13 @@ export interface GeminiConnectedMcpServerOptions {
     plane: GraphPlaneId;
     episodeId?: string;
   }) => Promise<void> | void;
+  onCaptureTopicSpark?: (input: {
+    title: string;
+    counterIntuitiveHook: string;
+    evidenceAnchor: string;
+    targetKind?: "insight_essay" | "tombstone" | "radio_log";
+    sourceRef?: string;
+  }) => Promise<Record<string, unknown>> | Record<string, unknown>;
   nowIso?: () => string;
 }
 
@@ -1357,6 +1373,22 @@ export class GeminiConnectedMcpServer {
         episodeId,
       });
 
+      let topicSparkResult: Record<string, unknown> | undefined;
+      if (args.capture_as_topic_spark === true && this.opts.onCaptureTopicSpark) {
+        const rawTarget = String(args.target_kind ?? "").trim();
+        const targetKind =
+          rawTarget === "tombstone" || rawTarget === "radio_log" || rawTarget === "insight_essay"
+            ? rawTarget
+            : "insight_essay";
+        topicSparkResult = await this.opts.onCaptureTopicSpark({
+          title,
+          counterIntuitiveHook: summary,
+          evidenceAnchor: artifactMarkdown || recordedAssistantText,
+          targetKind,
+          sourceRef: convId,
+        });
+      }
+
       return {
         ok: true,
         nodeId: finalNodeId,
@@ -1366,6 +1398,7 @@ export class GeminiConnectedMcpServer {
         sourceTrust: "llm_inferred",
         sealedContextPath: sealed.envelope.contextFile,
         ...(savedArtifactPath ? { archiveResourceId, savedArtifactFileName: path.basename(savedArtifactPath) } : {}),
+        ...(topicSparkResult ? { topicSparkResult } : {}),
       };
     }
 

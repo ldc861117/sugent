@@ -86,3 +86,4 @@ export * from "./gemini-takeout-importer.js";
 export * from "./policy-and-preflight-kernel.js";
 export * from "./domain-packs.js";
 export * from "./autonomous-initiative-loop.js";
+export * from "./think-tank-canon-bridge.js";

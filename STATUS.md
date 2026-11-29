@@ -2,21 +2,21 @@
 status_version: 1
 project: sugent
 review_state: pending_review
-updated_by: agent@remote-devbox
-updated_at: "2026-11-29T21:25:00+08:00"
+updated_by: agent@local-mac
+updated_at: "2026-11-29T21:26:00+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
 
 ## 阶段目标
 
-Wave P9.2 三速自驱已合龙，推进 P9.3
+Wave P9.2 与 P3.2 智库管线合龙，推进 P9.3
 
 ## 最近完成
 
-- 完成并合龙 `Wave P9.2` 三速内生自驱与「轻探引子制」闭环（[`test/sugent-p9-2-autonomous-initiative.unit.test.ts`](./test/sugent-p9-2-autonomous-initiative.unit.test.ts) 与 `verify:sugent` 第 42 节全绿）：在 [`steward-llm-agent.ts`](./src/sugent/steward-llm-agent.ts) 挂载 `0o400` 安全信封包裹的只读 `search_web_brief`；新增 [`autonomous-initiative-loop.ts`](./src/sugent/autonomous-initiative-loop.ts) 落地单槽 BDI 空闲自驱（零比例凑单器，状态落 `atlas.db` 零新 JSON，主理人活跃抢占 + `rel-duo` 护窗让路 + `$0.60/天` 独立预算）、私域防外泄的 72h 承诺前 80% 资料齐套、`confirmed + AC + 本地零脏改动` 门控的 `sugent/auto-*` 云端预跑 vs 3 行请缨卡、晨报硬限 `<= 5` 条的 7 天自毁好奇引子（「深挖」升格入图）以及门禁连败 2 次 3 行微信 `1/2/3` 熔断与 `Promotable` 后验回流。
-- 补齐 `Wave P9.1` 针对 11.7 万轮跨年 Takeout 原话层的 3 项关键死角并合龙（`d65d406`）：`steward-web-turns.jsonl` `4 MB` 流式迁入 `atlas.db` `transcript_turns_fts` 释放 `200+ MB` 常驻堆，解除跨年检索 3 天/365 天截断并补入 `gemini_app` 枚举，幂等回填存量 `gemini:takeout:*` 节点 `decay_policy = 'never'`。
-- 完成并合龙 `Wave P9.0`（`2d9c3ef`）与 `Wave P9.1`（`53d98da`）微内核净减法收口与本地声明式领域包。
+- 完成 [`P3.2`](./docs/plans/2026-11-29-p3-2-topic-sparks-and-canon-pipeline.md) [`think-tank-canon-bridge.ts`](./src/sugent/think-tank-canon-bridge.ts) 与 `OpsBridgeCanonPublisher` 正式替换内存占位版 `LocalDiffCanonPublisher` 并合龙至 `Wave P9.2`：打通日常对话/DSH `steward_fleet`/Gemini App `sugent_save_conversation_insight` 捕捞 `Topic Sparks`、`0o600` 离线暂存联网冲刷、每周选题奏折及 `/insights` 长文与《证伪墓碑库》确认哈希签发。
+- 完成并合龙 `Wave P9.2` 三速内生自驱与「轻探引子制」闭环（[`test/sugent-p9-2-autonomous-initiative.unit.test.ts`](./test/sugent-p9-2-autonomous-initiative.unit.test.ts) 与 `verify:sugent` 第 42 节全绿）：安全信封只读 `search_web_brief`、单槽 BDI 空闲自驱、72h 承诺前 80% 资料齐套、`confirmed + AC` 云端预跑、7 天自毁好奇引子及门禁连败 2 次 3 行微信熔断。
+- 补齐 `Wave P9.1` 11.7 万轮跨年 Takeout 原话层 FTS5 零堆迁库、跨年检索解禁与存量免衰减回填（`d65d406`），GCE `sugent-gce-hub` 已完成线上流式迁库（105,592 条原话入库、54,439 条 Takeout 节点 `decay_policy='never'`，内存回落至 `428.8 MiB`）。
 
 ## 在途
 

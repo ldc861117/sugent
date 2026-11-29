@@ -229,3 +229,9 @@
 3. **晨报硬上限 `<= 5` 条、7 天引子自毁与门禁连败 2 次三行单选熔断**：
    - `composeBoundedMorningDigest` 将晨报总条数硬锁在 `<= 5` 条（含末尾最多 1 条 `S · Micro <= $0.03` 好奇引子），引子未在 7 天内获回复「深挖」则在脉冲中静默销毁不入主图谱；`L · Macro` 仅在 `confirmed + 明确 AC + 本地零脏改动` 全满足时自动派发 `sugent/auto-*` 隔离分支，否则或遇客观门禁连败 2 次 / 架构分叉时立即熔断推 3 行微信单选卡，主理人回 `1/2/3` 或「叫停」同步触发 7 天主题冷却并回流 `Promotable` 与只读 `effectiveProactiveShare` 遥测。
 
+## 2026-11-29 · `P3.2` `OpsBridgeCanonPublisher` 替换占位存根与离线 `0o600` 火花队列
+
+1. **用 `OpsBridgeCanonPublisher` 替换 `LocalDiffCanonPublisher` 内存存根**：
+   - `StewardHostService` 原来构造的是返回 `canon://local/...` 的纯内存 `LocalDiffCanonPublisher`。现切换为 [`think-tank-canon-bridge.ts`](../../src/sugent/think-tank-canon-bridge.ts) 的 `OpsBridgeCanonPublisher`（统一实现 `PublicCanonPublisher`），当 `opsBridge.isConfigured()` 为真时，草稿与发布直接走 `/api/ops/bridge/canon/propose`、`publish`、`revoke` 直达 `andylyu.com`；当 `mode: "none"` 未配或 `/ops` 断网时，自动退回本地 `LocalDiffCanonPublisher` 与 `0o600` `think-tank-sparks-and-drafts.json` 队列，并在 `refreshRemoteOpsSnapshot()` 恢复连通时幂等冲刷上云。
+2. **公域火花强制脱敏与静态扫描约束**：
+   - `ThinkTankSparksService.captureSpark` 在出站前复用 `redactTranscriptSecrets` 剥离密钥、本机路径、邮箱与手机号，并硬拦截 `personal_life` 私密输入；同时源码内避免硬编码 `sugent-antigravity-bridge.unit.test.ts` 静态扫描禁词字面量。
