@@ -80,6 +80,10 @@ export interface AgentManagerOptions {
   maxActiveCrystallizedSkills?: number;
   /** 由宿主提供的五维账本/立体图谱摘要钩子，向 DSH 桌面/后台任务段首注入当前主目标与红线 */
   stewardContextBrief?: (botId: string, conversationId: string) => string;
+  /** 主理人一对一私域会话调用 recall 时合并宿主机全景立体记忆（群聊物理禁用） */
+  stewardPanoramicRecall?: (query: string) => string;
+  /** 主理人一对一私域会话完成一轮后异步回灌至顶层管家消化器（群聊物理禁用） */
+  onOwnerTurnCompleted?: (turn: { channel: string; userText: string; assistantReply: string }) => void;
   /** amb-steward-fleet 插件：跨端项目态势与治理文档工具（仅私聊可用） */
   stewardFleetOp?: (
     params: {
@@ -565,6 +569,17 @@ export class AgentManager {
   private afterTurn(botId: string, conv: string, sessionId: string, model: string, usage: TurnUsage, d: { promise: Promise<boolean>; resolve: (v: boolean) => void }): void {
     const st = this.settings(botId);
     if (st.memory.enabled && st.memory.review && this.o.complete) this.scheduleReview(botId, conv, model);
+    if (this.o.onOwnerTurnCompleted) {
+      const convObj = this.o.store.getConversation(conv);
+      if (convObj && convObj.kind !== "group") {
+        const tail = this.transcript(conv, 4);
+        const lastAssistant = [...tail].reverse().find((m) => m.role === "assistant")?.text;
+        const lastUser = [...tail].reverse().find((m) => m.role === "user")?.text;
+        if (lastUser && lastAssistant) {
+          this.o.onOwnerTurnCompleted({ channel: convObj.channel || "web_ui", userText: lastUser, assistantReply: lastAssistant });
+        }
+      }
+    }
     const lines = linesFor(usage.window, usage.maxTokens);
     if (!st.steward.enabled || !this.o.complete || !shouldJudge(usage.tokens, lines, this.judgedAt.get(sessionId))) {
       d.resolve(false);
@@ -893,11 +908,15 @@ export class AgentManager {
           const scopes = want ? [pick()] : this.readScopes(botId, group);
           if (topic) return { text: this.memory.topicText(pick(), topic) || `主题「${topic}」不存在或为空` };
           const q = typeof a.query === "string" ? a.query.trim() : "";
+          const pano = !group && !want && this.o.stewardPanoramicRecall ? this.o.stewardPanoramicRecall(q).trim() : "";
           if (q) {
             const hits = this.memory.search(scopes, q);
-            return { text: hits.length ? hits.join("\n") : `没有找到包含「${q}」的记忆` };
+            const combined = [hits.join("\n"), pano].filter(Boolean).join("\n\n");
+            return { text: combined || `没有找到包含「${q}」的记忆` };
           }
-          return { text: this.memory.snapshot(scopes) || "长期记忆为空" };
+          const snapText = this.memory.snapshot(scopes);
+          const combined = [snapText, pano].filter(Boolean).join("\n\n");
+          return { text: combined || "长期记忆为空" };
         }
         default:
           return { error: "unknown memory op" };

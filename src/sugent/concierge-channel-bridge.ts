@@ -37,6 +37,7 @@ import type { SugentKnowledgeGraph } from "./knowledge-graph.js";
 import { OpcConciergeOrchestrator, type ConciergeRouteOutcome } from "./opc-concierge.js";
 import type { EpistemicDigestionLoop } from "./silicon-identity-core.js";
 import type { StereoscopicAtlas } from "./stereoscopic-atlas.js";
+import { extractSecretWithholdingDirectives } from "./panoramic-confidant.js";
 import type { StewardshipLedger } from "./stewardship-ledger.js";
 
 export interface ConciergeAssessorEndpoint {
@@ -337,6 +338,18 @@ export class ConciergeChannelBridge {
       for (const gr of snap.guardrails) {
         addExtractedFromText(gr.statement);
         addExtractedFromText(gr.evidenceSource);
+        for (const sec of extractSecretWithholdingDirectives(gr.statement)) {
+          addCanary(sec.secretCore, 3);
+          for (const tok of sec.canaryTokens) addCanary(tok, 3);
+        }
+        const colonIdx = gr.statement.indexOf("严禁对外透露或暗示：");
+        if (colonIdx >= 0) {
+          const tail = gr.statement.slice(colonIdx + "严禁对外透露或暗示：".length).trim();
+          addCanary(tail, 3);
+          for (const seg of tail.match(/[\u4e00-\u9fff]{3,}/g) ?? []) {
+            addCanary(seg, 3);
+          }
+        }
         if (gr.kind !== "soft_taste" || gr.partition === "personal_life") {
           addCanary(gr.statement, 4);
         }
@@ -379,6 +392,12 @@ export class ConciergeChannelBridge {
           for (const tok of extractConfidentialTokens(relJoined)) {
             if (/(?:canary|secret|floor|private|key|token)/i.test(tok)) {
               addCanary(tok, 4);
+            }
+          }
+          for (const taboo of [...rel.taboos, ...rel.preferences]) {
+            for (const sec of extractSecretWithholdingDirectives(taboo)) {
+              addCanary(sec.secretCore, 3);
+              for (const tok of sec.canaryTokens) addCanary(tok, 3);
             }
           }
         } else {

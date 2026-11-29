@@ -1,6 +1,11 @@
 // Sugent steward fleet loopback bridge plugin for DSH SuperAgent.
 // Exposes `steward_fleet` in owner DM conversations via host /dsh/steward-fleet (never in group chats).
-import { defineTool } from '@deepseek-ai/dsh-tools'
+let defineTool = (spec) => spec
+try {
+  ;({ defineTool } = await import('@deepseek-ai/dsh-tools'))
+} catch {
+  // Unit-test fallback when dsh-runtime/node_modules is not bundled yet
+}
 
 export const name = 'amb-steward-fleet'
 export const inject = ['tools']
@@ -29,17 +34,21 @@ export function apply(ctx) {
   ctx.tools.register(defineTool({
     name: 'steward_fleet',
     description:
-      'Query real-time /ops + edge project status, gitSyncAlerts (uncommitted/unpushed/behind/unmerged PR branches), TASKS.md queue (tasksSummary with #slug & AC), full roadmap stages/items (nodes[].items[]), and recent plans; read sanitized ROADMAP.md / TASKS.md / STATUS.md / docs/plans/*.md; mark human todos complete; or dispatch coding tasks by #slug & AC. Always prefer this over raw JSON inspection.',
+      'Query real-time /ops + edge project status, gitSyncAlerts, TASKS.md queue, full roadmap stages/items, and holistic owner portrait & Duo/Atlas memory (panoramic_portrait / recall_memory); read sanitized governance docs; mark human todos complete; or dispatch coding tasks.',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['overview', 'read_doc', 'dispatch_coding', 'complete_todo'],
-        description: 'Operation: overview, read_doc, dispatch_coding, or complete_todo.',
+        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'dispatch_coding', 'complete_todo'],
+        description: 'Operation: overview, read_doc, panoramic_portrait, recall_memory, dispatch_coding, or complete_todo.',
       },
       projectQuery: {
         type: 'string',
         description: 'Project name/slug filter or target (e.g. Andy-web, self-a-web, sugent, airtoken).',
+      },
+      query: {
+        type: 'string',
+        description: 'Search query for recall_memory across StereoscopicAtlas, 5D ledger, and Duo space.',
       },
       docPath: {
         type: 'string',

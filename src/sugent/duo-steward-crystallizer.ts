@@ -21,6 +21,7 @@ import { SymmetricPrivatePocketVault } from "./cognitive-membrane.js";
 import { resolveSugentGatewayConfig, selectModelForRole } from "./gateway.js";
 import { SugentKnowledgeGraph } from "./knowledge-graph.js";
 import { sealExternalEvent } from "./security-envelope.js";
+import type { DuoOwnerPanoramicView } from "./panoramic-confidant.js";
 import type { ModelRole, SugentGatewayConfig } from "./types.js";
 
 export const DUO_STEWARD_PACK_ID = "duo-relationship-steward" as const;
@@ -226,6 +227,14 @@ interface PersistedDuoSpaceState {
   crystals: DuoCrystal[];
   commitments: DuoMicroCommitment[];
   reports: DuoSynthesisReport[];
+  synastrySummary?: string;
+  ownerReflections?: Array<{
+    id: string;
+    kind: "diary" | "reconcile" | "chat_note";
+    date: string;
+    summary: string;
+    mood?: string;
+  }>;
 }
 
 const VALID_CRYSTAL_KINDS = new Set<DuoCrystalKind>([
@@ -616,6 +625,120 @@ export class DuoStewardCrystallizer {
     };
   }
 
+  private ingestOwnerPanoramicArtifacts(params: {
+    spaceId: string;
+    synastrySummary?: string;
+    ownerReflections?: Array<{
+      id: string;
+      kind: "diary" | "reconcile" | "chat_note";
+      date: string;
+      summary: string;
+      mood?: string;
+    }>;
+  }): void {
+    const state = this.loadSpace(params.spaceId);
+    let dirty = false;
+    const cleanSyn = String(params.synastrySummary ?? "").trim();
+    if (cleanSyn && !looksSecret(cleanSyn) && state.synastrySummary !== cleanSyn.slice(0, 800)) {
+      state.synastrySummary = cleanSyn.slice(0, 800);
+      dirty = true;
+    }
+    if (params.ownerReflections?.length) {
+      const list = [...(state.ownerReflections ?? [])];
+      for (const item of params.ownerReflections) {
+        if (!item.summary.trim() || looksSecret(item.summary)) continue;
+        const idx = list.findIndex((x) => x.id === item.id);
+        const normalized = {
+          id: item.id,
+          kind: item.kind,
+          date: item.date,
+          summary: item.summary.trim().slice(0, 280),
+          ...(item.mood ? { mood: item.mood.trim().slice(0, 32) } : {}),
+        };
+        if (idx >= 0) {
+          list[idx] = normalized;
+        } else {
+          list.unshift(normalized);
+        }
+        dirty = true;
+      }
+      state.ownerReflections = list.slice(0, 24);
+    }
+    if (dirty) {
+      this.saveSpace(state);
+    }
+  }
+
+  /**
+   * 面向主理人（`owner:M`）全景大脑的关系记忆回流视图：
+   * - 包含双方共认星晶、待共鸣候选、在途微约定、近期复盘报告、合盘底色以及 M 侧个人记录；
+   * - 伦理与安全硬约束：仅通过 `viewer: "M"` 读取 M 侧私密口袋，物理杜绝触碰伴侣 `W` 的未公开私密口袋。
+   */
+  getOwnerPanoramicView(spaceId?: string): DuoOwnerPanoramicView {
+    const state = this.loadSpace(spaceId);
+    const mNotes = this.pockets
+      .listPocketNotes({ spaceId: state.spaceId, viewer: "M", targetOwner: "M" })
+      .filter((n) => n.owner === "M")
+      .map((n) => ({
+        id: n.id,
+        owner: "M" as const,
+        ...(!n.encrypted && n.content ? { text: n.content } : {}),
+        encrypted: n.encrypted,
+        createdAt: n.createdAt,
+      }));
+
+    return {
+      spaceId: state.spaceId,
+      ...(state.synastrySummary ? { synastrySummary: state.synastrySummary } : {}),
+      crystallizedCrystals: state.crystals
+        .filter((c) => c.status === "crystallized")
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .map((c) => ({
+          id: c.id,
+          kind: c.kind,
+          title: c.title,
+          summary: c.summary,
+          ...(c.triggerSignal ? { triggerSignal: c.triggerSignal } : {}),
+          ...(c.gentleAction ? { gentleAction: c.gentleAction } : {}),
+          updatedAt: c.updatedAt,
+        })),
+      candidateCrystals: state.crystals
+        .filter((c) => c.status === "candidate")
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .map((c) => ({
+          id: c.id,
+          kind: c.kind,
+          title: c.title,
+          summary: c.summary,
+          updatedAt: c.updatedAt,
+        })),
+      activeCommitments: state.commitments
+        .filter((m) => m.status === "active" || m.status === "echoed")
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .map((m) => ({
+          id: m.id,
+          category: m.category,
+          title: m.title,
+          detail: m.detail,
+          proposer: m.proposer,
+          updatedAt: m.updatedAt,
+        })),
+      recentReports: [...state.reports]
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, 6)
+        .map((r) => ({
+          id: r.id,
+          scopeLabel: r.scopeLabel,
+          headline: r.headline,
+          orbitPulseSummary: r.orbitPulseSummary,
+          tensionAndRepair: [...r.tensionAndRepair],
+          createdAt: r.createdAt,
+        })),
+      ownerSidePocketNotes: mNotes,
+      ownerReflections: [...(state.ownerReflections ?? [])],
+    };
+  }
+
   /**
    * 写入或强化单枚星晶；若晋升为 `crystallized`，自动对同 `topicKey` 的旧星晶执行时效排他替代（`superseded`）。
    */
@@ -970,6 +1093,45 @@ export class DuoStewardCrystallizer {
       body: serializedInput,
     });
 
+    const mOwnerReflections: Array<{
+      id: string;
+      kind: "diary" | "reconcile" | "chat_note";
+      date: string;
+      summary: string;
+      mood?: string;
+    }> = [];
+    for (const d of (bundle.diaries ?? []).filter((x) => x.author === "M").slice(0, 10)) {
+      const summary = `${d.title ? `《${d.title}》：` : ""}${d.content}`.trim();
+      if (summary) {
+        mOwnerReflections.push({
+          id: `diary-m-${d.id ?? d.date}-${crypto.createHash("sha256").update(summary).digest("hex").slice(0, 6)}`,
+          kind: "diary",
+          date: d.date || now.slice(0, 10),
+          summary,
+          ...(d.mood ? { mood: d.mood } : {}),
+        });
+      }
+    }
+    for (const r of (bundle.reconciles ?? []).filter((x) => x.author === "M").slice(0, 6)) {
+      const summary = [r.summaryText, r.actionKeep ? `保持:${r.actionKeep}` : "", r.actionAdjust ? `微调:${r.actionAdjust}` : ""]
+        .filter(Boolean)
+        .join("；")
+        .trim();
+      if (summary) {
+        mOwnerReflections.push({
+          id: `reconcile-m-${r.targetMonth || now.slice(0, 7)}`,
+          kind: "reconcile",
+          date: r.targetMonth || now.slice(0, 7),
+          summary,
+        });
+      }
+    }
+    this.ingestOwnerPanoramicArtifacts({
+      spaceId,
+      ...(bundle.synastrySummary ? { synastrySummary: bundle.synastrySummary } : {}),
+      ownerReflections: mOwnerReflections,
+    });
+
     const proposedCommitments: DuoMicroCommitment[] = [];
     for (const rec of bundle.reconciles ?? []) {
       const month = rec.targetMonth || now.slice(0, 7);
@@ -1252,6 +1414,25 @@ export class DuoStewardCrystallizer {
       title: `Duo Chat (${params.speaker})`,
       body: lastUser || "(empty)",
     });
+
+    if (params.speaker === "M") {
+      const mChatNotes =
+        lastUser.trim().length >= 8 && !looksSecret(lastUser)
+          ? [
+              {
+                id: `chat-m-${crypto.createHash("sha256").update(lastUser.trim()).digest("hex").slice(0, 10)}`,
+                kind: "chat_note" as const,
+                date: this.nowIsoFn().slice(0, 10),
+                summary: lastUser.trim(),
+              },
+            ]
+          : [];
+      this.ingestOwnerPanoramicArtifacts({
+        spaceId,
+        ...(params.baselineContext ? { synastrySummary: params.baselineContext } : {}),
+        ownerReflections: mChatNotes,
+      });
+    }
 
     const systemPrompt = buildDuoStewardSystemPrompt({
       speaker: params.speaker,

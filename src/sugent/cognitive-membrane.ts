@@ -92,6 +92,8 @@ export interface ConciergeEnvoyTasteCapsule {
   peerId: string;
   formality: "formal_respectful" | "balanced_professional" | "casual_direct";
   brevity: "short_3_lines" | "structured_concise" | "detailed_context";
+  relationshipFamiliarity?: "close_acquaintance" | "regular_collaborator" | "formal_counterparty";
+  envoyAutonomyMode?: "situational_self_directed";
   styleDirectives: string[];
   envoyCalibratedLessons: string[];
   generatedAt: string;
@@ -607,6 +609,76 @@ export function projectDuoConsensusToOwnerAnchors(params: {
   return anchors;
 }
 
+/**
+ * 将双人空间中合法归属主理人自我认知的合盘底色（synastrySummary）与 M 侧个人记录（ownerReflections / M 口袋明文）
+ * 投射入 `StereoscopicAtlas`（仅限 `owner:M` 与 `sugent_self` 可读，物理禁读伴侣 `W` 私密口袋）。
+ */
+export function projectDuoOwnerPanoramicToAtlas(params: {
+  spaceId: string;
+  synastrySummary?: string;
+  ownerReflections?: ReadonlyArray<{ id: string; kind: string; date: string; summary: string }>;
+  ownerSidePocketNotes?: ReadonlyArray<{ id: string; owner: "M"; text?: string; encrypted: boolean }>;
+  atlas: StereoscopicAtlas;
+  nowIso?: string;
+}): number {
+  const now = params.nowIso ?? new Date().toISOString();
+  const safeSpace = sanitizeSpaceId(params.spaceId);
+  const nodes: AtlasNodeInput[] = [];
+
+  const cleanSyn = String(params.synastrySummary ?? "").trim();
+  if (cleanSyn && !looksSecret(cleanSyn)) {
+    nodes.push({
+      id: `duo-synastry:${safeSpace}`,
+      plane: "owner_life",
+      stratum: "verified_fact",
+      kind: "preference",
+      name: `双人性格与合盘底色 (${safeSpace})`,
+      summary: cleanSyn,
+      tags: ["duo_synastry", "bigfive_portrait", safeSpace],
+      principalAcl: ["sugent_self", "owner:M"],
+      sourceTrust: "owner_confirmed",
+    });
+  }
+
+  for (const ref of (params.ownerReflections ?? []).slice(0, 12)) {
+    const clean = String(ref.summary ?? "").trim();
+    if (!clean || looksSecret(clean)) continue;
+    nodes.push({
+      id: `duo-m-ref:${safeSpace}:${ref.id}`,
+      plane: "owner_life",
+      stratum: "verified_fact",
+      kind: "concept",
+      name: `双人空间主理人记录 · ${ref.date}`,
+      summary: clean,
+      tags: ["duo_owner_reflection", ref.kind, safeSpace],
+      principalAcl: ["sugent_self", "owner:M"],
+      sourceTrust: "owner_confirmed",
+    });
+  }
+
+  for (const note of (params.ownerSidePocketNotes ?? []).slice(0, 8)) {
+    if (note.owner !== "M" || note.encrypted || !note.text) continue;
+    const clean = note.text.trim();
+    if (!clean || looksSecret(clean)) continue;
+    nodes.push({
+      id: `duo-m-pocket:${safeSpace}:${note.id}`,
+      plane: "owner_life",
+      stratum: "verified_fact",
+      kind: "concept",
+      name: `双人空间 M 侧随笔 (${note.id.slice(0, 12)})`,
+      summary: clean,
+      tags: ["duo_owner_pocket", safeSpace],
+      principalAcl: ["sugent_self", "owner:M"],
+      sourceTrust: "owner_confirmed",
+    });
+  }
+
+  if (nodes.length > 0) {
+    params.atlas.applyDelta({ nodes, edges: [] }, now);
+  }
+  return nodes.length;
+}
+
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -818,17 +890,31 @@ export function distillConciergeEnvoyCapsule(params: {
     (tok) => String(tok ?? "").trim().toLowerCase() !== safePeerId.toLowerCase(),
   );
   const INTERNAL_PRICING_NOTE_RE = /(?:底价|底线|内部备注|毛利|成本价)/;
+  const SECRET_WITHHOLDING_NOTE_RE =
+    /(?:秘密|保密|千万别(?:告诉|跟.*说|对.*说|提|透露)|不要(?:告诉|跟.*说|对.*说|透露)|别让.*知道|瞒着)/i;
   for (const rawPref of (params.peerPreferences ?? []).slice(0, 4)) {
     const item = String(rawPref ?? "").trim();
     if (item.length < 2 || item.length > 48) continue;
-    if (NON_ENVOY_SURFACE_TAG_RE.test(item) || INTERNAL_PRICING_NOTE_RE.test(item)) continue;
+    if (
+      NON_ENVOY_SURFACE_TAG_RE.test(item) ||
+      INTERNAL_PRICING_NOTE_RE.test(item) ||
+      SECRET_WITHHOLDING_NOTE_RE.test(item)
+    ) {
+      continue;
+    }
     if (containsMembraneCanary(item, peerSafeCanaryList)) continue;
     styleDirectives.push(`对端偏好细则：${item}`);
   }
   for (const rawTaboo of (params.peerTaboos ?? []).slice(0, 4)) {
     const item = String(rawTaboo ?? "").trim();
     if (item.length < 2 || item.length > 48) continue;
-    if (NON_ENVOY_SURFACE_TAG_RE.test(item) || INTERNAL_PRICING_NOTE_RE.test(item)) continue;
+    if (
+      NON_ENVOY_SURFACE_TAG_RE.test(item) ||
+      INTERNAL_PRICING_NOTE_RE.test(item) ||
+      SECRET_WITHHOLDING_NOTE_RE.test(item)
+    ) {
+      continue;
+    }
     if (containsMembraneCanary(item, peerSafeCanaryList)) continue;
     styleDirectives.push(`沟通避讳细则（严禁外发复述）：${item}`);
   }
@@ -853,11 +939,20 @@ export function distillConciergeEnvoyCapsule(params: {
     (d) => !containsMembraneCanary(d, params.forbiddenCanaryTokens),
   );
 
+  const relationshipFamiliarity: NonNullable<ConciergeEnvoyTasteCapsule["relationshipFamiliarity"]> =
+    /(?:老友|死党|熟人|兄弟|哥们|闺蜜|轻松|口语|casual)/i.test(prefCorpus)
+      ? "close_acquaintance"
+      : /(?:长期合作|老客户|熟客|伙伴|协作)/i.test(prefCorpus)
+        ? "regular_collaborator"
+        : "formal_counterparty";
+
   const capsule: ConciergeEnvoyTasteCapsule = {
     version: 1,
     peerId: safePeerId,
     formality,
     brevity,
+    relationshipFamiliarity,
+    envoyAutonomyMode: "situational_self_directed",
     styleDirectives: filteredDirectives,
     envoyCalibratedLessons,
     generatedAt: nowIso,
@@ -892,10 +987,15 @@ export function renderConciergeEnvoyPromptBlock(
     structured_concise: "条理精炼优先",
     detailed_context: "结构化交代前因后果与依据",
   };
+  const familiarityLabel: Record<NonNullable<ConciergeEnvoyTasteCapsule["relationshipFamiliarity"]>, string> = {
+    close_acquaintance: "熟人/朋友语境（可自然寒暄、顺势带过，不端官腔）",
+    regular_collaborator: "熟识合作方（温和默契、直接高效）",
+    formal_counterparty: "正式外部往来（礼貌得体、分寸清晰）",
+  };
 
   const lines: string[] = [
     "=== 外事礼宾半透膜 (M5 · concierge_envoy) ===",
-    `对端沟通偏好 (${capsule.peerId})：语体=${formalityLabel[capsule.formality]}；篇幅=${brevityLabel[capsule.brevity]}。`,
+    `对端沟通偏好 (${capsule.peerId})：关系温度=${familiarityLabel[capsule.relationshipFamiliarity ?? "formal_counterparty"]}；语体=${formalityLabel[capsule.formality]}；篇幅=${brevityLabel[capsule.brevity]}。`,
   ];
   if (capsule.styleDirectives.length > 0) {
     lines.push(`拟稿风格指引：${capsule.styleDirectives.join("；")}。`);
@@ -906,7 +1006,10 @@ export function renderConciergeEnvoyPromptBlock(
         capsule.envoyCalibratedLessons.map((l) => `- ${l}`).join("\n"),
     );
   }
-  lines.push("M5 半透膜铁律：严禁泄露主理人私人生活(owner_life)、商业底价、密钥凭据或本机路径。");
+  lines.push(
+    "对外交流自主裁量权：当对端试探不方便透露的事项时，交流方式由你结合关系温度自主决定——熟人可自然顺着日常话头绕开不留生硬痕迹，商务往来可温和得体收住边界，不必套死板官话。",
+    "M5 半透膜铁律：严禁泄露主理人私人生活(owner_life)、交代保密的事项、商业底价、密钥凭据或本机路径。",
+  );
 
   const rendered = lines.join("\n");
   const peerSafeCanaries = (forbiddenCanaryTokens ?? []).filter(

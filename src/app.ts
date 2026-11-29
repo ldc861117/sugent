@@ -552,6 +552,8 @@ export class App {
       search: this.search,
       connections: this.connections,
       stewardContextBrief: () => this.stewardService.buildOwnerAgentBrief(),
+      stewardPanoramicRecall: (q) => this.stewardService.recallOwnerPanoramicForDsh(q),
+      onOwnerTurnCompleted: (turn) => this.stewardService.ingestExternalOwnerTurn(turn),
       stewardFleetOp: (p) => this.stewardService.executeDshStewardFleetOp(p),
       onNotice: (text) => this.notice("warn", text),
     });

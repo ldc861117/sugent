@@ -18,6 +18,7 @@ import { SocialImVibeAdapter, type VibePipelineRecord } from "./vibe-coding-pipe
 import type { CapabilityAwarenessSnapshot } from "./capability-awareness.js";
 import type { AuthorizedFileMatch, ReadAuthorizedFileResult } from "./authorized-file-reader.js";
 import type { OpsStewardPendingSnapshot } from "./ops-bridge-client.js";
+import { isSelfPortraitInquiry, type HolisticOwnerPortrait } from "./panoramic-confidant.js";
 
 export interface StewardConversationTurnInput {
   text: string;
@@ -51,6 +52,8 @@ export type StewardConversationIntent =
   | "file_read"
   | "capability_status"
   | "airtoken_ops"
+  | "holistic_portrait"
+  | "earnest_pushback"
   | "dropzone"
   | "llm_agent";
 
@@ -121,11 +124,13 @@ export interface StewardWorkbenchLike {
   mindJournal?: { calibratedLessons?: string[] };
   duoAnchors?: Array<{ id?: string; title: string; detail: string }>;
   loyalDissent?: {
-    kind: "guardrail_warning" | "duo_agreement_mirror" | "goal_commitment_drift";
-    severity: "gentle_mirror" | "firm_boundary";
+    kind: "guardrail_warning" | "duo_agreement_mirror" | "goal_commitment_drift" | "impulsive_overdrive";
+    severity: "gentle_mirror" | "firm_boundary" | "earnest_pushback";
     title: string;
     mirrorMessage: string;
     refId?: string;
+    requiresConsciousConfirm?: boolean;
+    alternativeProposal?: string;
   } | null;
   vibeCoding?: { bindings: RepoBindingRecord[]; pipelines: VibePipelineRecord[] };
   capabilities?: CapabilityAwarenessSnapshot;
@@ -140,6 +145,7 @@ export interface StewardWorkbenchLike {
 }
 export interface StewardConversationHostPort<TWorkbench extends StewardWorkbenchLike = StewardWorkbenchLike> {
   getWorkbench(callerDomain?: CallerAccessDomain): TWorkbench;
+  getHolisticOwnerPortrait?(): HolisticOwnerPortrait;
   submitDropzone(input: {
     text: string;
     channel?: DropzoneChannel;
@@ -661,6 +667,40 @@ export class StewardConversationEngine<TWorkbench extends StewardWorkbenchLike =
     if (pendingRes) return pendingRes;
 
     const wb = this.host.getWorkbench(domain);
+    if (domain === "owner_private" && isSelfPortraitInquiry(text) && this.host.getHolisticOwnerPortrait) {
+      const portrait = this.host.getHolisticOwnerPortrait();
+      return {
+        ok: true,
+        intent: "holistic_portrait",
+        reply: portrait.renderedNaturalPortraitReply,
+        workbench: wb,
+      };
+    }
+    if (
+      domain === "owner_private" &&
+      wb.loyalDissent?.kind === "impulsive_overdrive" &&
+      wb.loyalDissent.requiresConsciousConfirm
+    ) {
+      await this.host.submitDropzone({
+        text: `暂存备忘（劝阻暂缓执行）：${text}`,
+        channel: input.channel ?? "web_ui",
+        callerDomain: domain,
+        partition: "work_project",
+      });
+      const updatedWb = this.host.getWorkbench(domain);
+      const reply = [
+        wb.loyalDissent.mirrorMessage,
+        wb.loyalDissent.alternativeProposal ?? "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      return {
+        ok: true,
+        intent: "earnest_pushback",
+        reply,
+        workbench: updatedWb,
+      };
+    }
     if (domain === "owner_private" && this.host.handleAirTokenShortcut) {
       const atRes = await this.host.handleAirTokenShortcut(text, domain);
       if (atRes.handled && atRes.reply) {

@@ -116,3 +116,8 @@
    - 汇总数字导致回答“P3.2 前还有哪些前置待办”时无法看到已完成列表与全部阶段；而离线 `edge-tentacle` 旧脉冲无条件覆盖 `/ops` 会制造状态卡与 `running` 僵死回退。正解是在 `edge-tentacle-hub` 中完整同步 `nodes[].items[]` 与 `recentPlans[]`，同时在 `StewardHostService` 落盘持久化 `ops-remote-snapshot.json` 并按状态卡时间做新旧裁决、对离线节点清除僵死 `running`。
 2. **用 `amb-steward-fleet.mjs` 回环插件打通 DSH 主对话，严守 `packages/dsh-superagent/` 零侵入铁律**：
    - 不改 DSH 上游包，直接在 `dsh-runtime/plugins/amb-steward-fleet.mjs` 注册 `steward_fleet` 原生工具并通过 `/dsh/steward-fleet` 直连宿主 `StewardHostService`（支持跨节点 `read_repo_doc` 静默只读与群聊/观察规则强制隔离），根治“主对话只能用 bash 翻 `/data` JSON 盲猜”的割裂问题。
+
+### 2026-11-28 Wave P6：全景知己意识统合、双人主权回流与准则自治决策
+- **对内全知统合 vs 对外准则投射**：面向主理人本人时彻底废除“把各渠道/容器切成失忆孤岛”的机械隔离，通过 `AgentManager` 薄钩子（`stewardPanoramicRecall` / `onOwnerTurnCompleted`）与 `amb-steward-fleet`（`panoramic_portrait` / `recall_memory`）将 Web DSH 会话与顶层管家主脑合二为一；对外及跨伴侣边界继续由 `CognitiveMembrane`（`M1–M5`）守口。
+- **`duo-site` 回流伦理边界**：双人空间中的合盘底色（`synastrySummary`）、共认星晶、在途微约定、阶段报告以及主理人本人（`M`）的日笺与 `M` 侧口袋随笔全量回流至主脑立体人像；伴侣（`W`）单方日笺与 `W` 私密口袋保持物理硬隔离（`viewer: "M"` 锁死，零越权读取）。
+- **三阶知己侧写、场合门控与诚实劝阻**：区分一阶确凿事实（零编造）与二阶行为折射侧写（主动推演并坦诚欢迎纠偏），用 1～2 个情境好奇替代挂号单式填表盘问；`classifyDuoContextRelevance` 确保感情与双人约定后台常驻算总账、前台纯公事不生硬歪楼；深夜熬穿开新坑触发 `EARNEST_PUSHBACK_HOLD` 暂存备忘并认真劝阻，待主理人显式清醒确认后放行；“有个秘密别告诉某人”自动锁入 `hard_redline` 并从 `M5` 外事提示词剥离秘密本体，同时赋予外事信使按熟络度自主拿捏周旋话术的自由度。

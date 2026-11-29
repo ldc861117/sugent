@@ -77,10 +77,16 @@ import {
   distillPartnerWeatherCapsule,
   distillRelationalHeuristicToSelfCore,
   projectDuoConsensusToOwnerAnchors,
+  projectDuoOwnerPanoramicToAtlas,
   renderWeatherCapsuleForDuoPrompt,
   type OwnerDuoAnchor,
   type PartnerWeatherCapsule,
 } from "./cognitive-membrane.js";
+import {
+  buildHolisticOwnerPortrait,
+  type DuoOwnerPanoramicView,
+  type HolisticOwnerPortrait,
+} from "./panoramic-confidant.js";
 import { SuspendedRoundStore } from "./receipt-protocol.js";
 import {
   StewardshipLedger,
@@ -743,6 +749,7 @@ export class SugentStewardHostService {
     });
     this.conversationEngine = new StewardConversationEngine({
       getWorkbench: (d) => this.getWorkbench(d),
+      getHolisticOwnerPortrait: () => this.buildHolisticOwnerPortraitSnapshot(),
       submitDropzone: (i) => this.submitDropzone(i),
       mutateTrust: (i) => this.mutateTrust(i),
       mutateGoal: (i) => this.mutateGoal(i),
@@ -791,6 +798,8 @@ export class SugentStewardHostService {
       onRouteAttemptOutcome: (ev) => this.adaptiveRouter.recordAttemptOutcome(ev),
       toolsPort: {
         getWorkbench: (d) => this.getWorkbench(d),
+        getHolisticOwnerPortrait: () => this.buildHolisticOwnerPortraitSnapshot(),
+        getOwnerDuoPanoramicView: () => this.getOwnerDuoPanoramicView(),
         queryLedger: (q, d) => this.ledger.queryContext(q, d),
         findArchiveResources: (q, d) => this.ledger.findArchiveResources(q, d),
         recallKnowledgeSubgraph: (q) => {
@@ -3489,12 +3498,25 @@ export class SugentStewardHostService {
     return projectDuoConsensusToOwnerAnchors({ vault, nowIso: this.nowIsoFn() });
   }
 
-  syncDuoMembraneToAtlas(spaceId?: string): { anchors: OwnerDuoAnchor[]; heuristicsCount: number } {
+  getOwnerDuoPanoramicView(spaceId?: string): DuoOwnerPanoramicView {
+    return this.duoCrystallizer.getOwnerPanoramicView(spaceId);
+  }
+
+  syncDuoMembraneToAtlas(spaceId?: string): { anchors: OwnerDuoAnchor[]; heuristicsCount: number; ownerPanoramicNodes: number } {
     const nowIso = this.nowIsoFn();
     const vault = this.duoCrystallizer.getVaultSnapshot(spaceId);
     const anchors = projectDuoConsensusToOwnerAnchors({ vault, atlas: this.atlas, nowIso });
     const heuristics = distillRelationalHeuristicToSelfCore({ vault, atlas: this.atlas, nowIso });
-    return { anchors, heuristicsCount: heuristics.length };
+    const pano = this.duoCrystallizer.getOwnerPanoramicView(spaceId);
+    const ownerPanoramicNodes = projectDuoOwnerPanoramicToAtlas({
+      spaceId: pano.spaceId,
+      ...(pano.synastrySummary ? { synastrySummary: pano.synastrySummary } : {}),
+      ownerReflections: pano.ownerReflections,
+      ownerSidePocketNotes: pano.ownerSidePocketNotes,
+      atlas: this.atlas,
+      nowIso,
+    });
+    return { anchors, heuristicsCount: heuristics.length, ownerPanoramicNodes };
   }
 
   getDuoWeatherCapsule(spaceId?: string): PartnerWeatherCapsule {
@@ -3803,6 +3825,23 @@ export class SugentStewardHostService {
         callerDomain: "owner_private",
       });
     }
+    if (op === "panoramic_portrait") {
+      await this.refreshRemoteOpsSnapshot().catch(() => undefined);
+      this.syncDuoMembraneToAtlas();
+      const portrait = this.buildHolisticOwnerPortraitSnapshot();
+      return {
+        ok: true,
+        portrait,
+      };
+    }
+    if (op === "recall_memory") {
+      const q = String(args.query ?? args.projectQuery ?? "").trim();
+      return {
+        ok: true,
+        query: q,
+        panoramicRecallText: this.recallOwnerPanoramicForDsh(q),
+      };
+    }
     if (params.isObserveRule) {
       return { ok: false, errorCode: "OBSERVE_RULE_READ_ONLY", error: "只读观察规则禁止执行写操作" };
     }
@@ -3815,6 +3854,32 @@ export class SugentStewardHostService {
       const title = String(args.title ?? "").trim();
       const prompt = String(args.prompt ?? "").trim();
       if (!title || !prompt) return { ok: false, errorCode: "MISSING_TITLE_OR_PROMPT" };
+      const snap = this.ledger.snapshotForCaller("owner_private");
+      const dissent = detectLoyalDissentSignal({
+        userText: `${title}\n${prompt}`,
+        activeGoals: snap.goals,
+        openCommitments: snap.commitments,
+        guardrails: snap.guardrails,
+        duoAnchors: this.getOwnerDuoAnchors(),
+        nowIso: this.nowIsoFn(),
+      });
+      if (dissent?.kind === "impulsive_overdrive" && dissent.requiresConsciousConfirm) {
+        this.ledger.upsertResource(
+          {
+            partition: "work_project",
+            kind: "personal_archive",
+            title: `暂存备忘（劝阻暂缓执行）：${title.slice(0, 80)}`,
+            metadata: { source: "earnest_pushback_hold" },
+          },
+          this.nowIsoFn(),
+        );
+        return {
+          ok: false,
+          errorCode: "EARNEST_PUSHBACK_HOLD",
+          reason: dissent.mirrorMessage,
+          ...(dissent.alternativeProposal ? { alternativeProposal: dissent.alternativeProposal } : {}),
+        };
+      }
       return this.dispatchEdgeAntigravity({
         title,
         prompt,
@@ -3823,6 +3888,118 @@ export class SugentStewardHostService {
       });
     }
     return { ok: false, errorCode: `UNKNOWN_OP:${op}` };
+  }
+
+  buildHolisticOwnerPortraitSnapshot(): HolisticOwnerPortrait {
+    this.syncAtlasFromKnowledgeGraph();
+    this.syncDuoMembraneToAtlas();
+    const ledger = this.ledger.snapshotForCaller("owner_private");
+    const fleet = this.getMergedOpsFleetSnapshot();
+    const duoView = this.getOwnerDuoPanoramicView();
+    const duoWeather = this.getDuoWeatherCapsule(duoView.spaceId);
+    const atlasRecalled = this.atlas.recallStereoscopic("", {
+      callerPrincipals: ["sugent_self", "owner:M"],
+      maxNodes: 24,
+    });
+    const runningSessionCount = (this.lastScanResult?.sessions ?? []).filter((s) => s.isRunning).length;
+    return buildHolisticOwnerPortrait({
+      ledger,
+      atlasNodes: atlasRecalled.nodes,
+      fleetProjects: fleet?.projects ?? [],
+      duoView,
+      duoWeather,
+      mindJournal: this.mindLoop.getMindJournalSnapshot(12),
+      runningSessionCount,
+      nowIso: this.nowIsoFn(),
+    });
+  }
+
+  /**
+   * 供 Web/DSH 主理人一对一会话的 `recall` 工具无缝调取宿主机全景立体记忆（五维账本 + Atlas + duo-site M/共创域 + 知己侧写），
+   * 彻底消除“容器沙盒无法读取 `/data` 图谱与账本”的双脑割裂。
+   */
+  recallOwnerPanoramicForDsh(query = ""): string {
+    this.syncAtlasFromKnowledgeGraph();
+    this.syncDuoMembraneToAtlas();
+    const q = String(query ?? "").trim();
+    const portrait = this.buildHolisticOwnerPortraitSnapshot();
+    if (!q) {
+      return portrait.renderedBriefForLlm;
+    }
+    const ledgerHits = this.ledger.queryContext(q, "owner_private");
+    const atlasHits = this.atlas.recallStereoscopic(q, {
+      callerPrincipals: ["sugent_self", "owner:M"],
+      maxHops: 2,
+      maxNodes: 12,
+    });
+    const duoView = this.getOwnerDuoPanoramicView();
+    const qLower = q.toLowerCase();
+    const duoMatches = [
+      ...(duoView.synastrySummary && (duoView.synastrySummary.toLowerCase().includes(qLower) || /duo|双人|星晶|性格|大五|合盘|了解我|懂我|画像/.test(qLower))
+        ? [`[双人合盘与性格底色] ${duoView.synastrySummary}`]
+        : []),
+      ...duoView.crystallizedCrystals
+        .filter((c) => `${c.title} ${c.summary} ${c.gentleAction ?? ""}`.toLowerCase().includes(qLower) || /duo|双人|星晶|关系|了解我|懂我/.test(qLower))
+        .slice(0, 6)
+        .map((c) => `[共认星晶·${c.kind}] ${c.title}：${c.summary}${c.gentleAction ? `（${c.gentleAction}）` : ""}`),
+      ...duoView.activeCommitments
+        .filter((m) => `${m.title} ${m.detail}`.toLowerCase().includes(qLower) || /duo|双人|约定|了解我|懂我/.test(qLower))
+        .slice(0, 5)
+        .map((m) => `[双人微约定] ${m.title}：${m.detail}`),
+      ...duoView.ownerReflections
+        .filter((r) => r.summary.toLowerCase().includes(qLower) || /duo|双人|日笺|复盘|了解我|懂我/.test(qLower))
+        .slice(0, 5)
+        .map((r) => `[M侧记录·${r.date}] ${r.summary}`),
+    ];
+    const sections: string[] = [];
+    if (atlasHits.nodes.length > 0) {
+      sections.push(
+        "【宿主机立体图谱命中 (StereoscopicAtlas)】\n" +
+          atlasHits.nodes.map((n) => `- [${n.plane}|${n.stratum}] ${n.name}：${n.summary}`).join("\n"),
+      );
+    }
+    if (ledgerHits.goals.length || ledgerHits.commitments.length || ledgerHits.guardrails.length || ledgerHits.relationships.length) {
+      const lLines: string[] = [];
+      for (const g of ledgerHits.goals) lLines.push(`- [北极星目标] ${g.title}（${g.northStarCriterion}）`);
+      for (const c of ledgerHits.commitments) lLines.push(`- [承诺待办] ${c.summary}（${c.counterpartyOrRef}）`);
+      for (const gr of ledgerHits.guardrails) lLines.push(`- [红线/品味] ${gr.statement}`);
+      for (const r of ledgerHits.relationships) lLines.push(`- [联系人] ${r.name}（偏好:${r.preferences.join(";") || "无"} | 忌讳:${r.taboos.join(";") || "无"}）`);
+      sections.push("【五维生命账本命中】\n" + lLines.join("\n"));
+    }
+    if (duoMatches.length > 0) {
+      sections.push("【双人空间回流命中 (duo-site M+共创域，已物理隔离伴侣私密口袋)】\n" + duoMatches.map((x) => `- ${x}`).join("\n"));
+    }
+    if (/了解我|懂我|画像|性格|我是怎样/.test(qLower)) {
+      sections.push(portrait.renderedBriefForLlm);
+    }
+    return sections.join("\n\n");
+  }
+
+  /**
+   * 吸收来自网页主对话窗（DSH 1v1 主理人会话）完成的回合，打通回合后异步记忆沉淀与隐式反馈校准。
+   */
+  ingestExternalOwnerTurn(turn: { channel: string; userText: string; assistantReply: string }): void {
+    const userText = String(turn.userText ?? "").trim();
+    const assistantReply = String(turn.assistantReply ?? "").trim();
+    if (!userText || !assistantReply) return;
+    const surface: SiliconSurfaceId =
+      turn.channel === "weixin" || turn.channel === "feishu" ? "im_owner" : "steward_hub";
+    try {
+      const tier0Hit = this.mindLoop.digestUserFeedbackTurn({ userText, surface }, this.nowIsoFn());
+      if (tier0Hit) {
+        if (this.tier0DigestedTurnKeys.size > 64) this.tier0DigestedTurnKeys.clear();
+        this.tier0DigestedTurnKeys.add(`${turn.channel}:${userText}`);
+      }
+      this.mindLoop.extractTurnJudgmentDeterministically({ userText, assistantReply, surface }, this.nowIsoFn());
+    } catch {
+      /* ignore secret-like content */
+    }
+    this.postTurnDigester.scheduleTurnDigest({
+      userText,
+      assistantReply,
+      channel: turn.channel || "web_ui",
+      peerId: "owner",
+    });
   }
 
   buildOwnerAgentBrief(): string {
@@ -3842,9 +4019,21 @@ export class SugentStewardHostService {
       .allNodes()
       .filter((n) => n.plane.startsWith("domain_work") && (n.stratum === "crystallized_wisdom" || n.stratum === "verified_fact"))
       .slice(-4);
+    const duoView = this.getOwnerDuoPanoramicView();
     const parts = [charter];
     if (guards.length) parts.push(`【红线与墓碑】\n${guards.map((g) => `- ${g.statement}`).join("\n")}`);
     if (domainNodes.length) parts.push(`【工程与武器包沉淀 (domain_work)】\n${domainNodes.map((n) => `- [${n.plane}] ${n.name}：${n.summary}`).join("\n")}`);
+    if (duoView.synastrySummary || duoView.crystallizedCrystals.length || duoView.activeCommitments.length) {
+      const duoLines: string[] = [];
+      if (duoView.synastrySummary) duoLines.push(`- 性格与合盘底色：${duoView.synastrySummary}`);
+      for (const c of duoView.crystallizedCrystals.slice(0, 4)) {
+        duoLines.push(`- 共认星晶「${c.title}」：${c.summary}`);
+      }
+      for (const m of duoView.activeCommitments.slice(0, 3)) {
+        duoLines.push(`- 在途双人微约定「${m.title}」：${m.detail}`);
+      }
+      parts.push(`【双人空间记忆摘要 (duo-site M+共创域 · 后台算总账，前台看场合不生硬歪楼)】\n${duoLines.join("\n")}`);
+    }
     const fleet = this.getMergedOpsFleetSnapshot();
     const focusLines = (fleet?.projects ?? [])
       .filter((p) => p.stage === "focus" || p.status === "running" || p.boardStatus === "pending_review" || p.gitSync?.needsAttention)
@@ -3865,8 +4054,9 @@ export class SugentStewardHostService {
         return `- ${p.displayName || p.projectKey} [${p.boardStatus || p.status || "idle"}${rmStr}${tkStr}${gsStr}]${goal}`;
       });
     parts.push([
-      "【全域项目脉冲与零盲区工具指引】",
+      "【全域项目脉冲与全景知己工具指引】",
       ...(focusLines.length ? focusLines : ["- 暂无本地脉冲快照，可调用 steward_fleet(action='overview') 实时拉取。"]),
+      "- 凡主理人询问你对他的了解/画像/性格/关系共识，务必调用 `steward_fleet(action='panoramic_portrait')` 或无参 `recall()` 实时拉取宿主机立体图谱、五维账本与 `duo-site` 记忆（已通过回环桥全量打通，严禁声称“容器沙盒无法读取 `/data` 图谱与账本”或“对你本人了解为空”），并以敏锐知己视角做三阶立体侧写，顺势至多问 1~2 个具体小好奇。",
       "- 凡主理人询问任意项目进展、哪些代码未合入/未同步、路线图或 TASKS.md 工单队列（#slug 与 AC），或需跨端派单/销账，务必优先调用 `steward_fleet`（`overview` 含 `gitSyncAlerts` 与 `tasksSummary`；`read_doc` 支持 `ROADMAP.md` / `TASKS.md` / `STATUS.md` / `docs/plans/*.md`；派单优先引用 `#slug` 与 `AC:`）。",
     ].join("\n"));
     return parts.join("\n\n");

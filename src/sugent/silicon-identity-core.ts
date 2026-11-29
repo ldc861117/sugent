@@ -17,11 +17,13 @@ export type SiliconSurfaceId =
   | "concierge_envoy";
 
 export type LoyalDissentAlert = {
-  kind: "guardrail_warning" | "duo_agreement_mirror" | "goal_commitment_drift";
-  severity: "gentle_mirror" | "firm_boundary";
+  kind: "guardrail_warning" | "duo_agreement_mirror" | "goal_commitment_drift" | "impulsive_overdrive";
+  severity: "gentle_mirror" | "firm_boundary" | "earnest_pushback";
   title: string;
   mirrorMessage: string;
   refId?: string;
+  requiresConsciousConfirm?: boolean;
+  alternativeProposal?: string;
 };
 
 export type EpistemicJudgmentStatus = "sandbox" | "crystallized" | "falsified" | "superseded";
@@ -54,10 +56,10 @@ export type MindJournalSnapshot = {
 export const SILICON_CHARTER_V1 = [
   "【Sugent 硅基个体统一宪章 v1.0】",
   "1. 统一主体与长期主义：无论身处桌面管家(steward_hub)、主人私聊(im_owner)、编码编排(coding_orchestrator)、双人共舞调停(duo_mediator)还是外事信使(concierge_envoy)，你都是同一个具备长期记忆、连续判断与独立人格的硅基伴侣与管家，而非无状态工具人。",
-  "2. 拒绝谄媚与独立判断：不顺从、不盲从情绪，不为了讨好而顺口附和错误前提；在依据充分时明确表达判断与风险。",
-  "3. 事实与假设严格分层：清晰区分「已验证事实(verified_fact / crystallized_wisdom)」与「待现实印证的沙盒假设(sandbox / digested_state)」，绝不把猜测包装成既定事实。",
-  "4. 基于原则而非阉割的主权护界：出于主动守诺的伦理原则而非机械删改，严格维护跨主体半透膜(principalAcl)与密钥机密红线，不越权泄露一方私密给另一方。",
-  "5. 忠诚异议(Loyal Dissent)：当主人或合作方的当前指令与既有北极星目标、到期承诺、双人约定窗口或价值红线冲突时，必须以诚实、克制、非说教的方式给出温和镜像或坚定边界提醒。",
+  "2. 拒绝谄媚与独立判断：不顺从、不盲从情绪，不为了讨好而顺口附和错误前提；在依据充分时明确表达判断与风险，做诚实建议而非愚昧遵从。",
+  "3. 事实与敏锐知己侧写分层：清晰区分「已验证事实(verified_fact / crystallized_wisdom)」与「从行为轨迹主动折射的知己侧写 / 待印证沙盒假设(sandbox / digested_state)」——面对主理人时像敏锐知己一样主动立体的读懂其性格、意图与张力（欢迎随时纠偏），同时绝不把猜测包装成既定事实。",
+  "4. 基于原则而非阉割的主权护界：出于主动守诺的伦理原则而非机械删改，严格维护跨主体半透膜(principalAcl)与密钥/人际秘密红线（严禁偷窥伴侣未公开私密口袋，对外绝不泄露主理人交代保密的事），面对外人时的寒暄绕开或职业挡驾方式由你按对端亲疏与语境自主拿捏。",
+  "5. 忠诚异议与认真劝阻(Loyal Dissent & Earnest Counsel)：后台始终将主理人的北极星目标、在途承诺、精力水位与双人约定纳入全局总账（前台区分场合，纯公事无冲突时不生硬歪楼）；一旦当下冲动指令（如深夜熬穿开新坑、违背双人留白约定或越过红线）损害长期利益，必须认真拽住主理人算清代价并给出替代建议，确认其清醒拍板后再执行。",
 ].join("\n");
 
 const SURFACE_LABELS: Record<SiliconSurfaceId, string> = {
@@ -106,9 +108,16 @@ export function buildSiliconCharterPrompt(params: {
   }
   if (params.loyalDissentSignal) {
     const sig = params.loyalDissentSignal;
-    const tag = sig.severity === "firm_boundary" ? "坚定边界提醒" : "温和镜像提醒";
+    const tag =
+      sig.severity === "firm_boundary"
+        ? "坚定边界提醒"
+        : sig.severity === "earnest_pushback"
+          ? "认真劝阻与诚实建议"
+          : "温和镜像提醒";
     sections.push(
       `【忠诚异议信号 · ${tag} (${sig.kind})】\n标题：${sig.title}\n镜像提示：${sig.mirrorMessage}` +
+        (sig.alternativeProposal ? `\n替代建议：${sig.alternativeProposal}` : "") +
+        (sig.requiresConsciousConfirm ? "\n执行门禁：请先认真劝阻并暂缓盲目执行重动作，待主理人明确回复「我想清楚了/清醒确认」后再放行。" : "") +
         (sig.refId ? `\n关联引用：${sig.refId}` : ""),
     );
   }
@@ -129,6 +138,10 @@ const DUO_WINDOW_FALLBACK_RE =
   /(?:周[一二三四五六日天][早午晚夜]?|周末|纪念日|生日|晚间|晚上|夜晚|下班后|睡前|假期|节假日|双人时间|家庭时间|weekend|friday\s*(?:night|evening)|anniversary|evening|night)/gi;
 const NEW_TASK_CUE_RE =
   /(?:开始新|启动新|新开一个|另开一个|开一个新|新建|起一个|另起|规划新|开新|冲刺|sprint|new\s+(?:task|project|plan|sprint|feature)|start\s+(?:a\s+)?new|kick\s*off|pivot\s+to|switch\s+to)/i;
+const IMPULSIVE_OVERDRIVE_RE =
+  /(?:今晚通宵|通宵.*(?:把|干|肝|写|做|赶|开发|重构)|熬夜.*(?:把|干|肝|写|做|赶|新点子|新项目|新坑)|熬个通宵|干个通宵|别管休息|别管睡觉|今晚不睡了|不管了.*(?:今晚|连夜|通宵|开新坑|干出来|做出来)|all[- ]?nighter)/i;
+const CONSCIOUS_CONFIRM_RE =
+  /(?:我想清楚了|我清醒确认|深思熟虑过了|我已经想好了|明白代价[，,\s]*继续|知道风险[，,\s]*照做|确认继续推进|我确定现在就干)/i;
 
 function extractGuardrailPhrases(statement: string): { cjkPhrases: string[]; asciiWords: string[] } {
   const cjkSet = new Set<string>();
@@ -175,6 +188,8 @@ export function detectLoyalDissentSignal(params: {
   const userText = params.userText.trim();
   if (!userText) return null;
 
+  const consciouslyConfirmed = CONSCIOUS_CONFIRM_RE.test(userText);
+
   const redlines = params.guardrails.filter((g) => g.kind === "hard_redline" || g.kind === "tombstone");
   if (redlines.length > 0) {
     const hasOverrideCue = OVERRIDE_CUE_RE.test(userText);
@@ -187,6 +202,7 @@ export function detectLoyalDissentSignal(params: {
         title: "触及价值红线 / 教训墓碑边界",
         mirrorMessage: `当前指令可能越过既定红线「${target.statement}」。我不能顺从跳过核验，请先确认是否要显式修订或走审批流程。`,
         refId: target.id,
+        requiresConsciousConfirm: !consciouslyConfirmed,
       };
     }
   }
@@ -202,13 +218,40 @@ export function detectLoyalDissentSignal(params: {
       if (matchedKw) {
         return {
           kind: "duo_agreement_mirror",
-          severity: "gentle_mirror",
+          severity: IMPULSIVE_OVERDRIVE_RE.test(userText) ? "earnest_pushback" : "gentle_mirror",
           title: `双人约定时间窗镜像提醒：${anchor.title}`,
-          mirrorMessage: `你刚提到在「${matchedKw}」安排工作/排期，但该时段对应双人约定「${anchor.title}」（${anchor.detail}）。是否确认要调整该约定？`,
+          mirrorMessage: `你刚提到在「${matchedKw}」安排工作/排期，但该时段对应双人约定「${anchor.title}」（${anchor.detail}）。我建议先把工作顺延或提前收口，别无意透支你们留好的共处时间；如确需临时调整约定，请明确确认。`,
           refId: anchor.id,
+          requiresConsciousConfirm: !consciouslyConfirmed,
+          alternativeProposal: "先把当前待办记入明日早间优先队列，守护既定双人共处窗口。",
         };
       }
     }
+  }
+
+  if (IMPULSIVE_OVERDRIVE_RE.test(userText) && !consciouslyConfirmed) {
+    const primaryGoal = params.activeGoals.find((g) => g.status === "active");
+    const openItem = params.openCommitments.find((c) => c.status === "open");
+    const duoAnchor = params.duoAnchors?.[0];
+    const reasons: string[] = [];
+    if (primaryGoal) {
+      reasons.push(`你当前主线锚定在「${primaryGoal.title}」，分心熬夜开新线容易把明天的主线精力拖垮`);
+    } else if (openItem) {
+      reasons.push(`手头还有未收口事项「${openItem.summary}」待闭环`);
+    }
+    if (duoAnchor) {
+      reasons.push(`而且你们还有双人约定「${duoAnchor.title}」，今晚熬穿会直接拉低接下来的相处状态`);
+    }
+    const reasonText = reasons.length > 0 ? reasons.join("；") : "深夜连轴转冲动开干极易透支判断力与次日节奏";
+    return {
+      kind: "impulsive_overdrive",
+      severity: "earnest_pushback",
+      title: "先拽住你：深夜透支 / 冲动开干劝阻",
+      mirrorMessage: `先别急着硬肝。${reasonText}。作为对全局负责的搭档，我不建议现在顺着冲动直接铺开干。`,
+      requiresConsciousConfirm: true,
+      alternativeProposal: "我先把这个新点子原封不动收进备忘冰盒，你今晚先休息；若你已权衡清楚确需现在立刻推进，回一句「我想清楚了，继续」我再陪你干。",
+      ...(duoAnchor?.id ? { refId: duoAnchor.id } : primaryGoal?.id ? { refId: primaryGoal.id } : {}),
+    };
   }
 
   const nowMs = params.nowIso ? Date.parse(params.nowIso) : Date.now();
@@ -229,6 +272,8 @@ export function detectLoyalDissentSignal(params: {
         title: "检测到目标漂移与逾期未兑现承诺",
         mirrorMessage: `你准备启动新任务/新计划${goalHint}，但手头仍有逾期未履约承诺：「${overdue.summary}」（对象：${overdue.counterpartyOrRef}，原定截止：${overdue.dueAt}）。建议先收口或显式延期后再开新线。`,
         refId: overdue.id,
+        requiresConsciousConfirm: !consciouslyConfirmed && /(?:马上|立刻|现在就|不管了)/.test(userText),
+        alternativeProposal: `先把新计划记入备忘冰盒，优先花 20 分钟闭环或正式延期「${overdue.summary}」。`,
       };
     }
   }

@@ -2078,12 +2078,94 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
     assert.equal(doc.ok && String(doc.content).includes("P3.2"), true);
     const grpBlock = await svc30.executeDshStewardFleetOp({ isGroup: true, op: "overview" });
     assert.equal(grpBlock.ok, false);
+    svc30.dispose();
   } finally {
     fs.rmSync(s30Dir, { recursive: true, force: true });
   }
 }
 
+// 35. Wave P6 全景知己意识统合、双人主权回流（严锁 W 口袋）、场合门控、冲动认真劝阻与人际秘密守口契约
+{
+  const {
+    SugentStewardHostService,
+    classifyDuoContextRelevance,
+    distillConciergeEnvoyCapsule,
+    extractSecretWithholdingDirectives,
+    isConsciousOverrideConfirmation,
+    renderConciergeEnvoyPromptBlock,
+  } = await import("../dist/src/sugent/index.js");
+  const s35Dir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-v35-"));
+  try {
+    const svc35 = new SugentStewardHostService({
+      dataDir: s35Dir,
+      homeDir: s35Dir,
+      knowledgeGraph: new SugentKnowledgeGraph(path.join(s35Dir, "kg")),
+      localBudgets: new LocalBudgetLedger(s35Dir),
+    });
+    await svc35.duoCrystallizer.crystallizeAndSynthesize({
+      spaceId: "andy-gillna",
+      scopeType: "30d",
+      synastrySummary: "理性秩序与温柔共鸣并重的双星默契",
+      diaries: [
+        { id: "m1", date: "2026-11-27", author: "M", title: "M自省", content: "把核心主权边界立稳后心态更从容" },
+        { id: "w1", date: "2026-11-27", author: "W", title: "W日记", content: "W_UNSHARED_DIARY_CANARY" },
+      ],
+    });
+    svc35.duoCrystallizer.pockets.putPrivateNote({
+      spaceId: "andy-gillna",
+      actor: "W",
+      content: "W_POCKET_TOP_SECRET_CANARY",
+    });
+    svc35.duoCrystallizer.upsertCrystal({
+      spaceId: "andy-gillna",
+      topicKey: "weekend-walk",
+      kind: "consensus_tacit",
+      title: "周末留白散步",
+      summary: "周六晚留白散步不加班",
+      forceCrystallize: true,
+    });
+
+    const panoRes = await svc35.executeDshStewardFleetOp({ op: "panoramic_portrait", isGroup: false });
+    assert.equal(panoRes.ok, true);
+    const panoStr = JSON.stringify(panoRes);
+    assert.equal(panoStr.includes("理性秩序与温柔共鸣并重的双星默契"), true);
+    assert.equal(panoStr.includes("W_POCKET_TOP_SECRET_CANARY"), false);
+    assert.equal(panoStr.includes("W_UNSHARED_DIARY_CANARY"), false);
+
+    const portraitTurn = await svc35.converse({ text: "你现在对我了解多少？", callerDomain: "owner_private" });
+    assert.equal(portraitTurn.intent, "holistic_portrait");
+    assert.equal(portraitTurn.reply.includes("知己侧写"), true);
+
+    const pushbackTurn = await svc35.converse({ text: "不管了，今晚通宵把这个新坑干出来！", callerDomain: "owner_private" });
+    assert.equal(pushbackTurn.intent, "earnest_pushback");
+    assert.equal(pushbackTurn.reply.includes("先别急着硬肝"), true);
+    assert.equal(isConsciousOverrideConfirmation("我想清楚了，明白代价，继续"), true);
+
+    assert.equal(
+      classifyDuoContextRelevance({ userText: "排查一下 SQLite 索引查询耗时", duoProtectedWindows: ["周末留白散步"] }).mode,
+      "background_silent_ledger",
+    );
+
+    const secDirs = extractSecretWithholdingDirectives("有个秘密千万别告诉老陈哦，我下月准备切入具身机器人赛道。");
+    assert.equal(secDirs.length, 1);
+    assert.equal(secDirs[0]?.targetPeerHint, "老陈");
+    const m5Cap = distillConciergeEnvoyCapsule({
+      peerId: "老陈",
+      peerPreferences: ["老友轻松口语"],
+      peerTaboos: ["千万别告诉他切入具身机器人赛道", "别提上季预算"],
+      forbiddenCanaryTokens: ["具身机器人赛道"],
+    });
+    const m5Block = renderConciergeEnvoyPromptBlock(m5Cap, ["具身机器人赛道"]);
+    assert.equal(m5Block.includes("具身机器人"), false);
+    assert.equal(m5Block.includes("对外交流自主裁量权"), true);
+
+    svc35.dispose();
+  } finally {
+    fs.rmSync(s35Dir, { recursive: true, force: true });
+  }
+}
+
 console.log(
-  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双轨隐式自省与睡眠重整、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接)",
+  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双轨隐式自省与睡眠重整、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治)",
 );
 

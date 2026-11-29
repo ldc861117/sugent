@@ -39,6 +39,13 @@ import type { ChatHistoryRecallResult, RecallChatHistoryInput } from "./chat-tra
 import type { EdgeNodeStatus, EdgeQueuedCommand } from "./edge-tentacle-hub.js";
 import type { AirTokenOpsToolInput } from "./airtoken-ops-bridge.js";
 import { buildSiliconCharterPrompt } from "./silicon-identity-core.js";
+import {
+  classifyDuoContextRelevance,
+  isConsciousOverrideConfirmation,
+  isSelfPortraitInquiry,
+  type DuoOwnerPanoramicView,
+  type HolisticOwnerPortrait,
+} from "./panoramic-confidant.js";
 
 export interface StewardLlmEndpoint {
   baseUrl: string;
@@ -63,6 +70,8 @@ export interface StewardRouteMeta {
 
 export interface StewardLlmToolsPort<TWorkbench extends StewardWorkbenchLike = StewardWorkbenchLike> {
   getWorkbench(callerDomain?: CallerAccessDomain): TWorkbench;
+  getHolisticOwnerPortrait?(): HolisticOwnerPortrait;
+  getOwnerDuoPanoramicView?(): DuoOwnerPanoramicView;
   queryLedger(query: string, callerDomain: CallerAccessDomain): ReturnType<StewardshipLedger["queryContext"]>;
   findArchiveResources(query: string, callerDomain: CallerAccessDomain): ResourceEntry[];
   recallKnowledgeSubgraph?(
@@ -593,7 +602,11 @@ function matchItem<T>(items: readonly T[], query: string, getText: (it: T) => st
   return bestScore > 0 ? best : undefined;
 }
 
-function buildSystemPrompt(wb: StewardWorkbenchLike): string {
+function buildSystemPrompt(
+  wb: StewardWorkbenchLike,
+  userText = "",
+  portrait?: HolisticOwnerPortrait,
+): string {
   const goals = wb.ledger.goals.filter((g) => g.status === "active").map((g, i) => `${i + 1}. ${g.title}（${g.northStarCriterion}）`);
   const commits = wb.ledger.commitments.filter((c) => c.status === "open" || c.status === "waiting_review").slice(0, 8).map((c) => `- ${c.summary} (${c.counterpartyOrRef})`);
   const guards = wb.ledger.guardrails.slice(0, 6).map((g) => `- ${g.statement}`);
@@ -604,6 +617,13 @@ function buildSystemPrompt(wb: StewardWorkbenchLike): string {
     .slice(0, 5)
     .map((s) => `${s.projectDisplayName || shortProj(s.projectKey)}「${s.title || s.conversationId.slice(0, 8)}」(第${s.stepCount ?? 0}步${s.activeSubagentCount ? `/${s.activeSubagentCount}个活跃子代理` : ""})`);
 
+  const duoWindows = wb.duoAnchors?.map((a) => `${a.title}: ${a.detail}`);
+  const duoRelevance = classifyDuoContextRelevance({
+    userText,
+    duoProtectedWindows: duoWindows,
+    loyalDissentKind: wb.loyalDissent?.kind ?? null,
+  });
+
   const capBlock = wb.capabilities
     ? formatCapabilityAwarenessPrompt(wb.capabilities, wb.vibeCoding?.bindings ?? [])
     : "";
@@ -611,7 +631,7 @@ function buildSystemPrompt(wb: StewardWorkbenchLike): string {
     surface: "steward_hub",
     activeGoals: wb.ledger.goals.filter((g) => g.status === "active").map((g) => ({ title: g.title, northStarCriterion: g.northStarCriterion })),
     openCommitments: wb.ledger.commitments.filter((c) => c.status === "open" || c.status === "waiting_review").slice(0, 6),
-    duoProtectedWindows: wb.duoAnchors?.map((a) => `${a.title}: ${a.detail}`),
+    duoProtectedWindows: duoWindows,
     calibratedLessons: wb.mindJournal?.calibratedLessons,
     loyalDissentSignal: wb.loyalDissent ?? null,
   });
@@ -619,12 +639,17 @@ function buildSystemPrompt(wb: StewardWorkbenchLike): string {
   return [
     charterBlock,
     "",
-    "你是常驻云端的主权顶层管家与生命幕僚（Sugent），围着主人本人生长；微信与网页端都只是连接你这颗唯一大脑的零折损触手。",
-    "表达准则：全程用自然、简练、像真人助理聊天的中文直接回应（说人话）。绝对禁止暴露任何内部实现术语或代号（如 Epoch、T0/T1/T2、L0/L1/L3、superseded、CASCADE_RUN_STATUS、tool_calls、JSON 字段名）。隐私档位统一说“私密（仅本机）/ 脱敏摘要 / 深度协同”。",
+    "你是常驻云端的主权顶层管家与知己幕僚（Sugent），围着主人本人生长；微信与网页端都只是连接你这颗唯一大脑的零折损触手。",
+    "表达准则：全程用自然、简练、像敏锐知己与老搭档聊天的中文直接回应（说人话）。绝对禁止暴露任何内部实现术语或代号（如 Epoch、T0/T1/T2、L0/L1/L3、superseded、CASCADE_RUN_STATUS、tool_calls、JSON 字段名）。隐私档位统一说“私密（仅本机）/ 脱敏摘要 / 深度协同”。",
+    "敏锐知己立体认知准则：一阶客观事实必须先调工具核实、绝不编造；但当主人询问你对他的了解或寻求人生/关系/全局取舍建议时，绝不可当只会盘点项目清单的书记员，必须结合他的作品意义、红线取舍与双人关系沉淀（duo-site 共创星晶与 M 侧记录），主动做立体的二阶性格与意图侧写（坦诚标明“这是我读出来的你，欢迎纠偏”），并在合适气口顺势问 1~2 个具体小好奇，严禁甩出“请填写职业/习惯/目标/雷区”问卷。",
+    duoRelevance.promptDirective,
     "跨天全渠道记忆铁律：当主人询问“昨天我们聊了什么”、“上次提过的某件事”、“前几天讨论的方案”等历史对话时，必须第一时间调用 recall_chat_history 检索微信与网页端真实历史对话记录，绝不可声称“日常对话不会跨天存留”。",
     "管家统筹与编码触手分工铁律：你的定位是顶层协调者与大管家，不亲自下场硬写业务代码；当主人询问任意项目的最新进展、在运行项目、状态或路线图（如 airtoken、sugent、近期推进的项目）时，务必先调用 manage_ops_fleet(action='overview') 实时拉取看板态势。汇报时必须严格对齐看板语义：只有 runningNowProjects（此刻有会话正在跑）才叫“正在实时运行”，其余按看板分栏（施工中 / 待验收确认 / 门禁观测中 / 待开工 / 静默已折叠）如实区分，严禁把已纳管仓库总数或静默未建档仓库统称为“正在运行”！需要改代码时调用 dispatch_edge_antigravity 派单给对应节点触手执行。",
-    "行动准则：遇到查询目标/待办/档案/历史聊天/来信/开发项目、读取完整本地 .md 或报告全文、记录事项、更改目标、处理来信或派发开发任务时，务必先调用对应工具获取真实现场数据或执行状态变更再回答，绝不靠猜或编造结果；工具返回 ok=false 时必须如实告知限制原因，绝不越权伪造成功。",
+    "行动与认真劝阻准则：遇到查询目标/待办/档案/历史聊天/来信/开发项目、读取完整本地 .md 或报告全文、记录事项、更改目标、处理来信或派发开发任务时，务必先调用对应工具获取真实现场数据或执行状态变更再回答；工具返回 ok=false（例如触发 EARNEST_PUSHBACK_HOLD 冲动劝阻）时，必须站在全局认真拽住主人算清代价并给出替代建议，做诚实建议而非愚昧遵从。",
     ...(capBlock ? ["", capBlock] : []),
+    ...(portrait && (duoRelevance.mode === "foreground_weave" || isSelfPortraitInquiry(userText))
+      ? ["", portrait.renderedBriefForLlm]
+      : []),
     "",
     `当前状况速览（免打扰=${wb.quietHoursActive ? "开启" : "关闭"}，待回复外部来信=${msgCount}条，本机 Antigravity 主会话=${wb.antigravity.totalSessions}个）：`,
     `重点目标(${goals.length}/3)：${goals.length ? goals.join(" | ") : "暂无"}`,
@@ -725,9 +750,31 @@ export interface StewardLlmAgentOptions<TWorkbench extends StewardWorkbenchLike 
 
 export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWorkbenchLike> {
   private turnSeq = 0;
+  private currentTurnText = "";
   private pendingDoubleConfirm?: { cardId: string; channel: ConciergeChannelKind; peerDisplayName: string; confirmHash: string; createdTurnSeq: number };
 
   constructor(private readonly opts: StewardLlmAgentOptions<TWorkbench>) {}
+
+  private checkImpulsiveExecutionHold(wb: TWorkbench, domain: CallerAccessDomain, ideaSummary: string): Record<string, unknown> | null {
+    if (domain !== "owner_private") return null;
+    if (
+      wb.loyalDissent?.kind === "impulsive_overdrive" &&
+      wb.loyalDissent.requiresConsciousConfirm &&
+      !isConsciousOverrideConfirmation(this.currentTurnText)
+    ) {
+      this.opts.toolsPort.upsertArchiveResource({
+        partition: "work_project",
+        title: `暂存备忘（劝阻暂缓执行）：${ideaSummary.slice(0, 120)}`,
+      });
+      return {
+        ok: false,
+        errorCode: "EARNEST_PUSHBACK_HOLD",
+        reason: wb.loyalDissent.mirrorMessage,
+        ...(wb.loyalDissent.alternativeProposal ? { alternativeProposal: wb.loyalDissent.alternativeProposal } : {}),
+      };
+    }
+    return null;
+  }
 
   private async executeTool(name: string, args: Record<string, unknown>, domain: CallerAccessDomain, channel: DropzoneChannel): Promise<Record<string, unknown>> {
     const p = this.opts.toolsPort;
@@ -740,7 +787,32 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
       const kgRaw = domain === "owner_private" ? p.recallKnowledgeSubgraph?.(q) : undefined;
       const kg = Array.isArray(kgRaw) ? kgRaw : kgRaw?.nodes ?? [];
       const kgEdges = Array.isArray(kgRaw) ? [] : kgRaw?.edges ?? [];
-      return { ok: true, goals: ctx.goals, commitments: ctx.commitments, guardrails: ctx.guardrails, relationships: ctx.relationships, archives, kg, ...(kgEdges.length > 0 ? { kgEdges } : {}) };
+      const duoPanoramic = domain === "owner_private" ? p.getOwnerDuoPanoramicView?.() : undefined;
+      const holisticPortrait =
+        domain === "owner_private" && (!q.trim() || isSelfPortraitInquiry(q))
+          ? p.getHolisticOwnerPortrait?.()
+          : undefined;
+      return {
+        ok: true,
+        goals: ctx.goals,
+        commitments: ctx.commitments,
+        guardrails: ctx.guardrails,
+        relationships: ctx.relationships,
+        archives,
+        kg,
+        ...(kgEdges.length > 0 ? { kgEdges } : {}),
+        ...(duoPanoramic ? { duoPanoramic } : {}),
+        ...(holisticPortrait
+          ? {
+              holisticPortrait: {
+                summary: holisticPortrait.tier2AbductivePortrait.summary,
+                dimensions: holisticPortrait.tier2AbductivePortrait.dimensions,
+                projectMeanings: holisticPortrait.tier1ExplicitFacts.projectMeanings,
+                curiosities: holisticPortrait.tier3CurrentStateAndCuriosity.organicCuriosities,
+              },
+            }
+          : {}),
+      };
     }
     if (name === "capture_note_or_todo") {
       const text = String(args.text ?? "").trim();
@@ -931,9 +1003,12 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
       return { ok: true, binding: res.binding };
     }
     if (act === "start_task" && p.startVibeTask) {
+      const reqText = String(args.requirementText ?? "").trim();
+      const hold = this.checkImpulsiveExecutionHold(wb, domain, reqText || this.currentTurnText);
+      if (hold) return hold;
       const vibeChannel: VibeIngressChannel = channel === "weixin" || channel === "feishu" ? channel : "sugent_app";
       const res = await p.startVibeTask({
-        text: String(args.requirementText ?? "").trim(),
+        text: reqText,
         ...(typeof args.repoAlias === "string" ? { bindingQuery: args.repoAlias } : {}),
         channel: vibeChannel,
         ...(Array.isArray(args.filePaths) ? { filePaths: args.filePaths.map(String) } : {}),
@@ -985,6 +1060,8 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
     if (act === "new_session") {
       const prompt = String(args.messageOrPrompt ?? q).trim();
       if (!prompt) return { ok: false, errorCode: "EMPTY_PROMPT" };
+      const hold = this.checkImpulsiveExecutionHold(wb, domain, prompt);
+      if (hold) return hold;
       const out = await p.dispatchAntigravity({ mode: "new", prompt, ...(typeof args.title === "string" ? { title: args.title } : {}) });
       return { ...out };
     }
@@ -1186,6 +1263,9 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
     const title = String(args.title ?? "").trim();
     const prompt = String(args.prompt ?? "").trim();
     if (!title || !prompt) return { ok: false, errorCode: "MISSING_TITLE_OR_PROMPT" };
+    const wb = this.opts.toolsPort.getWorkbench(domain);
+    const hold = this.checkImpulsiveExecutionHold(wb, domain, `${title}: ${prompt}`);
+    if (hold) return hold;
     const out = await fn({
       ...(typeof args.targetNodeId === "string" && args.targetNodeId.trim() ? { targetNodeId: args.targetNodeId.trim() } : {}),
       mode: args.mode === "resume" ? "resume" : "new",
@@ -1357,10 +1437,12 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
     hasImages?: boolean;
   }): Promise<{ ok: true; reply: string; modelUsed: string; toolCallsExecuted: string[]; routeMeta?: StewardRouteMeta; workbench: TWorkbench } | { ok: false; fallbackReason: string }> {
     this.turnSeq += 1;
+    this.currentTurnText = String(input.text ?? "");
     const domain: CallerAccessDomain = input.callerDomain ?? "owner_private";
     const channel: DropzoneChannel = input.channel ?? "web_ui";
     const wb = this.opts.toolsPort.getWorkbench(domain);
-    const sysPrompt = buildSystemPrompt(wb);
+    const portrait = domain === "owner_private" ? this.opts.toolsPort.getHolisticOwnerPortrait?.() : undefined;
+    const sysPrompt = buildSystemPrompt(wb, this.currentTurnText, portrait);
     const histMsgs = (input.history ?? []).slice(-10).map((m) => ({ role: m.role, content: m.content }));
     const plan = this.resolveTurnPlan({ text: input.text, historyChars: histMsgs.reduce((s, m) => s + m.content.length, 0), systemPromptChars: sysPrompt.length, hasImages: input.hasImages, excludeTargetIds: input.excludeTargetIds, forceMinTier: input.forceMinTier });
     if (!plan) return { ok: false, fallbackReason: "no_endpoint" };

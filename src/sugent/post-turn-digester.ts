@@ -20,6 +20,7 @@ import type {
   SourceTrust,
   StereoscopicAtlas,
 } from "./stereoscopic-atlas.js";
+import { extractSecretWithholdingDirectives } from "./panoramic-confidant.js";
 
 export interface PostTurnDigesterOptions {
   knowledgeGraph: SugentKnowledgeGraph;
@@ -247,6 +248,54 @@ export class PostTurnDigester {
     let deterministicNodes = 0;
     let deterministicReinforcedWorkflows = 0;
     const createdNodeIds = new Set<string>();
+
+    if (!isExternalPeerTurn(turn)) {
+      const secretDirectives = extractSecretWithholdingDirectives(turn.userText);
+      if (secretDirectives.length > 0) {
+        const existingStatements = new Set(
+          this.opts.ledger.snapshotForCaller("owner_private").guardrails.map((g) => g.statement.trim()),
+        );
+        for (const sec of secretDirectives) {
+          if (!existingStatements.has(sec.guardrailStatement.trim())) {
+            try {
+              this.opts.ledger.addGuardrail(
+                {
+                  partition: "personal_life",
+                  kind: "hard_redline",
+                  statement: sec.guardrailStatement,
+                  evidenceSource: `owner_secret_directive:${turn.channel}`,
+                },
+                now,
+              );
+              existingStatements.add(sec.guardrailStatement.trim());
+            } catch {
+              /* ignore duplicate or invalid guardrail */
+            }
+          }
+          if (atlas) {
+            const secHash = crypto.createHash("sha256").update(sec.guardrailStatement, "utf8").digest("hex").slice(0, 10);
+            const secNodeId = `guard:secret-${secHash}`;
+            const prevReinf = snapshotPreReinf(secNodeId);
+            createdNodeIds.add(secNodeId);
+            stagedAtlasNodes.set(secNodeId, {
+              targetReinf: prevReinf + 1,
+              input: {
+                id: secNodeId,
+                plane: "owner_life",
+                stratum: "verified_fact",
+                kind: "guardrail",
+                name: sec.targetPeerHint ? `对${sec.targetPeerHint}保密红线` : "人际保密硬红线",
+                summary: sec.guardrailStatement,
+                tags: ["secret_redline", "owner_only", ...(sec.targetPeerHint ? [`withhold_from:${sec.targetPeerHint}`] : [])],
+                principalAcl: ["owner:M"],
+                sourceTrust: "owner_confirmed",
+              },
+            });
+          }
+        }
+      }
+    }
+
     const directives = extractDeterministicDirectives(turn.userText);
     if (directives.length > 0) {
       const nodes: NonNullable<KGDelta["nodes"]> = [];
