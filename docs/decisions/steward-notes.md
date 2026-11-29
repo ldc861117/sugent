@@ -199,3 +199,13 @@
 4. **跨仓挑单唯一主权、云端改代码 `confirmed + AC` 红线与 GCE 迁移时序**：
    - Sugent 云端主脑独占跨仓动机挑单权；`L · Macro` 云端沙盒改代码仅限 `STATUS.md` 已 `confirmed` + 带明确 `AC` + 本地零脏改动的 `[AI]` 工单自动拉隔离分支预跑交 Diff，其余一律先推微信 3 行请缨卡。
    - **时序硬锁**：必须先完成 `P9.0`（补 4 个 P0 安全洞 + 焊死 `A1–A3` 云端直发断点 + 解除 90 天衰减 + 废止每次写盘重写 `atlas-snapshot.json` + 向量 LRU），**然后再执行 GCE `/tmp/takeout.zip` 导入**；`P9.1` 的 `10 → 4` 存储收敛采用启动单次事务幂等迁入 `atlas.db` + 旧 JSON 原子重命名为 `.migrated.bak` 留底 14 天，一步切断 17 处全量轮询与双写放大。
+
+## 2026-11-29 · Wave P9.0 实施落盘：四项 P0 止血、云端续跑闭环与 Atlas 零写放大避坑
+
+1. **`applyDelta` 双重签名兼容与 `external_ingested` 平面硬锁**：
+   - 在 [`stereoscopic-atlas.ts`](../../src/sugent/stereoscopic-atlas.ts) 中同时兼容 `applyDelta(delta, nowIso, { writeAuthority })` 与 `applyDelta(delta, { writeAuthority })` 调用形态，防止无类型脚本将选项对象误传为 `updated_at`；同时禁止 `external_ingested` 写入 `self_core`/`meta_evolution` 或直写 `verified_fact`/`crystallized_wisdom`/`guardrail`/`tombstone`，并将允许的 `membranePolicy` 收敛至闭集白名单。
+2. **云端 `agy --remote-agent` 同步秒回必达与单调 `stepCount` 续传**：
+   - 单测暴露当远端 `agy` 会话在异步握手前快速返回（`launchedAsync !== true`）时，`startNewSession` / `resumeSession` 若不补调 `onBackgroundComplete` 会漏掉 PTY 尾屏问句提取与 `edgeHub` 完成回执；现已在 [`antigravity-dispatcher.ts`](../../src/sugent/antigravity-dispatcher.ts) 补齐同步出口回调，并在 [`steward-host-service.ts`](../../src/sugent/steward-host-service.ts) `launchOrResumeRemoteSandboxCommand` 按 `conversationId` 维护单调递增 `stepCount`，确保多轮微信 `1/2/3` 续跑不会被 `DirectorSynergyOrchestrator` 误判为旧回合幂等去重。
+3. **兼容既有单测契约的零衰减与零快照写放大**：
+   - 保留 `STRATUM_HALF_LIFE_DAYS` 导出常量形状不变，在 `computeTemporalTrustMultiplier` 中通过 `resolveDefaultDecayPolicy` 对 `verified_fact` / `crystallized_wisdom` / `guardrail` / `tombstone` / `canon` 默认返回 `decayPolicy = "never"`；同时将 `atlas-snapshot.json` 由每次 `applyDelta` 同步重写改为置 `snapshotDirty = true` 并在 `close()` 时紧凑落盘，实现在线对话与大包 Takeout 导入期间 `0` 次 JSON 快照写放大且 100% 兼容既有持久化重开测试。
+

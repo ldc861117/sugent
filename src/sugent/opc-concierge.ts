@@ -24,6 +24,9 @@ import {
   type SuspendedRoundStorePort,
 } from "./concierge-dispatcher.js";
 import { computeOutboundConfirmHash } from "./concierge-guardrails.js";
+import { evaluateExecutionBudgetGate } from "./executive-arbiter.js";
+import type { PendingGateStorePort } from "./stereoscopic-atlas.js";
+import type { TrustTier } from "./stewardship-ledger.js";
 
 function computeGroupProxyHash(peerId: string, body: string): string {
   return computeOutboundConfirmHash(peerId, body, "owner_approved_proxy");
@@ -40,6 +43,8 @@ export interface OpcConciergeConfig {
   modelPort?: ConciergeModelPort;
   transport: OutboundChannelTransport;
   suspendedStore: SuspendedRoundStorePort;
+  gateStore?: PendingGateStorePort;
+  resolveOwnerTrustTier?: () => TrustTier | undefined;
 }
 
 export type ConciergeRouteOutcome =
@@ -63,7 +68,16 @@ export class OpcConciergeOrchestrator {
       ...(config.coolingWindowMs !== undefined ? { coolingWindowMs: config.coolingWindowMs } : {}),
       transport: config.transport,
       suspendedStore: config.suspendedStore,
+      ...(config.gateStore ? { gateStore: config.gateStore } : {}),
     });
+  }
+
+  attachGateStore(store: PendingGateStorePort | undefined): void {
+    this.dispatcher.attachGateStore(store);
+  }
+
+  dispose(): void {
+    this.dispatcher.dispose();
   }
 
   getWorkbenchSnapshot(nowMs?: number): ConciergeWorkbenchSnapshot {
@@ -185,7 +199,23 @@ export class OpcConciergeOrchestrator {
       return { routeTaken: "suspended_for_owner_approval", approvalId: cardId };
     }
 
+    const configuredTrustTier = this.config.resolveOwnerTrustTier?.();
+    const trustGateVerdict = configuredTrustTier
+      ? evaluateExecutionBudgetGate({
+          evalDecision: { outcome: "accept_act", recommendedRole: "assessor" },
+          trustTier: configuredTrustTier,
+          riskLevel: "requires_approval",
+          budgetStatus: { enabled: false, lowReserve: false, exhausted: false },
+          cadenceState: { quietHoursActive: false },
+          activeOwnerTimeWindow: true,
+          recentDeliberationsForGoal: 0,
+          cooldownRemainingSec: 0,
+        })
+      : undefined;
+    const autoSopAllowedByTrust = !trustGateVerdict || trustGateVerdict.action === "ALLOW_EXECUTE";
+
     if (
+      autoSopAllowedByTrust &&
       isWhitelisted &&
       isLowRiskStandardIntent(assessment.intentCategory) &&
       assessment.explicitAssistantDraft

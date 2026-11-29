@@ -212,6 +212,78 @@ function firstMeaningfulLine(text: string, maxChars = 180): string {
   return picked.length <= maxChars ? picked : `${picked.slice(0, maxChars - 1)}…`;
 }
 
+const INTERACTIVE_ASK_CUE_RE =
+  /(?:请问|是否(?:需要|同意|批准|保留|采用|继续)|选哪(?:个|一种|项)|哪(?:一种|一个)方案|如何处理|怎么处理|需要你(?:确认|拍板|决定)|请(?:确认|拍板|选择)|希望我|要不要|should\s+i|would\s+you\s+like|which\s+(?:option|approach)|please\s+confirm|do\s+you\s+want\s+me\s+to)/i;
+const OPTION_ITEM_RE = /^(?:[1-4][.)、]|[-*]\s*\[?\s*[1-4ABab]\s*\]?|[AB][.)、])\s*(.+)$/;
+
+export function extractTrailingInteractiveQuestion(
+  rawText: string,
+): { question: string; options: string[] } | undefined {
+  const cleanedLines = String(rawText ?? "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith("{"));
+  if (cleanedLines.length === 0) return undefined;
+
+  const tail = cleanedLines.slice(-10);
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const line = tail[i]!;
+    const explicitMatch = /\[SUGENT_ASK_OWNER\]\s*[:：]\s*(.+)$/i.exec(line);
+    if (explicitMatch?.[1]) {
+      const rest = explicitMatch[1].trim();
+      const parts = rest.split(/\s*\|\s*OPTIONS\s*[:：]\s*/i);
+      const q = parts[0]!.trim();
+      const inlineOpts = parts[1]
+        ? parts[1]
+            .split(/\s*\/\s*|\s*;\s*/)
+            .map((o) => o.replace(/^[1-4AB][.)、]\s*/i, "").trim())
+            .filter(Boolean)
+        : [];
+      const trailingOpts = tail
+        .slice(i + 1)
+        .map((l) => OPTION_ITEM_RE.exec(l)?.[1]?.trim() ?? "")
+        .filter(Boolean);
+      const options = inlineOpts.length > 0 ? inlineOpts : trailingOpts;
+      return {
+        question: q.slice(0, 220),
+        options: options.length > 0 ? options.slice(0, 4) : ["按推荐方案继续", "调整方案", "暂缓停下"],
+      };
+    }
+  }
+
+  let questionIdx = -1;
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const line = tail[i]!;
+    if (/[?？]\s*$/.test(line) && INTERACTIVE_ASK_CUE_RE.test(line)) {
+      questionIdx = i;
+      break;
+    }
+  }
+  if (questionIdx < 0) return undefined;
+
+  const afterLines = tail.slice(questionIdx + 1);
+  const extractedOptions: string[] = [];
+  for (const after of afterLines) {
+    const m = OPTION_ITEM_RE.exec(after);
+    if (m?.[1]) {
+      extractedOptions.push(m[1].trim());
+    } else if (/^(?:已完成|全部通过|all\s+tests\s+passed|done\.?$)/i.test(after)) {
+      return undefined;
+    }
+  }
+  if (afterLines.length > 0 && extractedOptions.length === 0) {
+    return undefined;
+  }
+
+  return {
+    question: tail[questionIdx]!.slice(0, 220),
+    options:
+      extractedOptions.length > 0
+        ? extractedOptions.slice(0, 4)
+        : ["同意继续", "修改方案", "暂缓执行"],
+  };
+}
+
 export function parseAgyStreamFinalOutcome(
   stdout: string,
   stderr: string,
@@ -232,6 +304,7 @@ export function parseAgyStreamFinalOutcome(
   }
   let convId = convMatch?.[0];
   let assistantText = "";
+  let tailText = "";
   let pendingQuestion: { question: string; options: string[] } | undefined;
   let explicitError = "";
 
@@ -241,6 +314,7 @@ export function parseAgyStreamFinalOutcome(
     if (typeof obj.result === "string" && obj.result.trim()) assistantText = obj.result.trim();
     else if (typeof obj.text === "string" && obj.text.trim()) assistantText = obj.text.trim();
     else if (typeof obj.message === "string" && obj.message.trim()) assistantText = obj.message.trim();
+    if (typeof obj.tail_text === "string" && obj.tail_text.trim()) tailText = obj.tail_text.trim();
     if (typeof obj.error === "string" && obj.error.trim()) explicitError = obj.error.trim();
     const qObj = (obj.ask_question ?? obj.pendingQuestion ?? obj.question) as Record<string, unknown> | string | undefined;
     if (qObj && typeof qObj === "object" && typeof qObj.question === "string") {
@@ -263,6 +337,9 @@ export function parseAgyStreamFinalOutcome(
       stdout,
       stderr,
     };
+  }
+  if (!pendingQuestion) {
+    pendingQuestion = extractTrailingInteractiveQuestion(tailText || assistantText || stdout);
   }
   if (pendingQuestion) {
     return {
@@ -408,8 +485,9 @@ lines = [l for l in lines if l and l != ">" and not l.startswith("> ") and l != 
 already_json = any(l.startswith("{") and '"type"' in l for l in lines)
 if not already_json:
     summary = lines[-1][:280] if lines else ""
+    tail_text = "\n".join(lines[-8:])[-800:] if lines else ""
     if exit_code == 0:
-        print(json.dumps({"type": "result", **({"session_id": cid} if cid else {}), **({"result": summary} if summary else {})}), flush=True)
+        print(json.dumps({"type": "result", **({"session_id": cid} if cid else {}), **({"result": summary} if summary else {}), **({"tail_text": tail_text} if tail_text else {})}), flush=True)
     else:
         err_msg = summary or f"agy exit {exit_code}"
         sys.stderr.write(err_msg + "\n"); sys.stderr.flush()
@@ -741,6 +819,13 @@ export class AntigravityDispatcher {
         const detail = firstMeaningfulLine(res.stderr || res.stdout);
         return { ok: false, roundId, hopCount, maxHops: this.maxHops, conversationId: input.conversationId, executionTarget: "antigravity_remote_sandbox", errorCode: "AGENTAPI_FAILED", message: `agy --remote-agent 退出码 ${res.exitCode}${detail ? `：${detail}` : ""}` };
       }
+      if (!res.launchedAsync && input.onBackgroundComplete) {
+        const parsed = parseAgyStreamFinalOutcome(res.stdout, res.stderr, res.exitCode);
+        await input.onBackgroundComplete({
+          ...parsed,
+          conversationId: parsed.conversationId ?? res.conversationId ?? input.conversationId,
+        });
+      }
       this.opts.causalLedger?.append({ roundId, kind: "round_completed", at: this.nowIsoFn(), outcome: "done", summary: `已在云端沙盒续传会话 ${input.conversationId}` });
       return { ok: true, roundId, hopCount, maxHops: this.maxHops, conversationId: res.conversationId ?? input.conversationId, ...(res.launchedAsync ? { launchedAsync: true } : {}), executionTarget: "antigravity_remote_sandbox" };
     }
@@ -817,6 +902,13 @@ export class AntigravityDispatcher {
       if (!res.ok) {
         const detail = firstMeaningfulLine(res.stderr || res.stdout);
         return { ok: false, roundId, hopCount, maxHops: this.maxHops, executionTarget: input.remoteAgent ? "antigravity_remote_sandbox" : "local_antigravity", errorCode: "AGENTAPI_FAILED", message: `agy 执行失败（退出码 ${res.exitCode}${detail ? `）：${detail}` : "）"}` };
+      }
+      if (!res.launchedAsync && input.onBackgroundComplete) {
+        const parsed = parseAgyStreamFinalOutcome(res.stdout, res.stderr, res.exitCode);
+        await input.onBackgroundComplete({
+          ...parsed,
+          ...(parsed.conversationId ?? res.conversationId ? { conversationId: parsed.conversationId ?? res.conversationId } : {}),
+        });
       }
       this.opts.causalLedger?.append({ roundId, kind: "round_completed", at: this.nowIsoFn(), outcome: "done", summary: `已拉起 ${input.remoteAgent ? "Antigravity Remote" : "agy"} 会话 ${res.conversationId ?? ""}`.trim() });
       return { ok: true, roundId, hopCount, maxHops: this.maxHops, executionTarget: input.remoteAgent ? "antigravity_remote_sandbox" : "local_antigravity", ...(res.launchedAsync ? { launchedAsync: true } : {}), ...(res.conversationId ? { conversationId: res.conversationId } : {}) };

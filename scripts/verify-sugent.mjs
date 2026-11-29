@@ -2447,7 +2447,177 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
   }
 }
 
+// 40. Wave P9.0 安全止血 (P0-1..4)、云端直发续跑焊死 (A1-A3) 与 Atlas 零衰减/向量 LRU 契约校验
+{
+  const {
+    StereoscopicAtlas,
+    ConciergeDispatcher,
+    computeTemporalTrustMultiplier,
+    extractTrailingInteractiveQuestion,
+    isPrivilegedEventField,
+    mergeKnowledgeGraphSnapshots,
+    parseAgyStreamFinalOutcome,
+  } = await import("../dist/src/sugent/index.js");
+  const s40Dir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-p9-0-verify-"));
+  try {
+    // P0-1a & P0-3
+    assert.equal(isPrivilegedEventField("ontology"), true);
+    assert.equal(isPrivilegedEventField("membranePolicy"), true);
+    assert.equal(isPrivilegedEventField("writeAuthority"), true);
+    assert.equal(assessSelfEditPath("src/sugent/cognitive-membrane.ts", "source").risk, "requires_approval");
+    assert.equal(assessSelfEditPath("src/sugent/security-envelope.ts", "source").risk, "requires_approval");
+
+    // P0-2 Least-Privilege Meet + guard: crystallized_wisdom lock
+    const mergedSnap = mergeKnowledgeGraphSnapshots(
+      {
+        schemaVersion: 2,
+        lamportClock: 1,
+        deviceId: "d1",
+        nodes: [],
+        edges: [],
+        atlasSnapshot: {
+          version: 2,
+          nodes: [{
+            id: "guard:v40",
+            plane: "owner_life",
+            stratum: "crystallized_wisdom",
+            kind: "guardrail",
+            name: "红线",
+            summary: "绝不越权",
+            tags: [],
+            principalAcl: ["owner:M"],
+            reinforcements: 1,
+            confidence: 0.95,
+            sourceTrust: "owner_confirmed",
+            updatedAt: "2026-11-29T00:00:00Z",
+            lamportClock: 1,
+          }],
+          edges: [],
+        },
+      },
+      {
+        schemaVersion: 2,
+        lamportClock: 9,
+        deviceId: "d2",
+        nodes: [],
+        edges: [],
+        atlasSnapshot: {
+          version: 2,
+          nodes: [{
+            id: "guard:v40",
+            plane: "owner_life",
+            stratum: "verified_fact",
+            kind: "guardrail",
+            name: "红线",
+            summary: "远端误扩权",
+            tags: [],
+            principalAcl: ["owner:M", "public"],
+            reinforcements: 2,
+            confidence: 0.9,
+            sourceTrust: "owner_confirmed",
+            updatedAt: "2026-11-29T01:00:00Z",
+            lamportClock: 9,
+          }],
+          edges: [],
+        },
+      },
+      "d-merge",
+    );
+    assert.deepEqual(mergedSnap.atlasSnapshot.nodes[0].principalAcl, ["owner:M"]);
+    assert.equal(mergedSnap.atlasSnapshot.nodes[0].stratum, "crystallized_wisdom");
+
+    // P0-1b, P0-4, P9.0c
+    const atlas40 = new StereoscopicAtlas(path.join(s40Dir, "atlas"), {
+      maxEmbeddingCacheEntries: 4,
+    });
+    assert.throws(
+      () =>
+        atlas40.applyDelta(
+          {
+            nodes: [{ id: "self:forged", plane: "self_core", stratum: "verified_fact", kind: "concept", name: "越权", summary: "拦截" }],
+          },
+          { writeAuthority: "external_ingested" },
+        ),
+      /ATLAS_WRITE_AUTHORITY_VIOLATION/,
+    );
+    atlas40.applyDelta({
+      nodes: [{
+        id: "mem:v40-fact",
+        plane: "owner_life",
+        stratum: "verified_fact",
+        kind: "concept",
+        name: "三年陈年事实",
+        summary: "永不衰减验证",
+        packId: "owner_life",
+        properties: { year: 2023 },
+      }],
+    });
+    // Zero snapshot write amplification during live mutations before close()
+    assert.equal(fs.existsSync(path.join(s40Dir, "atlas", "atlas-snapshot.json")), false);
+    const storedFact = atlas40.getNode("mem:v40-fact");
+    assert.deepEqual(storedFact?.properties, { year: 2023 });
+    assert.equal(
+      computeTemporalTrustMultiplier(storedFact, Date.parse("2029-11-29T00:00:00Z")),
+      computeTemporalTrustMultiplier(storedFact, Date.parse("2026-11-29T00:00:00Z")),
+    );
+
+    // P0-4 SQLite pending gate hydration
+    const nopSuspended = { suspendRound: () => {}, resolveRound: () => {}, getSuspendedRound: () => undefined };
+    const dispA = new ConciergeDispatcher({
+      ownerDisplayName: "主理人",
+      coolingWindowMs: 30_000,
+      gateStore: atlas40,
+      transport: { notifyOwner: async () => {}, sendPeerDirectMessage: async () => {} },
+      suspendedStore: nopSuspended,
+    });
+    dispA.registerEarpieceCard({
+      cardId: "card-v40",
+      channel: "weixin",
+      chatType: "direct",
+      peerId: "wx-v40",
+      peerDisplayName: "验证客户",
+      summary: "报价确认",
+      crossPeerCanaryTokens: [],
+      draftA: { body: "好的", confirmHash: "1111aaaa" },
+      draftB: { body: "稍后", confirmHash: "2222bbbb" },
+    });
+    dispA.dispose();
+    const dispB = new ConciergeDispatcher({
+      ownerDisplayName: "主理人",
+      coolingWindowMs: 30_000,
+      gateStore: atlas40,
+      transport: { notifyOwner: async () => {}, sendPeerDirectMessage: async () => {} },
+      suspendedStore: nopSuspended,
+    });
+    assert.equal(dispB.getWorkbenchSnapshot().cards.length, 1);
+    dispB.dispose();
+    atlas40.close();
+    assert.equal(fs.existsSync(path.join(s40Dir, "atlas", "atlas-snapshot.json")), true);
+
+    // A3 PTY tail_text question extraction
+    const ptyPause = parseAgyStreamFinalOutcome(
+      JSON.stringify({
+        type: "result",
+        session_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        result: "2) 方案B",
+        tail_text: "请问选哪个方案？\n1) 方案A\n2) 方案B",
+      }),
+      "",
+      0,
+    );
+    assert.equal(ptyPause.runState, "paused_needs_decision");
+    assert.deepEqual(ptyPause.pendingQuestion?.options, ["方案A", "方案B"]);
+    assert.equal(
+      extractTrailingInteractiveQuestion("[SUGENT_ASK_OWNER]: 是否合并分支？ | OPTIONS: 1) 合并 / 2) 暂缓")?.question,
+      "是否合并分支？",
+    );
+  } finally {
+    fs.rmSync(s40Dir, { recursive: true, force: true });
+  }
+}
+
 console.log(
-  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双轨隐式自省与睡眠重整、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填)",
+  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双轨隐式自省与睡眠重整、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU)",
 );
+
 

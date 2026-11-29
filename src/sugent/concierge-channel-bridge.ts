@@ -36,9 +36,12 @@ import {
 import type { SugentKnowledgeGraph } from "./knowledge-graph.js";
 import { OpcConciergeOrchestrator, type ConciergeRouteOutcome } from "./opc-concierge.js";
 import type { EpistemicDigestionLoop } from "./silicon-identity-core.js";
-import type { StereoscopicAtlas } from "./stereoscopic-atlas.js";
+import type { PendingGateStorePort, StereoscopicAtlas } from "./stereoscopic-atlas.js";
 import { extractSecretWithholdingDirectives } from "./panoramic-confidant.js";
 import type { StewardshipLedger } from "./stewardship-ledger.js";
+
+export type ConciergeAtlasPort = Pick<StereoscopicAtlas, "recallStereoscopic"> &
+  Partial<PendingGateStorePort>;
 
 export interface ConciergeAssessorEndpoint {
   baseUrl: string;
@@ -77,7 +80,7 @@ export interface ConciergeChannelBridgeOptions {
   knowledgeGraph: SugentKnowledgeGraph;
   ledger?: StewardshipLedger;
   mindLoop?: Pick<EpistemicDigestionLoop, "getCalibratedLessons">;
-  atlas?: Pick<StereoscopicAtlas, "recallStereoscopic">;
+  atlas?: ConciergeAtlasPort;
   resolveAssessorEndpoint?: () => ConciergeAssessorEndpoint | undefined;
   fetchImpl?: typeof fetch;
   resolveActorRole: (params: {
@@ -214,7 +217,7 @@ export class ConciergeChannelBridge {
   private readonly knowledgeGraph: SugentKnowledgeGraph;
   private ledger?: StewardshipLedger;
   private mindLoop?: Pick<EpistemicDigestionLoop, "getCalibratedLessons">;
-  private atlas?: Pick<StereoscopicAtlas, "recallStereoscopic">;
+  private atlas?: ConciergeAtlasPort;
   private readonly resolveAssessorEndpoint?: () => ConciergeAssessorEndpoint | undefined;
   private readonly fetchImpl: typeof fetch;
   private readonly resolveActorRoleFn: ConciergeChannelBridgeOptions["resolveActorRole"];
@@ -240,7 +243,32 @@ export class ConciergeChannelBridge {
     this.resolveActorRoleFn = options.resolveActorRole;
     this.defaultTransport = options.defaultTransport;
     this.config = this.loadConfigFromDisk();
+    this.hydrateSuspendedRoundsFromGateStore();
     this.orchestrator = this.buildOrchestrator();
+  }
+
+  private asGateStore(): PendingGateStorePort | undefined {
+    const a = this.atlas;
+    if (
+      a &&
+      typeof a.upsertPendingGate === "function" &&
+      typeof a.getPendingGate === "function" &&
+      typeof a.listPendingGates === "function" &&
+      typeof a.deletePendingGate === "function"
+    ) {
+      return a as PendingGateStorePort;
+    }
+    return undefined;
+  }
+
+  private hydrateSuspendedRoundsFromGateStore(): void {
+    const store = this.asGateStore();
+    if (!store) return;
+    for (const rec of store.listPendingGates<SuspendedRoundRecord>("concierge_suspended_round")) {
+      if (rec.payload?.cardId && !this.suspendedRounds.has(rec.payload.cardId)) {
+        this.suspendedRounds.set(rec.payload.cardId, rec.payload);
+      }
+    }
   }
 
   private loadConfigFromDisk(): ConciergeBridgeConfig {
@@ -540,9 +568,17 @@ export class ConciergeChannelBridge {
     const suspendedStore: SuspendedRoundStorePort = {
       suspendRound: (record) => {
         this.suspendedRounds.set(record.cardId, record);
+        this.asGateStore()?.upsertPendingGate(
+          `concierge:suspended:${record.cardId}`,
+          "concierge_suspended_round",
+          record,
+          undefined,
+          record.createdAtMs,
+        );
       },
       resolveRound: (cardId) => {
         this.suspendedRounds.delete(cardId);
+        this.asGateStore()?.deletePendingGate(`concierge:suspended:${cardId}`);
       },
       getSuspendedRound: (cardId) => this.suspendedRounds.get(cardId),
     };
@@ -627,6 +663,7 @@ export class ConciergeChannelBridge {
       },
     };
 
+    const gateStore = this.asGateStore();
     return new OpcConciergeOrchestrator({
       workspaceDir: this.workspaceDir,
       ownerDisplayName: this.config.ownerDisplayName,
@@ -638,6 +675,11 @@ export class ConciergeChannelBridge {
       modelPort,
       transport: this.createTransportProxy(),
       suspendedStore,
+      ...(gateStore ? { gateStore } : {}),
+      resolveOwnerTrustTier: () =>
+        this.ledger
+          ?.snapshotForCaller("owner_private")
+          .relationships.find((r) => r.subjectType === "owner_trust")?.trustTier,
     });
   }
 
@@ -782,8 +824,14 @@ export class ConciergeChannelBridge {
     this.mindLoop = mindLoop;
   }
 
-  attachAtlas(atlas: Pick<StereoscopicAtlas, "recallStereoscopic">): void {
+  attachAtlas(atlas: ConciergeAtlasPort): void {
     this.atlas = atlas;
+    this.hydrateSuspendedRoundsFromGateStore();
+    this.orchestrator.attachGateStore(this.asGateStore());
+  }
+
+  dispose(): void {
+    this.orchestrator.dispose();
   }
 
   isEnabled(): boolean {
@@ -826,6 +874,7 @@ export class ConciergeChannelBridge {
         : this.config.explicitAssistantWhitelistPeerIds,
     };
     this.saveConfigToDisk();
+    this.orchestrator.dispose();
     this.orchestrator = this.buildOrchestrator();
     return this.getStatus();
   }

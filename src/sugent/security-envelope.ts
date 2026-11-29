@@ -62,6 +62,14 @@ export const PRIVILEGED_EVENT_FIELDS: readonly string[] = [
   "systemprompt",
   "env",
   "model",
+  "ontology",
+  "schema",
+  "membranepolicy",
+  "writeauthority",
+  "principalacl",
+  "sourcetrust",
+  "decaypolicy",
+  "packid",
 ];
 
 const NORMALIZED_PRIVILEGED_SET = new Set(PRIVILEGED_EVENT_FIELDS);

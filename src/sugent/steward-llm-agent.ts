@@ -1,8 +1,10 @@
+import crypto from "node:crypto";
 import type { ArtifactComprehensionResult } from "./antigravity-artifacts.js";
 import type { DispatchOutcome } from "./antigravity-dispatcher.js";
 import type { CommandExecutionOutcome } from "./concierge-dispatcher.js";
 import type { ConciergeChannelKind } from "./concierge-envelope.js";
 import type { SugentKnowledgeGraph } from "./knowledge-graph.js";
+import type { PendingGateStorePort } from "./stereoscopic-atlas.js";
 import type { StewardWorkbenchLike } from "./steward-conversation.js";
 import type {
   CallerAccessDomain,
@@ -753,14 +755,51 @@ export interface StewardLlmAgentOptions<TWorkbench extends StewardWorkbenchLike 
     fallbackUsedFrom?: string;
     signalSource: RoutingOutcomeEvent["signalSource"];
   }) => void;
+  gateStore?: PendingGateStorePort;
 }
 
+interface PersistedDoubleConfirmRecord {
+  cardId: string;
+  channel: ConciergeChannelKind;
+  peerDisplayName: string;
+  confirmHash: string;
+  instanceId: string;
+  createdTurnSeq: number;
+}
+
+const DOUBLE_CONFIRM_GATE_ID = "steward:double_confirm:owner";
+
 export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWorkbenchLike> {
+  private readonly instanceId = crypto.randomBytes(4).toString("hex");
   private turnSeq = 0;
   private currentTurnText = "";
-  private pendingDoubleConfirm?: { cardId: string; channel: ConciergeChannelKind; peerDisplayName: string; confirmHash: string; createdTurnSeq: number };
+  private gateStore?: PendingGateStorePort;
+  private pendingDoubleConfirm?: PersistedDoubleConfirmRecord;
 
-  constructor(private readonly opts: StewardLlmAgentOptions<TWorkbench>) {}
+  constructor(private readonly opts: StewardLlmAgentOptions<TWorkbench>) {
+    if (opts.gateStore) {
+      this.attachGateStore(opts.gateStore);
+    }
+  }
+
+  attachGateStore(store: PendingGateStorePort | undefined): void {
+    this.gateStore = store;
+    if (!store || this.pendingDoubleConfirm) return;
+    const saved = store.getPendingGate<PersistedDoubleConfirmRecord>(DOUBLE_CONFIRM_GATE_ID);
+    if (saved?.payload?.cardId && saved.payload.confirmHash) {
+      this.pendingDoubleConfirm = saved.payload;
+    }
+  }
+
+  private setPendingDoubleConfirm(rec: PersistedDoubleConfirmRecord | undefined): void {
+    this.pendingDoubleConfirm = rec;
+    if (!this.gateStore) return;
+    if (!rec) {
+      this.gateStore.deletePendingGate(DOUBLE_CONFIRM_GATE_ID);
+    } else {
+      this.gateStore.upsertPendingGate(DOUBLE_CONFIRM_GATE_ID, "double_confirm", rec, undefined, Date.now());
+    }
+  }
 
   private checkImpulsiveExecutionHold(wb: TWorkbench, domain: CallerAccessDomain, ideaSummary: string): Record<string, unknown> | null {
     if (domain !== "owner_private") return null;
@@ -899,14 +938,25 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
         await p.executeConciergeCommand(`/undo ${d.dispatchId}`, d.channel);
         return { ok: true, canceledRecipient: d.peerDisplayName };
       }
+      const ownerTrust = wb.ledger.relationships.find((r) => r.subjectType === "owner_trust")?.trustTier;
+      if (ownerTrust === "L0_record_only") {
+        return {
+          ok: false,
+          errorCode: "TRUST_TIER_RECORD_ONLY_LOCKED",
+          reason: "当前授权阶梯为 L0 只记不评，已拦截一切对外代发动作；如需代发请先调高信任等级",
+        };
+      }
       if (act === "confirm_pending") {
+        if (!this.pendingDoubleConfirm && this.gateStore) {
+          this.pendingDoubleConfirm = this.gateStore.getPendingGate<PersistedDoubleConfirmRecord>(DOUBLE_CONFIRM_GATE_ID)?.payload;
+        }
         const pending = this.pendingDoubleConfirm;
         if (!pending || !p.executeConciergeCommand) return { ok: false, errorCode: "NO_PENDING_DOUBLE_CONFIRM" };
-        if (pending.createdTurnSeq >= this.turnSeq) {
+        if (pending.instanceId === this.instanceId && pending.createdTurnSeq >= this.turnSeq) {
           return { ok: false, errorCode: "SAME_TURN_CONFIRM_FORBIDDEN", reason: "涉及金额或正式承诺，必须由主人在下一轮明确回复确认后才能发送" };
         }
         const res = await p.executeConciergeCommand(`/confirm ${pending.cardId} ${pending.confirmHash}`, pending.channel);
-        this.pendingDoubleConfirm = undefined;
+        this.setPendingDoubleConfirm(undefined);
         return res.status === "cooling_off_scheduled"
           ? { ok: true, recipient: pending.peerDisplayName, coolingWindowSec: Math.round(cg.coolingWindowMs / 1000) }
           : { ok: false, errorCode: res.status, reason: res.reason };
@@ -923,7 +973,14 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
       if (!body) return { ok: false, errorCode: "EMPTY_CUSTOM_BODY" };
       const res = await p.executeConciergeCommand(`/edit ${card.cardId} ${body}`, card.channel);
       if (res.status === "pending_double_confirm" && res.requiredConfirmHash) {
-        this.pendingDoubleConfirm = { cardId: card.cardId, channel: card.channel, peerDisplayName: card.peerDisplayName, confirmHash: res.requiredConfirmHash, createdTurnSeq: this.turnSeq };
+        this.setPendingDoubleConfirm({
+          cardId: card.cardId,
+          channel: card.channel,
+          peerDisplayName: card.peerDisplayName,
+          confirmHash: res.requiredConfirmHash,
+          instanceId: this.instanceId,
+          createdTurnSeq: this.turnSeq,
+        });
         return { ok: false, requiresDoubleConfirm: true, recipient: card.peerDisplayName, draftBody: body, reason: "包含金额或正式承诺，请先向主人确认是否发送" };
       }
       return res.status === "cooling_off_scheduled" ? { ok: true, recipient: card.peerDisplayName, sentBody: body, coolingWindowSec: Math.round(cg.coolingWindowMs / 1000) } : { ok: false, errorCode: res.status, reason: res.reason };

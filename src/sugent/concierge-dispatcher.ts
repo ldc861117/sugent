@@ -1,5 +1,6 @@
 import type { SuspendedRoundStore } from "./receipt-protocol.js";
 import type { ConciergeChannelKind } from "./concierge-envelope.js";
+import type { PendingGateStorePort } from "./stereoscopic-atlas.js";
 import {
   enforceOutboundGuardrails,
   type OutboundIdentityMode,
@@ -141,7 +142,10 @@ export interface ConciergeDispatcherOptions {
   coolingWindowMs?: number;
   transport: OutboundChannelTransport;
   suspendedStore: SuspendedRoundStorePort;
+  gateStore?: PendingGateStorePort;
 }
+
+type PersistedPendingDispatchPayload = Omit<PendingDispatchTimer, "timer">;
 
 export function parseOwnerCommand(rawText: string): OwnerConciergeCommand | null {
   const trimmed = rawText.trim();
@@ -191,6 +195,7 @@ export class ConciergeDispatcher {
   private readonly coolingWindowMs: number;
   private readonly transport: OutboundChannelTransport;
   private readonly suspendedStore: SuspendedRoundStorePort;
+  private gateStore: PendingGateStorePort | undefined;
   private readonly cards = new Map<string, RegisteredEarpieceCard>();
   private readonly pendingDispatches = new Map<string, PendingDispatchTimer>();
   private readonly auditFeed: ConciergeAuditEntry[] = [];
@@ -201,6 +206,71 @@ export class ConciergeDispatcher {
     this.coolingWindowMs = options.coolingWindowMs ?? 15_000;
     this.transport = options.transport;
     this.suspendedStore = options.suspendedStore;
+    if (options.gateStore) {
+      this.attachGateStore(options.gateStore);
+    }
+  }
+
+  attachGateStore(store: PendingGateStorePort | undefined): void {
+    this.gateStore = store;
+    if (!store) return;
+    const nowMs = Date.now();
+    for (const rec of store.listPendingGates<RegisteredEarpieceCard>("concierge_card")) {
+      if (rec.payload?.cardId && !this.cards.has(rec.payload.cardId)) {
+        this.cards.set(rec.payload.cardId, rec.payload);
+      }
+    }
+    for (const rec of store.listPendingGates<PersistedPendingDispatchPayload>("concierge_cooling")) {
+      const p = rec.payload;
+      if (!p?.dispatchId || this.pendingDispatches.has(p.dispatchId)) continue;
+      const minGraceMs = Math.min(this.coolingWindowMs, 3_000);
+      const remainingMs = Math.max(minGraceMs, p.expiresAtMs - nowMs);
+      const effectiveExpiresAtMs = nowMs + remainingMs;
+      const timer = setTimeout(() => {
+        void this.flushDispatch(p.dispatchId);
+      }, remainingMs);
+      timer.unref?.();
+      this.pendingDispatches.set(p.dispatchId, {
+        ...p,
+        expiresAtMs: effectiveExpiresAtMs,
+        timer,
+      });
+    }
+  }
+
+  dispose(): void {
+    for (const d of this.pendingDispatches.values()) {
+      clearTimeout(d.timer);
+    }
+    this.pendingDispatches.clear();
+  }
+
+  private persistCard(card: RegisteredEarpieceCard): void {
+    this.gateStore?.upsertPendingGate(
+      `concierge:card:${card.cardId}`,
+      "concierge_card",
+      card,
+      undefined,
+      Date.now(),
+    );
+  }
+
+  private removePersistedCard(cardId: string): void {
+    this.gateStore?.deletePendingGate(`concierge:card:${cardId}`);
+  }
+
+  private persistPendingDispatch(item: PersistedPendingDispatchPayload): void {
+    this.gateStore?.upsertPendingGate(
+      `concierge:cooling:${item.dispatchId}`,
+      "concierge_cooling",
+      item,
+      item.expiresAtMs,
+      Date.now(),
+    );
+  }
+
+  private removePersistedPendingDispatch(dispatchId: string): void {
+    this.gateStore?.deletePendingGate(`concierge:cooling:${dispatchId}`);
   }
 
   private pushAudit(entry: Omit<ConciergeAuditEntry, "id" | "atMs">): void {
@@ -216,6 +286,7 @@ export class ConciergeDispatcher {
 
   registerEarpieceCard(card: RegisteredEarpieceCard): void {
     this.cards.set(card.cardId, card);
+    this.persistCard(card);
   }
 
   getWorkbenchSnapshot(nowMs = Date.now()): ConciergeWorkbenchSnapshot {
@@ -313,6 +384,7 @@ export class ConciergeDispatcher {
           body: verdict.finalBody,
           confirmHash: verdict.confirmHash,
         };
+        this.persistCard(existing);
       }
       await this.transport.notifyOwner(
         params.channel,
@@ -333,8 +405,9 @@ export class ConciergeDispatcher {
     const timer = setTimeout(() => {
       void this.flushDispatch(dispatchId);
     }, this.coolingWindowMs);
+    timer.unref?.();
 
-    this.pendingDispatches.set(dispatchId, {
+    const payload: PersistedPendingDispatchPayload = {
       dispatchId,
       cardId: params.cardId,
       channel: params.channel,
@@ -344,8 +417,13 @@ export class ConciergeDispatcher {
       resolutionTag: params.resolutionTag,
       scheduledAtMs,
       expiresAtMs,
+    };
+
+    this.pendingDispatches.set(dispatchId, {
+      ...payload,
       timer,
     });
+    this.persistPendingDispatch(payload);
 
     await this.transport.notifyOwner(
       params.channel,
@@ -364,6 +442,7 @@ export class ConciergeDispatcher {
       return;
     }
     this.pendingDispatches.delete(dispatchId);
+    this.removePersistedPendingDispatch(dispatchId);
     await this.transport.sendPeerDirectMessage(item.channel, item.peerId, item.finalBody);
     this.pushAudit({
       channel: item.channel,
@@ -374,6 +453,7 @@ export class ConciergeDispatcher {
     });
     this.suspendedStore.resolveRound(item.cardId, item.resolutionTag);
     this.cards.delete(item.cardId);
+    this.removePersistedCard(item.cardId);
   }
 
   async handleOwnerCommand(cmd: OwnerConciergeCommand): Promise<CommandExecutionOutcome> {
@@ -384,6 +464,7 @@ export class ConciergeDispatcher {
       }
       clearTimeout(pending.timer);
       this.pendingDispatches.delete(cmd.dispatchId);
+      this.removePersistedPendingDispatch(cmd.dispatchId);
       this.pushAudit({
         channel: pending.channel,
         peerId: pending.peerId,
@@ -405,6 +486,7 @@ export class ConciergeDispatcher {
 
     if (cmd.kind === "ignore") {
       this.cards.delete(cmd.cardId);
+      this.removePersistedCard(cmd.cardId);
       this.suspendedStore.resolveRound(cmd.cardId, "ignored_by_owner");
       this.pushAudit({
         channel: card.channel,

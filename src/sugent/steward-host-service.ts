@@ -885,7 +885,7 @@ export class SugentStewardHostService {
         readProjectGovernanceDoc: (input) => this.readProjectGovernanceDoc(input),
         proposeOpsInbox: (input) => this.proposeOpsInbox(input),
         recallChatHistory: (input) => this.recallChatHistory(input),
-        dispatchEdgeAntigravity: (input) => this.dispatchEdgeAntigravity(input),
+        dispatchEdgeAntigravity: (input) => this.dispatchDirectorCoding(input),
         executeDirectorSynergyOp: (sub, args) => this.executeDirectorSynergyOp(sub, args),
         analyzeForwardedChat: (input) => this.ingestForwardedWeixinChat(input),
         manageWeChatEnvoy: (input) => this.executeWeChatEnvoyToolAction(input),
@@ -905,6 +905,8 @@ export class SugentStewardHostService {
     });
     this.gardenerStore = new GardenerStateStore(stewardDir);
     this.atlas = new StereoscopicAtlas(path.join(stewardDir, "atlas"));
+    this.llmAgent.attachGateStore(this.atlas);
+    opts.conciergeBridge?.attachAtlas(this.atlas);
     try {
       this.atlas.importFromLegacyKnowledgeGraph(opts.knowledgeGraph, this.nowIsoFn());
     } catch {
@@ -2858,8 +2860,9 @@ export class SugentStewardHostService {
       });
     }
     for (const proxy of out.autoProxyResumes) {
-      this.edgeHub.enqueueCommand({
-        targetNodeId: nodeId,
+      const isRemoteNode = /(?:remote|cloud)/i.test(nodeId) && this.dispatcher.hasRemoteLauncherAvailable();
+      const command = this.edgeHub.enqueueCommand({
+        targetNodeId: isRemoteNode ? "cloud-hub" : nodeId,
         action: "dispatch_antigravity_resume",
         title: `经验代拍续传: ${proxy.title.slice(0, 40)}`,
         prompt: proxy.autoReplyText,
@@ -2867,6 +2870,17 @@ export class SugentStewardHostService {
         projectKey: proxy.projectKey,
         ...(proxy.workspaceHint ? { workspaceHint: proxy.workspaceHint } : {}),
       });
+      if (isRemoteNode) {
+        void this.launchOrResumeRemoteSandboxCommand({
+          cmdId: command.id,
+          mode: "resume",
+          conversationId: proxy.conversationId,
+          title: `经验代拍续传: ${proxy.title.slice(0, 40)}`,
+          prompt: proxy.autoReplyText,
+          projectKey: proxy.projectKey,
+          ...(proxy.workspaceHint ? { workspaceHint: proxy.workspaceHint } : {}),
+        });
+      }
     }
     return {
       ownerDecisionNotifications: out.ownerDecisionCards.map((c) => c.cardText),
@@ -4271,6 +4285,100 @@ export class SugentStewardHostService {
     return { ok: false, errorCode: `UNKNOWN_OP:${op}` };
   }
 
+  private readonly remoteStepSeqByConv = new Map<string, number>();
+
+  private async launchOrResumeRemoteSandboxCommand(params: {
+    cmdId: string;
+    mode: "new" | "resume";
+    conversationId?: string;
+    title: string;
+    prompt: string;
+    remoteProject?: string;
+    executionMode?: Parameters<AntigravityDispatcher["startNewSession"]>[0]["executionMode"];
+    projectKey?: string;
+    workspaceHint?: string;
+  }) {
+    const onBackgroundComplete = (bg: {
+      ok: boolean;
+      conversationId?: string;
+      runState: "paused_needs_decision" | "idle_completed" | "error_blocked";
+      summary: string;
+      pendingQuestion?: { question: string; options: string[] };
+    }) => {
+      const convKey = bg.conversationId || params.conversationId || params.cmdId;
+      const nextStep = (this.remoteStepSeqByConv.get(convKey) ?? 0) + 1;
+      this.remoteStepSeqByConv.set(convKey, nextStep);
+      this.edgeHub.ackCommand(params.cmdId, {
+        nodeId: "cloud-hub",
+        status: bg.ok ? "completed" : "failed",
+        summary: bg.summary,
+        ...(bg.conversationId || params.conversationId
+          ? { conversationId: bg.conversationId ?? params.conversationId }
+          : {}),
+      });
+      const stopOut = this.ingestDirectSessionStop({
+        nodeId: "antigravity-remote",
+        conversationId: convKey,
+        projectKey: params.projectKey || "remote",
+        ...(params.workspaceHint ? { projectDisplayName: params.workspaceHint } : {}),
+        title: params.title,
+        stepCount: nextStep,
+        runState: bg.runState,
+        summary: bg.summary,
+        ...(bg.pendingQuestion ? { pendingQuestion: bg.pendingQuestion } : {}),
+        viewedInWindow: false,
+        unviewedGraceMs: 0,
+      });
+      if (stopOut.ownerDecisionNotifications.length > 0 && !this.getWorkbench("owner_private").quietHoursActive) {
+        for (const card of stopOut.ownerDecisionNotifications) {
+          void this.opts.notifyOwner?.(card, { urgency: "high", title: "云端研发需拍板" });
+        }
+      }
+    };
+
+    const remoteLaunch =
+      params.mode === "resume" && params.conversationId
+        ? await this.dispatcher.resumeSession({
+            conversationId: params.conversationId,
+            content: params.prompt,
+            title: params.title,
+            remoteAgent: true,
+            ...(params.remoteProject ? { remoteProject: params.remoteProject } : {}),
+            ...(params.executionMode ? { executionMode: params.executionMode } : {}),
+            backgroundStream: true,
+            onBackgroundComplete,
+          })
+        : await this.dispatcher.startNewSession({
+            prompt: params.prompt,
+            title: params.title,
+            remoteAgent: true,
+            ...(params.remoteProject ? { remoteProject: params.remoteProject } : {}),
+            executionMode: params.executionMode ?? "accept-edits",
+            backgroundStream: true,
+            onBackgroundComplete,
+          });
+
+    if (!remoteLaunch.ok) {
+      this.edgeHub.ackCommand(params.cmdId, {
+        nodeId: "cloud-hub",
+        status: "failed",
+        summary: remoteLaunch.message ?? remoteLaunch.errorCode ?? "remote_launch_failed",
+      });
+      return remoteLaunch;
+    }
+    if (remoteLaunch.launchedAsync) {
+      this.edgeHub.ackCommand(params.cmdId, {
+        nodeId: "cloud-hub",
+        status: "accepted",
+        summary: "已从云端中枢直连拉起 Antigravity Remote 沙盒，后台流式执行中",
+        ...(remoteLaunch.conversationId || params.conversationId
+          ? { conversationId: remoteLaunch.conversationId ?? params.conversationId }
+          : {}),
+      });
+    }
+    return remoteLaunch;
+  }
+
   async dispatchDirectorCoding(input: Parameters<SugentStewardHostService["dispatchEdgeAntigravity"]>[0]) {
     const res = this.dispatchEdgeAntigravity(input);
     if (!res.ok || res.envDecision?.target !== "antigravity_remote_sandbox") {
@@ -4278,46 +4386,19 @@ export class SugentStewardHostService {
     }
     if (this.dispatcher.hasRemoteLauncherAvailable()) {
       const cmdId = res.command.id;
-      const remoteLaunch = await this.dispatcher.startNewSession({
-        prompt: res.delegationPlan?.clientBriefPrompt ?? input.prompt,
+      const isResume = input.mode === "resume" && Boolean(input.conversationId);
+      const remoteLaunch = await this.launchOrResumeRemoteSandboxCommand({
+        cmdId,
+        mode: isResume ? "resume" : "new",
+        ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+        prompt: isResume ? input.prompt : (res.delegationPlan?.clientBriefPrompt ?? input.prompt),
         title: input.title,
-        remoteAgent: true,
         ...(res.envDecision.remoteProject ? { remoteProject: res.envDecision.remoteProject } : {}),
         executionMode: res.delegationPlan?.agyMode ?? "accept-edits",
-        backgroundStream: true,
-        onBackgroundComplete: (bg) => {
-          this.edgeHub.ackCommand(cmdId, {
-            nodeId: "cloud-hub",
-            status: bg.ok ? "completed" : "failed",
-            summary: bg.summary,
-            ...(bg.conversationId ? { conversationId: bg.conversationId } : {}),
-          });
-          const stopOut = this.ingestDirectSessionStop({
-            nodeId: "antigravity-remote",
-            conversationId: bg.conversationId || cmdId,
-            projectKey: res.command.projectKey || "remote",
-            ...(res.command.workspaceHint ? { projectDisplayName: res.command.workspaceHint } : {}),
-            title: input.title,
-            stepCount: 1,
-            runState: bg.runState,
-            summary: bg.summary,
-            ...(bg.pendingQuestion ? { pendingQuestion: bg.pendingQuestion } : {}),
-            viewedInWindow: false,
-            unviewedGraceMs: 0,
-          });
-          if (stopOut.ownerDecisionNotifications.length > 0 && !this.getWorkbench("owner_private").quietHoursActive) {
-            for (const card of stopOut.ownerDecisionNotifications) {
-              void this.opts.notifyOwner?.(card, { urgency: "high", title: "云端研发需拍板" });
-            }
-          }
-        },
+        ...(res.command.projectKey ? { projectKey: res.command.projectKey } : {}),
+        ...(res.command.workspaceHint ? { workspaceHint: res.command.workspaceHint } : {}),
       });
       if (!remoteLaunch.ok) {
-        this.edgeHub.ackCommand(cmdId, {
-          nodeId: "cloud-hub",
-          status: "failed",
-          summary: remoteLaunch.message ?? remoteLaunch.errorCode ?? "remote_launch_failed",
-        });
         return {
           ...res,
           ok: false,
@@ -4325,14 +4406,6 @@ export class SugentStewardHostService {
           remoteLaunch,
         };
       }
-      this.edgeHub.ackCommand(cmdId, {
-        nodeId: "cloud-hub",
-        status: remoteLaunch.launchedAsync ? "accepted" : "completed",
-        summary: remoteLaunch.launchedAsync
-          ? "已从云端中枢直连拉起 Antigravity Remote 沙盒，后台流式执行中"
-          : "已在 Antigravity Remote 云端沙盒执行完毕",
-        ...(remoteLaunch.conversationId ? { conversationId: remoteLaunch.conversationId } : {}),
-      });
       return {
         ...res,
         message: `已从云端中枢直发「${res.command.title}」至 Antigravity Remote 云端沙盒（指令号 ${cmdId}${remoteLaunch.conversationId ? `，会话 ${remoteLaunch.conversationId.slice(0, 8)}` : ""}）。`,
@@ -4366,6 +4439,46 @@ export class SugentStewardHostService {
         nowIso: this.nowIsoFn(),
       });
       if (!res.ok || !res.pause || !res.relayPrompt) return { ...res };
+
+      const priorCloudCmd = this.edgeHub
+        .listCommands({ limit: 50 })
+        .find(
+          (c) =>
+            c.conversationId === res.pause!.conversationId &&
+            (c.targetNodeId === "cloud-hub" || c.executionTarget === "antigravity_remote_sandbox"),
+        );
+      const isRemotePause =
+        Boolean(res.pause.nodeId && /(?:remote|cloud)/i.test(res.pause.nodeId)) ||
+        Boolean(priorCloudCmd);
+
+      if (isRemotePause && this.dispatcher.hasRemoteLauncherAvailable()) {
+        const command = this.edgeHub.enqueueCommand({
+          targetNodeId: "cloud-hub",
+          action: "dispatch_antigravity_resume",
+          title: `拍板续传: ${res.pause.projectDisplayName}`,
+          prompt: res.relayPrompt,
+          executionTarget: "antigravity_remote_sandbox",
+          ...(priorCloudCmd?.remoteProject ? { remoteProject: priorCloudCmd.remoteProject } : {}),
+          conversationId: res.pause.conversationId,
+          projectKey: res.pause.projectKey,
+          workspaceHint: res.pause.projectDisplayName,
+        });
+        const remoteResume = await this.launchOrResumeRemoteSandboxCommand({
+          cmdId: command.id,
+          mode: "resume",
+          conversationId: res.pause.conversationId,
+          title: `拍板续传: ${res.pause.projectDisplayName}`,
+          prompt: res.relayPrompt,
+          ...(priorCloudCmd?.remoteProject ? { remoteProject: priorCloudCmd.remoteProject } : {}),
+          projectKey: res.pause.projectKey,
+          workspaceHint: res.pause.projectDisplayName,
+        });
+        return {
+          ...res,
+          dispatched: { ok: remoteResume.ok, command, remoteResume },
+        };
+      }
+
       const fleetProj = this.getMergedOpsFleetSnapshot()?.projects.find((p) => p.projectKey === res.pause!.projectKey);
       const targetNodeId = fleetProj?.nodeId || this.edgeHub.listNodes().find((n) => n.online)?.nodeId || "local-mac";
       const command = this.edgeHub.enqueueCommand({

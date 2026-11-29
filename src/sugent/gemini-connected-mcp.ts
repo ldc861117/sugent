@@ -1340,6 +1340,7 @@ export class GeminiConnectedMcpServer {
               principalAcl: ["owner:M"],
             },
           ],
+          writeAuthority: "external_ingested",
         },
         nowIso,
       );

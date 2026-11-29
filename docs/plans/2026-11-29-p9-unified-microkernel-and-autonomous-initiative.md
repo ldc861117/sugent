@@ -99,18 +99,18 @@ flowchart TD
 ### Wave P9.0（第 1–2 天 · 最高优止血，卡在导入 Takeout 与 12-02 扫码之前）
 **目标**：零新概念，一次性焊死 4 个 P0 安全漏洞、3 个云端直发/续跑断点与 `atlas.db` 衰减/内存隐患。
 
-- [ ] **P9.0a [AI] 焊死 4 项 P0 阻断安全漏洞**
-  - [`stereoscopic-atlas.ts`](../../src/sugent/stereoscopic-atlas.ts)：在 `validateDelta` / `applyDelta` 强制校验调用方 `WriteAuthority`（禁止低信任摄取源覆写 `principalAcl`、虚抬 `sourceTrust` 或伪造跨面 `membranePolicy`）；在 [`security-envelope.ts`](../../src/sugent/security-envelope.ts) `PRIVILEGED_EVENT_FIELDS` 补入 `ontology`、`schema`、`membranePolicy`。
-  - [`e2ee-sync.ts`](../../src/sugent/e2ee-sync.ts)：`mergeAtlasNodeRecords` 对 `principalAcl` 改为最小权限交集（Least-Privilege Meet），并修复 `inferPlaneFromLegacyId` 将 `guard:` 锁死在 `crystallized_wisdom`。
-  - [`self-evolution.ts`](../../src/sugent/self-evolution.ts)：将 `cognitive-membrane.ts`、`security-envelope.ts`、`concierge-guardrails.ts`、`stereoscopic-atlas.ts`、`e2ee-sync.ts`、`executive-arbiter.ts` 补入 `APPROVAL_REQUIRED_PATHS`。
-  - 新增 `atlas.db` WAL 表 `steward_pending_gates`，持久化收编 [`concierge-dispatcher.ts`](../../src/sugent/concierge-dispatcher.ts) 耳麦撤回窗与 [`steward-llm-agent.ts`](../../src/sugent/steward-llm-agent.ts) 高危二次确认态。
-- [ ] **P9.0b [AI] 修复 Mac 合盖全云端直发与微信拍板续跑 3 处接线断点（`A1–A3`）**
+- [x] **P9.0a [AI] 焊死 4 项 P0 阻断安全漏洞**
+  - [`stereoscopic-atlas.ts`](../../src/sugent/stereoscopic-atlas.ts)：在 `validateDelta` / `applyDelta` 强制校验调用方 `WriteAuthority`（禁止低信任摄取源写 `self_core`/`meta_evolution`、虚抬 `sourceTrust`/`verified_fact`/`crystallized_wisdom`、扩权覆写 `principalAcl` 或伪造跨面 `membranePolicy`）；在 [`security-envelope.ts`](../../src/sugent/security-envelope.ts) `PRIVILEGED_EVENT_FIELDS` 补入 `ontology`、`schema`、`membranePolicy`、`writeAuthority`、`principalAcl`、`sourceTrust`、`decayPolicy`、`packId`。
+  - [`e2ee-sync.ts`](../../src/sugent/e2ee-sync.ts)：`mergeAtlasNodeRecords` / `mergeAtlasEdgeRecords` 对 `principalAcl` 改为最小权限交集（Least-Privilege Meet，空交集回退 `["owner:M"]`），并修复 `inferPlaneFromLegacyId` 将 `guard:` / `guardrail` / `tombstone` 锁死在 `crystallized_wisdom`。
+  - [`self-evolution.ts`](../../src/sugent/self-evolution.ts)：将 `cognitive-membrane.ts`、`security-envelope.ts`、`concierge-guardrails.ts`、`concierge-dispatcher.ts`、`stereoscopic-atlas.ts`、`e2ee-sync.ts`、`executive-arbiter.ts`、`policy-and-preflight-kernel.ts` 补入 `APPROVAL_REQUIRED_PATHS`。
+  - 新增 `atlas.db` WAL 表 `steward_pending_gates`（`PendingGateStorePort`），持久化收编 [`concierge-dispatcher.ts`](../../src/sugent/concierge-dispatcher.ts) 耳麦卡片/撤回冷却窗、[`concierge-channel-bridge.ts`](../../src/sugent/concierge-channel-bridge.ts) 挂起回合与 [`steward-llm-agent.ts`](../../src/sugent/steward-llm-agent.ts) 高危二次确认态，并接通 `owner_trust` `TrustTier`（`L0–L3`）外发门控。
+- [x] **P9.0b [AI] 修复 Mac 合盖全云端直发与微信拍板续跑 3 处接线断点（`A1–A3`）**
   - [`steward-host-service.ts`](../../src/sugent/steward-host-service.ts)：将 `StewardLlmAgent` 的 `toolsPort.dispatchEdgeAntigravity` 接通至 `dispatchDirectorCoding`，确保合盖期间微信派单真实拉起云端 `agy --remote-agent`。
-  - `executeDirectorSynergyOp("respond_pause")` 识别 `antigravity-remote` 会话，直调 `dispatcher.resumeSession({ conversationId, content: res.relayPrompt, remoteAgent: true, backgroundStream: true })`。
-  - [`antigravity-dispatcher.ts`](../../src/sugent/antigravity-dispatcher.ts)：强化云端委托提示词停顿直报指引与 PTY 屏幕末段问句/选项启发式识别，防止远端提问被静默归为 `idle_completed`。
-- [ ] **P9.0c [AI] `atlas.db` 增量列、解除 90 天事实衰减与向量 LRU 内存止血**
-  - 在 `atlas_nodes` / `atlas_edges` 增量补齐 `pack_id`、`properties_json`、`decay_policy` 列；将主理人显式确认事实与 `Knowledge` 基元设为 `decay_policy = "never"`（解除 `verified_fact = 90` 天衰减对历史归档的误伤）。
-  - 废除每次写入同步重写 `atlas-snapshot.json`（改为按需导出），向量检索改为按 `plane` SQLite 预过滤 + `2,000` 条 LRU 缓存（峰值向量堆 `<= 12 MB`）。
+  - `executeDirectorSynergyOp("respond_pause")` 与 `autoProxyResumes` 识别 `antigravity-remote` / `cloud-hub` 会话，经 `launchOrResumeRemoteSandboxCommand` 单调递增 `stepCount` 直调 `dispatcher.resumeSession({ conversationId, content: res.relayPrompt, remoteAgent: true, backgroundStream: true })`，并补齐同步秒回场景下 `onBackgroundComplete` 必达回调。
+  - [`antigravity-dispatcher.ts`](../../src/sugent/antigravity-dispatcher.ts)：在 `AGY_PTY_DRIVER_PY` 增加 `tail_text` 提取并新增 `extractTrailingInteractiveQuestion` 识别多行礼貌提问、编号选项与 `[SUGENT_ASK_OWNER]` 显式标记，防止远端提问被静默归为 `idle_completed`。
+- [x] **P9.0c [AI] `atlas.db` 增量列、解除 90 天事实衰减与向量 LRU 内存止血**
+  - 在 `atlas_nodes` / `atlas_edges` 幂等补齐 `pack_id`、`properties_json`、`decay_policy` 列；默认将 `verified_fact` / `crystallized_wisdom` / `guardrail` / `tombstone` / `canon` 与历史 Takeout 归档节点解析为 `decay_policy = "never"`（解除 90 天衰减对陈年事实与历史导入的误伤）。
+  - 废除每次 `applyDelta` 同步重写 `atlas-snapshot.json`（在线回合写放大降至 `0`，改为 `close()` 或 `exportSnapshotToDisk()` 按需紧凑导出），向量检索改为按 `plane` SQLite 预过滤 + 默认 `2,000` 条有界 LRU 缓存且 `indexMissingEmbeddings` 直查 SQLite 避免淘汰重算。
 
 > **📍 现实关口衔接点（紧随 P9.0 自动滚更上线后）**：
 > 1. **[我]** 在 GCE 一键将 `/tmp/takeout.zip` 导入云端主脑（此时享受 `decay_policy = "never"` 与零快照写放大保护）；

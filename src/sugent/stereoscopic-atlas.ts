@@ -35,7 +35,67 @@ export type SourceTrust =
 
 export type AtlasNodeKind = EntityKind | "commitment" | "guardrail" | "hypothesis" | "capsule" | "tombstone" | "canon" | (string & {});
 
-export type AtlasErrorCode = "ATLAS_SECRET_REJECTED" | "ATLAS_RAW_MEMBRANE_FORBIDDEN";
+export type AtlasErrorCode =
+  | "ATLAS_SECRET_REJECTED"
+  | "ATLAS_RAW_MEMBRANE_FORBIDDEN"
+  | "ATLAS_WRITE_AUTHORITY_VIOLATION";
+
+export type AtlasWriteAuthority =
+  | "kernel_trusted"
+  | "owner_direct"
+  | "membrane_bridge"
+  | "digester_inferred"
+  | "external_ingested";
+
+export type AtlasDecayPolicy = "default" | "never" | "episodic_14d" | "belief_60d";
+
+export const DEFAULT_EMBEDDING_LRU_LIMIT = 2_000;
+
+export const ALLOWED_MEMBRANE_POLICIES: ReadonlySet<string> = new Set([
+  "M1_delexicalized",
+  "M1_delexicalized_strict",
+  "M1_partner_weather_capsule",
+  "M2_symmetric_pocket_resonance",
+  "M3_consensus_anchor",
+  "M3_duo_consensus_anchor",
+  "M3_duo_consensus_backlink",
+  "M4_deidentified_wisdom",
+  "M4_deidentified_self_wisdom",
+  "M5_concierge_envoy_capsule",
+  "EnumCapsule",
+  "SymmetricPocket",
+  "DeidentifiedHeuristic",
+  "WhitelistStyleCapsule",
+  "provenance_owner_only",
+]);
+
+const HIGH_TRUST_SOURCES: ReadonlySet<string> = new Set([
+  "owner_confirmed",
+  "deterministic_gate",
+  "mutual_endorsed",
+]);
+
+export interface PendingGateRecord<TPayload = unknown> {
+  gateId: string;
+  gateKind: string;
+  payload: TPayload;
+  expiresAtMs?: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface PendingGateStorePort {
+  upsertPendingGate(
+    gateId: string,
+    gateKind: string,
+    payload: unknown,
+    expiresAtMs?: number,
+    nowMs?: number,
+  ): void;
+  getPendingGate<TPayload = unknown>(gateId: string): PendingGateRecord<TPayload> | undefined;
+  listPendingGates<TPayload = unknown>(gateKind?: string): PendingGateRecord<TPayload>[];
+  deletePendingGate(gateId: string): boolean;
+}
 
 export class AtlasError extends Error {
   constructor(
@@ -59,6 +119,9 @@ export interface AtlasNode {
   reinforcements: number;
   confidence: number;
   sourceTrust: SourceTrust;
+  packId?: string;
+  properties?: Record<string, unknown>;
+  decayPolicy?: AtlasDecayPolicy;
   steps?: string[];
   skillGateStatus?: SkillGateStatus;
   updatedAt: string;
@@ -75,6 +138,8 @@ export interface AtlasEdge {
   to: string;
   weight: number;
   source: string;
+  packId?: string;
+  properties?: Record<string, unknown>;
   isMembraneEdge?: boolean;
   membranePolicy?: string;
   principalAcl?: PrincipalId[];
@@ -95,6 +160,9 @@ export interface AtlasNodeInput {
   reinforcements?: number;
   confidence?: number;
   sourceTrust?: SourceTrust;
+  packId?: string;
+  properties?: Record<string, unknown>;
+  decayPolicy?: AtlasDecayPolicy;
   steps?: string[];
   skillGateStatus?: SkillGateStatus;
   archivedAt?: string;
@@ -107,6 +175,8 @@ export interface AtlasEdgeInput {
   to: string;
   weight?: number;
   source: string;
+  packId?: string;
+  properties?: Record<string, unknown>;
   exclusive?: boolean;
   supersedeNodeId?: string;
   isMembraneEdge?: boolean;
@@ -117,6 +187,7 @@ export interface AtlasEdgeInput {
 export interface AtlasDelta {
   nodes?: AtlasNodeInput[];
   edges?: AtlasEdgeInput[];
+  writeAuthority?: AtlasWriteAuthority;
 }
 
 export interface AtlasEmbeddingPort {
@@ -220,23 +291,51 @@ export const SOURCE_TRUST_WEIGHT: Record<string, number> = {
   llm_inferred: 0.92,
 };
 
+export function resolveDefaultDecayPolicy(
+  stratum: EpistemicStratum,
+  kind: AtlasNodeKind,
+): AtlasDecayPolicy {
+  if (
+    stratum === "verified_fact" ||
+    stratum === "crystallized_wisdom" ||
+    kind === "guardrail" ||
+    kind === "tombstone" ||
+    kind === "canon"
+  ) {
+    return "never";
+  }
+  if (stratum === "raw_episodic") return "episodic_14d";
+  if (stratum === "digested_state") return "belief_60d";
+  return "default";
+}
+
 export function computeTemporalTrustMultiplier(
-  node: Pick<AtlasNode, "stratum" | "kind" | "sourceTrust" | "reinforcements" | "updatedAt">,
+  node: Pick<AtlasNode, "stratum" | "kind" | "sourceTrust" | "reinforcements" | "updatedAt"> & {
+    decayPolicy?: AtlasDecayPolicy;
+  },
   refTimeMs: number,
 ): number {
   const stratumWeight = STRATUM_WEIGHT[node.stratum] ?? 1.0;
   const trustWeight = SOURCE_TRUST_WEIGHT[node.sourceTrust] ?? 1.0;
-  const halfLifeDays =
-    node.kind === "tombstone"
-      ? STRATUM_HALF_LIFE_DAYS.crystallized_wisdom
-      : (STRATUM_HALF_LIFE_DAYS[node.stratum] ?? 90);
-  const lambda = Math.LN2 / halfLifeDays;
-  const nodeMs = Date.parse(node.updatedAt);
-  const deltaDays =
-    Number.isFinite(nodeMs) && Number.isFinite(refTimeMs)
-      ? Math.max(0, (refTimeMs - nodeMs) / 86_400_000)
-      : 0;
-  const decay = Math.exp(-lambda * deltaDays);
+  const effectivePolicy =
+    node.decayPolicy ?? resolveDefaultDecayPolicy(node.stratum, node.kind);
+
+  let decay = 1.0;
+  if (effectivePolicy !== "never" && node.kind !== "tombstone" && node.kind !== "guardrail") {
+    const halfLifeDays =
+      effectivePolicy === "episodic_14d"
+        ? 14
+        : effectivePolicy === "belief_60d"
+          ? 60
+          : (STRATUM_HALF_LIFE_DAYS[node.stratum] ?? 90);
+    const lambda = Math.LN2 / halfLifeDays;
+    const nodeMs = Date.parse(node.updatedAt);
+    const deltaDays =
+      Number.isFinite(nodeMs) && Number.isFinite(refTimeMs)
+        ? Math.max(0, (refTimeMs - nodeMs) / 86_400_000)
+        : 0;
+    decay = Math.exp(-lambda * deltaDays);
+  }
   const reinforcementBoost = 1 + 0.15 * Math.log1p(Math.max(0, node.reinforcements));
   return stratumWeight * trustWeight * decay * reinforcementBoost;
 }
@@ -605,7 +704,7 @@ function defaultConfidence(stratum: EpistemicStratum): number {
   return 0.6;
 }
 
-export class StereoscopicAtlas {
+export class StereoscopicAtlas implements PendingGateStorePort {
   readonly rootDir: string;
   readonly isMemory: boolean;
   readonly fts5Enabled: boolean;
@@ -613,21 +712,32 @@ export class StereoscopicAtlas {
   private readonly snapshotPath: string;
   private readonly db: DatabaseSync;
   private readonly bm25 = new InProcessBM25Index();
+  private readonly maxEmbeddingCacheEntries: number;
   private embeddingPort: AtlasEmbeddingPort | undefined;
   private embeddings = new Map<
     string,
     { dim: number; vector: Float32Array; modelId: string; updatedAt: string }
   >();
+  private persistedEmbeddingCount = 0;
+  private snapshotDirty = false;
+  private snapshotWriteCount = 0;
   private nodes = new Map<string, AtlasNode>();
   private edges = new Map<string, AtlasEdge>();
   private closed = false;
 
-  constructor(rootDirOrMemory: string, opts?: { embeddingPort?: AtlasEmbeddingPort }) {
+  constructor(
+    rootDirOrMemory: string,
+    opts?: { embeddingPort?: AtlasEmbeddingPort; maxEmbeddingCacheEntries?: number },
+  ) {
     this.isMemory = rootDirOrMemory === ":memory:";
     this.rootDir = this.isMemory ? ":memory:" : path.resolve(rootDirOrMemory);
     this.dbPath = this.isMemory ? ":memory:" : path.join(this.rootDir, "atlas.db");
     this.snapshotPath = this.isMemory ? "" : path.join(this.rootDir, "atlas-snapshot.json");
     this.embeddingPort = opts?.embeddingPort;
+    this.maxEmbeddingCacheEntries = Math.max(
+      16,
+      Math.trunc(opts?.maxEmbeddingCacheEntries ?? DEFAULT_EMBEDDING_LRU_LIMIT),
+    );
     if (!this.isMemory) {
       fs.mkdirSync(this.rootDir, { recursive: true, mode: 0o700 });
     }
@@ -648,6 +758,13 @@ export class StereoscopicAtlas {
     this.embeddingPort = port;
   }
 
+  private ensureColumnExists(table: string, column: string, ddlSpec: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddlSpec}`);
+    }
+  }
+
   private initSchema(): boolean {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS atlas_nodes (
@@ -662,6 +779,9 @@ export class StereoscopicAtlas {
         reinforcements INTEGER NOT NULL,
         confidence REAL NOT NULL,
         source_trust TEXT NOT NULL,
+        pack_id TEXT NOT NULL DEFAULT 'core',
+        properties_json TEXT NOT NULL DEFAULT '{}',
+        decay_policy TEXT NOT NULL DEFAULT 'default',
         steps_json TEXT,
         skill_gate_status TEXT,
         updated_at TEXT NOT NULL,
@@ -679,6 +799,8 @@ export class StereoscopicAtlas {
         to_id TEXT NOT NULL,
         weight REAL NOT NULL,
         source TEXT NOT NULL,
+        pack_id TEXT NOT NULL DEFAULT 'core',
+        properties_json TEXT NOT NULL DEFAULT '{}',
         is_membrane_edge INTEGER NOT NULL DEFAULT 0,
         membrane_policy TEXT,
         principal_acl_json TEXT,
@@ -695,7 +817,22 @@ export class StereoscopicAtlas {
         model_id TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS steward_pending_gates (
+        gate_id TEXT PRIMARY KEY,
+        gate_kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        expires_at_ms INTEGER,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_steward_pending_gates_kind ON steward_pending_gates(gate_kind);
     `);
+    this.ensureColumnExists("atlas_nodes", "pack_id", "TEXT NOT NULL DEFAULT 'core'");
+    this.ensureColumnExists("atlas_nodes", "properties_json", "TEXT NOT NULL DEFAULT '{}'");
+    this.ensureColumnExists("atlas_nodes", "decay_policy", "TEXT NOT NULL DEFAULT 'default'");
+    this.ensureColumnExists("atlas_edges", "pack_id", "TEXT NOT NULL DEFAULT 'core'");
+    this.ensureColumnExists("atlas_edges", "properties_json", "TEXT NOT NULL DEFAULT '{}'");
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_atlas_nodes_pack_kind ON atlas_nodes(pack_id, kind);`);
     try {
       this.db.exec(
         `CREATE VIRTUAL TABLE IF NOT EXISTS atlas_fts USING fts5(node_id UNINDEXED, search_text, tokenize='unicode61');`,
@@ -712,6 +849,54 @@ export class StereoscopicAtlas {
       `);
       return false;
     }
+  }
+
+  private putEmbeddingLru(
+    nodeId: string,
+    entry: { dim: number; vector: Float32Array; modelId: string; updatedAt: string },
+  ): void {
+    if (this.embeddings.has(nodeId)) {
+      this.embeddings.delete(nodeId);
+    }
+    this.embeddings.set(nodeId, entry);
+    while (this.embeddings.size > this.maxEmbeddingCacheEntries) {
+      const oldestKey = this.embeddings.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.embeddings.delete(oldestKey);
+    }
+  }
+
+  private touchEmbeddingLru(
+    nodeId: string,
+  ): { dim: number; vector: Float32Array; modelId: string; updatedAt: string } | undefined {
+    const entry = this.embeddings.get(nodeId);
+    if (!entry) return undefined;
+    this.embeddings.delete(nodeId);
+    this.embeddings.set(nodeId, entry);
+    return entry;
+  }
+
+  private refreshPersistedEmbeddingCount(): void {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM atlas_embeddings")
+      .get() as { cnt?: number } | undefined;
+    this.persistedEmbeddingCount = Number(row?.cnt ?? 0);
+  }
+
+  getEmbeddingCacheStats(): {
+    cachedEntries: number;
+    maxEntries: number;
+    persistedEntries: number;
+  } {
+    return {
+      cachedEntries: this.embeddings.size,
+      maxEntries: this.maxEmbeddingCacheEntries,
+      persistedEntries: this.persistedEmbeddingCount,
+    };
+  }
+
+  getSnapshotWriteCount(): number {
+    return this.snapshotWriteCount;
   }
 
   private loadFromDb(): void {
@@ -731,21 +916,30 @@ export class StereoscopicAtlas {
       const edge = this.rowToEdge(row);
       this.edges.set(edge.id, edge);
     }
+    this.db
+      .prepare(
+        `DELETE FROM atlas_embeddings
+         WHERE node_id NOT IN (
+           SELECT id FROM atlas_nodes WHERE superseded_at IS NULL AND archived_at IS NULL
+         )`,
+      )
+      .run();
+    this.refreshPersistedEmbeddingCount();
     const embRows = this.db
-      .prepare("SELECT node_id, dim, vector_blob, model_id, updated_at FROM atlas_embeddings")
-      .all() as Record<string, unknown>[];
+      .prepare(
+        `SELECT node_id, dim, vector_blob, model_id, updated_at
+         FROM atlas_embeddings
+         ORDER BY updated_at ASC
+         LIMIT ?`,
+      )
+      .all(this.maxEmbeddingCacheEntries) as Record<string, unknown>[];
     for (const row of embRows) {
       const nodeId = String(row.node_id);
-      const node = this.nodes.get(nodeId);
-      if (!node || node.supersededAt || node.archivedAt) {
-        this.db.prepare("DELETE FROM atlas_embeddings WHERE node_id = ?").run(nodeId);
-        continue;
-      }
       const rawBlob = row.vector_blob;
       if (rawBlob instanceof Uint8Array) {
         const vec = decodeFloat32Blob(rawBlob);
         if (vec.length > 0) {
-          this.embeddings.set(nodeId, {
+          this.putEmbeddingLru(nodeId, {
             dim: Number(row.dim) || vec.length,
             vector: vec,
             modelId: String(row.model_id),
@@ -786,8 +980,28 @@ export class StereoscopicAtlas {
     }
   }
 
+  private parsePropertiesJson(raw: unknown): Record<string, unknown> | undefined {
+    if (!raw || typeof raw !== "string") return undefined;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Object.keys(parsed).length > 0) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      /* ignore invalid properties_json */
+    }
+    return undefined;
+  }
+
   private rowToNode(row: Record<string, unknown>): AtlasNode {
     const steps = row.steps_json ? (JSON.parse(String(row.steps_json)) as string[]) : undefined;
+    const properties = this.parsePropertiesJson(row.properties_json);
+    const rawPackId = row.pack_id ? String(row.pack_id) : undefined;
+    const rawDecay = row.decay_policy ? String(row.decay_policy) : undefined;
+    const decayPolicy: AtlasDecayPolicy | undefined =
+      rawDecay === "never" || rawDecay === "episodic_14d" || rawDecay === "belief_60d"
+        ? rawDecay
+        : undefined;
     return {
       id: String(row.id),
       plane: String(row.plane) as GraphPlaneId,
@@ -800,6 +1014,9 @@ export class StereoscopicAtlas {
       reinforcements: Number(row.reinforcements),
       confidence: Number(row.confidence),
       sourceTrust: String(row.source_trust) as SourceTrust,
+      ...(rawPackId && rawPackId !== "core" ? { packId: rawPackId } : {}),
+      ...(properties ? { properties } : {}),
+      ...(decayPolicy ? { decayPolicy } : {}),
       ...(steps?.length ? { steps } : {}),
       ...(row.skill_gate_status ? { skillGateStatus: String(row.skill_gate_status) as SkillGateStatus } : {}),
       updatedAt: String(row.updated_at),
@@ -813,6 +1030,8 @@ export class StereoscopicAtlas {
     const acl = row.principal_acl_json
       ? (JSON.parse(String(row.principal_acl_json)) as PrincipalId[])
       : undefined;
+    const properties = this.parsePropertiesJson(row.properties_json);
+    const rawPackId = row.pack_id ? String(row.pack_id) : undefined;
     return {
       id: String(row.id),
       plane: String(row.plane) as GraphPlaneId,
@@ -821,6 +1040,8 @@ export class StereoscopicAtlas {
       to: String(row.to_id),
       weight: Number(row.weight),
       source: String(row.source),
+      ...(rawPackId && rawPackId !== "core" ? { packId: rawPackId } : {}),
+      ...(properties ? { properties } : {}),
       ...(Number(row.is_membrane_edge) === 1 ? { isMembraneEdge: true } : {}),
       ...(row.membrane_policy ? { membranePolicy: String(row.membrane_policy) } : {}),
       ...(acl?.length ? { principalAcl: acl } : {}),
@@ -831,18 +1052,22 @@ export class StereoscopicAtlas {
   }
 
   private persistNode(node: AtlasNode): void {
+    const effectiveDecay =
+      node.decayPolicy ?? resolveDefaultDecayPolicy(node.stratum, node.kind);
     this.db
       .prepare(
         `INSERT INTO atlas_nodes (
           id, plane, stratum, kind, name, summary, tags_json, principal_acl_json,
-          reinforcements, confidence, source_trust, steps_json, skill_gate_status,
-          updated_at, superseded_at, superseded_by, archived_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          reinforcements, confidence, source_trust, pack_id, properties_json, decay_policy,
+          steps_json, skill_gate_status, updated_at, superseded_at, superseded_by, archived_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           plane=excluded.plane, stratum=excluded.stratum, kind=excluded.kind,
           name=excluded.name, summary=excluded.summary, tags_json=excluded.tags_json,
           principal_acl_json=excluded.principal_acl_json, reinforcements=excluded.reinforcements,
           confidence=excluded.confidence, source_trust=excluded.source_trust,
+          pack_id=excluded.pack_id, properties_json=excluded.properties_json,
+          decay_policy=excluded.decay_policy,
           steps_json=excluded.steps_json, skill_gate_status=excluded.skill_gate_status,
           updated_at=excluded.updated_at, superseded_at=excluded.superseded_at,
           superseded_by=excluded.superseded_by, archived_at=excluded.archived_at`,
@@ -859,6 +1084,11 @@ export class StereoscopicAtlas {
         node.reinforcements,
         node.confidence,
         node.sourceTrust,
+        node.packId || "core",
+        node.properties && Object.keys(node.properties).length > 0
+          ? JSON.stringify(node.properties)
+          : "{}",
+        effectiveDecay,
         node.steps?.length ? JSON.stringify(node.steps) : null,
         node.skillGateStatus ?? null,
         node.updatedAt,
@@ -872,13 +1102,14 @@ export class StereoscopicAtlas {
     this.db
       .prepare(
         `INSERT INTO atlas_edges (
-          id, plane, from_id, relation, to_id, weight, source,
+          id, plane, from_id, relation, to_id, weight, source, pack_id, properties_json,
           is_membrane_edge, membrane_policy, principal_acl_json,
           valid_from, updated_at, superseded_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           plane=excluded.plane, from_id=excluded.from_id, relation=excluded.relation,
           to_id=excluded.to_id, weight=excluded.weight, source=excluded.source,
+          pack_id=excluded.pack_id, properties_json=excluded.properties_json,
           is_membrane_edge=excluded.is_membrane_edge, membrane_policy=excluded.membrane_policy,
           principal_acl_json=excluded.principal_acl_json, valid_from=excluded.valid_from,
           updated_at=excluded.updated_at, superseded_at=excluded.superseded_at`,
@@ -891,6 +1122,10 @@ export class StereoscopicAtlas {
         edge.to,
         edge.weight,
         edge.source,
+        edge.packId || "core",
+        edge.properties && Object.keys(edge.properties).length > 0
+          ? JSON.stringify(edge.properties)
+          : "{}",
         edge.isMembraneEdge ? 1 : 0,
         edge.membranePolicy ?? null,
         edge.principalAcl?.length ? JSON.stringify(edge.principalAcl) : null,
@@ -901,7 +1136,10 @@ export class StereoscopicAtlas {
   }
 
   private removeNodeEmbedding(nodeId: string): void {
-    this.db.prepare("DELETE FROM atlas_embeddings WHERE node_id = ?").run(nodeId);
+    const res = this.db.prepare("DELETE FROM atlas_embeddings WHERE node_id = ?").run(nodeId);
+    if (Number(res.changes ?? 0) > 0) {
+      this.persistedEmbeddingCount = Math.max(0, this.persistedEmbeddingCount - Number(res.changes));
+    }
     this.embeddings.delete(nodeId);
   }
 
@@ -920,6 +1158,10 @@ export class StereoscopicAtlas {
     const decoded = decodeFloat32Blob(blob);
     const dim = decoded.length;
     if (dim === 0) return;
+    const existed = Boolean(
+      this.embeddings.has(nodeId) ||
+        this.db.prepare("SELECT 1 FROM atlas_embeddings WHERE node_id = ?").get(nodeId),
+    );
     this.db
       .prepare(
         `INSERT INTO atlas_embeddings (node_id, dim, vector_blob, model_id, updated_at)
@@ -929,7 +1171,10 @@ export class StereoscopicAtlas {
            model_id=excluded.model_id, updated_at=excluded.updated_at`,
       )
       .run(nodeId, dim, blob, modelId, nowIso);
-    this.embeddings.set(nodeId, {
+    if (!existed) {
+      this.persistedEmbeddingCount += 1;
+    }
+    this.putEmbeddingLru(nodeId, {
       dim,
       vector: decoded,
       modelId,
@@ -940,14 +1185,46 @@ export class StereoscopicAtlas {
   getNodeEmbedding(
     nodeId: string,
   ): { dim: number; vector: Float32Array; modelId: string; updatedAt: string } | undefined {
-    const entry = this.embeddings.get(nodeId);
-    if (!entry) return undefined;
-    return {
-      dim: entry.dim,
-      vector: entry.vector.slice(),
-      modelId: entry.modelId,
-      updatedAt: entry.updatedAt,
+    const cached = this.touchEmbeddingLru(nodeId);
+    if (cached) {
+      return {
+        dim: cached.dim,
+        vector: cached.vector.slice(),
+        modelId: cached.modelId,
+        updatedAt: cached.updatedAt,
+      };
+    }
+    const row = this.db
+      .prepare("SELECT dim, vector_blob, model_id, updated_at FROM atlas_embeddings WHERE node_id = ?")
+      .get(nodeId) as Record<string, unknown> | undefined;
+    if (!row || !(row.vector_blob instanceof Uint8Array)) return undefined;
+    const vec = decodeFloat32Blob(row.vector_blob);
+    if (vec.length === 0) return undefined;
+    const hydrated = {
+      dim: Number(row.dim) || vec.length,
+      vector: vec,
+      modelId: String(row.model_id),
+      updatedAt: String(row.updated_at),
     };
+    this.putEmbeddingLru(nodeId, hydrated);
+    return {
+      dim: hydrated.dim,
+      vector: hydrated.vector.slice(),
+      modelId: hydrated.modelId,
+      updatedAt: hydrated.updatedAt,
+    };
+  }
+
+  private hasPersistedEmbedding(nodeId: string, requiredModelId?: string): boolean {
+    const inMem = this.embeddings.get(nodeId);
+    if (inMem) {
+      return !requiredModelId || inMem.modelId === requiredModelId;
+    }
+    const row = this.db
+      .prepare("SELECT model_id FROM atlas_embeddings WHERE node_id = ?")
+      .get(nodeId) as { model_id?: string } | undefined;
+    if (!row) return false;
+    return !requiredModelId || row.model_id === requiredModelId;
   }
 
   async indexMissingEmbeddings(opts?: { limit?: number; modelId?: string }): Promise<{ indexed: number }> {
@@ -961,8 +1238,7 @@ export class StereoscopicAtlas {
     const missing: AtlasNode[] = [];
     for (const node of this.nodes.values()) {
       if (node.supersededAt || node.archivedAt) continue;
-      const existingEmb = this.embeddings.get(node.id);
-      if (existingEmb && (!opts?.modelId || existingEmb.modelId === opts.modelId)) {
+      if (this.hasPersistedEmbedding(node.id, opts?.modelId)) {
         continue;
       }
       missing.push(node);
@@ -1067,23 +1343,116 @@ export class StereoscopicAtlas {
     }
   }
 
-  private writeSnapshot(): void {
-    if (this.isMemory) return;
+  exportSnapshotToDisk(): string | undefined {
+    if (this.isMemory) return undefined;
     fs.mkdirSync(this.rootDir, { recursive: true, mode: 0o700 });
     const payload = this.snapshot();
     const tmp = `${this.snapshotPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify(payload) + "\n", { mode: 0o600 });
     fs.renameSync(tmp, this.snapshotPath);
+    this.snapshotDirty = false;
+    this.snapshotWriteCount += 1;
     try {
       fs.chmodSync(this.dbPath, 0o600);
       fs.chmodSync(this.snapshotPath, 0o600);
     } catch {
       /* ignore */
     }
+    return this.snapshotPath;
+  }
+
+  upsertPendingGate(
+    gateId: string,
+    gateKind: string,
+    payload: unknown,
+    expiresAtMs?: number,
+    nowMs = Date.now(),
+  ): void {
+    const existing = this.db
+      .prepare("SELECT created_at_ms FROM steward_pending_gates WHERE gate_id = ?")
+      .get(gateId) as { created_at_ms?: number } | undefined;
+    const createdAtMs = Number(existing?.created_at_ms ?? nowMs);
+    this.db
+      .prepare(
+        `INSERT INTO steward_pending_gates (
+          gate_id, gate_kind, payload_json, expires_at_ms, created_at_ms, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(gate_id) DO UPDATE SET
+          gate_kind=excluded.gate_kind,
+          payload_json=excluded.payload_json,
+          expires_at_ms=excluded.expires_at_ms,
+          updated_at_ms=excluded.updated_at_ms`,
+      )
+      .run(
+        gateId,
+        gateKind,
+        JSON.stringify(payload ?? {}),
+        expiresAtMs !== undefined ? Math.trunc(expiresAtMs) : null,
+        Math.trunc(createdAtMs),
+        Math.trunc(nowMs),
+      );
+  }
+
+  getPendingGate<TPayload = unknown>(gateId: string): PendingGateRecord<TPayload> | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT gate_id, gate_kind, payload_json, expires_at_ms, created_at_ms, updated_at_ms
+         FROM steward_pending_gates WHERE gate_id = ?`,
+      )
+      .get(gateId) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    return {
+      gateId: String(row.gate_id),
+      gateKind: String(row.gate_kind),
+      payload: JSON.parse(String(row.payload_json)) as TPayload,
+      ...(row.expires_at_ms !== null && row.expires_at_ms !== undefined
+        ? { expiresAtMs: Number(row.expires_at_ms) }
+        : {}),
+      createdAtMs: Number(row.created_at_ms),
+      updatedAtMs: Number(row.updated_at_ms),
+    };
+  }
+
+  listPendingGates<TPayload = unknown>(gateKind?: string): PendingGateRecord<TPayload>[] {
+    const rows = (gateKind
+      ? this.db
+          .prepare(
+            `SELECT gate_id, gate_kind, payload_json, expires_at_ms, created_at_ms, updated_at_ms
+             FROM steward_pending_gates WHERE gate_kind = ? ORDER BY created_at_ms ASC`,
+          )
+          .all(gateKind)
+      : this.db
+          .prepare(
+            `SELECT gate_id, gate_kind, payload_json, expires_at_ms, created_at_ms, updated_at_ms
+             FROM steward_pending_gates ORDER BY created_at_ms ASC`,
+          )
+          .all()) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      gateId: String(row.gate_id),
+      gateKind: String(row.gate_kind),
+      payload: JSON.parse(String(row.payload_json)) as TPayload,
+      ...(row.expires_at_ms !== null && row.expires_at_ms !== undefined
+        ? { expiresAtMs: Number(row.expires_at_ms) }
+        : {}),
+      createdAtMs: Number(row.created_at_ms),
+      updatedAtMs: Number(row.updated_at_ms),
+    }));
+  }
+
+  deletePendingGate(gateId: string): boolean {
+    const res = this.db.prepare("DELETE FROM steward_pending_gates WHERE gate_id = ?").run(gateId);
+    return Number(res.changes ?? 0) > 0;
   }
 
   close(): void {
     if (this.closed) return;
+    if (this.snapshotDirty) {
+      try {
+        this.exportSnapshotToDisk();
+      } catch {
+        /* ignore snapshot flush failure on close */
+      }
+    }
     this.closed = true;
     this.db.close();
   }
@@ -1124,17 +1493,37 @@ export class StereoscopicAtlas {
     };
   }
 
-  private buildMergedNode(input: AtlasNodeInput, now: string): AtlasNode {
-    const existing = this.nodes.get(input.id);
+  private buildMergedNode(
+    input: AtlasNodeInput,
+    now: string,
+    writeAuthority: AtlasWriteAuthority = "kernel_trusted",
+  ): AtlasNode {
+    const existing = this.nodes.get(input.id.trim());
+    const isLowTrustWriter =
+      writeAuthority === "external_ingested" || writeAuthority === "digester_inferred";
+    const defaultSourceTrust: SourceTrust =
+      writeAuthority === "external_ingested"
+        ? "external_untrusted"
+        : writeAuthority === "digester_inferred"
+          ? "llm_inferred"
+          : "owner_confirmed";
     const stratum: EpistemicStratum = input.stratum ?? existing?.stratum ?? "verified_fact";
     const principalAcl: PrincipalId[] =
       input.principalAcl && input.principalAcl.length > 0
         ? Array.from(new Set(input.principalAcl))
         : existing?.principalAcl && existing.principalAcl.length > 0
           ? existing.principalAcl
-          : defaultPrincipalsForPlane(input.plane);
+          : isLowTrustWriter && input.plane === "owner_life"
+            ? ["owner:M"]
+            : defaultPrincipalsForPlane(input.plane);
     const gateStatus = input.skillGateStatus ?? existing?.skillGateStatus;
     const steps = input.steps ?? existing?.steps;
+    const packId = input.packId ?? existing?.packId;
+    const properties =
+      input.properties || existing?.properties
+        ? { ...(existing?.properties ?? {}), ...(input.properties ?? {}) }
+        : undefined;
+    const decayPolicy = input.decayPolicy ?? existing?.decayPolicy;
     return {
       id: input.id.trim(),
       plane: input.plane,
@@ -1146,7 +1535,10 @@ export class StereoscopicAtlas {
       principalAcl,
       reinforcements: (existing?.reinforcements ?? 0) + (input.reinforcements ?? 1),
       confidence: input.confidence ?? existing?.confidence ?? defaultConfidence(stratum),
-      sourceTrust: input.sourceTrust ?? existing?.sourceTrust ?? "owner_confirmed",
+      sourceTrust: input.sourceTrust ?? existing?.sourceTrust ?? defaultSourceTrust,
+      ...(packId && packId !== "core" ? { packId } : {}),
+      ...(properties && Object.keys(properties).length > 0 ? { properties } : {}),
+      ...(decayPolicy && decayPolicy !== "default" ? { decayPolicy } : {}),
       ...(steps?.length ? { steps } : {}),
       ...(gateStatus ? { skillGateStatus: gateStatus } : {}),
       updatedAt: now,
@@ -1154,23 +1546,107 @@ export class StereoscopicAtlas {
     };
   }
 
-  private validateDelta(delta: AtlasDelta, now: string): Map<string, AtlasNode> {
+  private validateDelta(
+    delta: AtlasDelta,
+    now: string,
+    writeAuthority: AtlasWriteAuthority,
+  ): Map<string, AtlasNode> {
+    const isLowTrustWriter =
+      writeAuthority === "external_ingested" || writeAuthority === "digester_inferred";
     const projectedNodes = new Map<string, AtlasNode>(this.nodes);
+
     for (const input of delta.nodes ?? []) {
-      const secretText = `${input.name}\n${input.summary}\n${(input.tags ?? []).join(" ")}\n${(input.steps ?? []).join(" ")}`;
+      const propText = input.properties ? JSON.stringify(input.properties) : "";
+      const secretText = `${input.name}\n${input.summary}\n${(input.tags ?? []).join(" ")}\n${(input.steps ?? []).join(" ")}\n${propText}`;
       if (looksSecret(secretText)) {
         throw new AtlasError("ATLAS_SECRET_REJECTED", `Refused secret-like content in node ${input.id}`);
       }
-      projectedNodes.set(input.id.trim(), this.buildMergedNode(input, now));
+
+      const trimmedId = input.id.trim();
+      const existing = this.nodes.get(trimmedId);
+      if (isLowTrustWriter) {
+        if (input.sourceTrust && HIGH_TRUST_SOURCES.has(input.sourceTrust)) {
+          throw new AtlasError(
+            "ATLAS_WRITE_AUTHORITY_VIOLATION",
+            `Low-trust writer (${writeAuthority}) cannot claim high sourceTrust '${input.sourceTrust}' on node ${trimmedId}`,
+          );
+        }
+        if (
+          writeAuthority === "external_ingested" &&
+          (input.plane === "self_core" ||
+            input.plane === "meta_evolution" ||
+            input.stratum === "verified_fact" ||
+            input.stratum === "crystallized_wisdom" ||
+            input.kind === "guardrail" ||
+            input.kind === "tombstone")
+        ) {
+          throw new AtlasError(
+            "ATLAS_WRITE_AUTHORITY_VIOLATION",
+            `External writer cannot directly create ${input.plane}/${input.kind}/${input.stratum} node ${trimmedId}`,
+          );
+        }
+        if (
+          writeAuthority === "external_ingested" &&
+          input.principalAcl?.some(
+            (p) => p === "public" || p.startsWith("partner:") || p.startsWith("peer:"),
+          )
+        ) {
+          throw new AtlasError(
+            "ATLAS_WRITE_AUTHORITY_VIOLATION",
+            `External writer cannot widen principalAcl to external/partner/public on node ${trimmedId}`,
+          );
+        }
+        if (existing) {
+          if (
+            HIGH_TRUST_SOURCES.has(existing.sourceTrust) ||
+            existing.stratum === "crystallized_wisdom" ||
+            existing.kind === "guardrail" ||
+            existing.kind === "tombstone"
+          ) {
+            throw new AtlasError(
+              "ATLAS_WRITE_AUTHORITY_VIOLATION",
+              `Low-trust writer (${writeAuthority}) cannot overwrite protected node ${trimmedId}`,
+            );
+          }
+          if (input.principalAcl && input.principalAcl.length > 0) {
+            const existingAclSet = new Set<string>(existing.principalAcl);
+            if (input.principalAcl.some((p) => !existingAclSet.has(p))) {
+              throw new AtlasError(
+                "ATLAS_WRITE_AUTHORITY_VIOLATION",
+                `Low-trust writer (${writeAuthority}) cannot widen principalAcl on existing node ${trimmedId}`,
+              );
+            }
+          }
+        }
+      }
+
+      projectedNodes.set(trimmedId, this.buildMergedNode(input, now, writeAuthority));
     }
+
     for (const edge of delta.edges ?? []) {
-      if (looksSecret(`${edge.relation} ${edge.source} ${edge.membranePolicy ?? ""}`)) {
+      const edgePropText = edge.properties ? JSON.stringify(edge.properties) : "";
+      if (looksSecret(`${edge.relation} ${edge.source} ${edge.membranePolicy ?? ""} ${edgePropText}`)) {
         throw new AtlasError("ATLAS_SECRET_REJECTED", `Refused secret-like content in edge ${edge.from}->${edge.to}`);
+      }
+      if (edge.membranePolicy && !ALLOWED_MEMBRANE_POLICIES.has(edge.membranePolicy)) {
+        throw new AtlasError(
+          "ATLAS_WRITE_AUTHORITY_VIOLATION",
+          `Disallowed membranePolicy '${edge.membranePolicy}' on edge ${edge.from}->${edge.to}`,
+        );
       }
       const fromNode = projectedNodes.get(edge.from);
       const toNode = projectedNodes.get(edge.to);
       const isCrossPlane =
         Boolean(edge.isMembraneEdge) || Boolean(fromNode && toNode && fromNode.plane !== toNode.plane);
+      if (
+        isLowTrustWriter &&
+        (Boolean(edge.membranePolicy) || (isCrossPlane && !isOwnerOnlyProvenanceEdge(edge)))
+      ) {
+        throw new AtlasError(
+          "ATLAS_WRITE_AUTHORITY_VIOLATION",
+          `Low-trust writer (${writeAuthority}) cannot create cross-plane or membrane edge (${edge.from} -> ${edge.to})`,
+        );
+      }
       if (
         isCrossPlane &&
         !isOwnerOnlyProvenanceEdge(edge) &&
@@ -1220,9 +1696,13 @@ export class StereoscopicAtlas {
 
   applyDelta(
     delta: AtlasDelta,
-    now = new Date().toISOString(),
+    nowOrOpts: string | { writeAuthority?: AtlasWriteAuthority } = new Date().toISOString(),
+    maybeOpts?: { writeAuthority?: AtlasWriteAuthority },
   ): { upsertedNodes: number; upsertedEdges: number; supersededNodes: number; supersededEdges: number } {
-    const projectedNodes = this.validateDelta(delta, now);
+    const now = typeof nowOrOpts === "string" ? nowOrOpts : new Date().toISOString();
+    const opts = typeof nowOrOpts === "string" ? maybeOpts : nowOrOpts;
+    const writeAuthority = opts?.writeAuthority ?? delta.writeAuthority ?? "kernel_trusted";
+    const projectedNodes = this.validateDelta(delta, now, writeAuthority);
     let upsertedNodes = 0;
     let upsertedEdges = 0;
     let supersededNodes = 0;
@@ -1266,6 +1746,11 @@ export class StereoscopicAtlas {
         const plane: GraphPlaneId = edgeInput.plane ?? fromNode?.plane ?? toNode?.plane ?? "owner_life";
         const edgeId = `${edgeInput.from}--${edgeInput.relation}-->${edgeInput.to}`;
         const existing = this.edges.get(edgeId);
+        const packId = edgeInput.packId ?? existing?.packId;
+        const properties =
+          edgeInput.properties || existing?.properties
+            ? { ...(existing?.properties ?? {}), ...(edgeInput.properties ?? {}) }
+            : undefined;
         const edge: AtlasEdge = {
           id: edgeId,
           plane,
@@ -1274,6 +1759,8 @@ export class StereoscopicAtlas {
           to: edgeInput.to,
           weight: edgeInput.weight ?? (existing ? existing.weight + 1 : 1),
           source: edgeInput.source,
+          ...(packId && packId !== "core" ? { packId } : {}),
+          ...(properties && Object.keys(properties).length > 0 ? { properties } : {}),
           ...(isMembrane ? { isMembraneEdge: true } : {}),
           ...(edgeInput.membranePolicy ? { membranePolicy: edgeInput.membranePolicy } : {}),
           ...(edgeInput.principalAcl?.length ? { principalAcl: Array.from(new Set(edgeInput.principalAcl)) } : {}),
@@ -1297,7 +1784,9 @@ export class StereoscopicAtlas {
       this.db.exec("ROLLBACK");
       throw err;
     }
-    this.writeSnapshot();
+    if (upsertedNodes > 0 || upsertedEdges > 0 || supersededNodes > 0 || supersededEdges > 0) {
+      this.snapshotDirty = true;
+    }
     return { upsertedNodes, upsertedEdges, supersededNodes, supersededEdges };
   }
 
@@ -1317,7 +1806,7 @@ export class StereoscopicAtlas {
       this.db.exec("ROLLBACK");
       throw err;
     }
-    this.writeSnapshot();
+    this.snapshotDirty = true;
     return true;
   }
 
@@ -1339,7 +1828,7 @@ export class StereoscopicAtlas {
       this.db.exec("ROLLBACK");
       throw err;
     }
-    this.writeSnapshot();
+    this.snapshotDirty = true;
     return true;
   }
 
@@ -1357,7 +1846,7 @@ export class StereoscopicAtlas {
       this.db.exec("ROLLBACK");
       throw err;
     }
-    this.writeSnapshot();
+    this.snapshotDirty = true;
     return true;
   }
 
@@ -1386,7 +1875,7 @@ export class StereoscopicAtlas {
       this.db.exec("ROLLBACK");
       throw err;
     }
-    this.writeSnapshot();
+    this.snapshotDirty = true;
     return updated;
   }
 
@@ -1420,6 +1909,9 @@ export class StereoscopicAtlas {
         reinforcements: n.reinforcements,
         confidence: n.confidence,
         sourceTrust: n.sourceTrust,
+        ...(n.packId && n.packId !== "core" ? { packId: n.packId } : {}),
+        ...(n.properties && Object.keys(n.properties).length > 0 ? { properties: { ...n.properties } } : {}),
+        ...(n.decayPolicy && n.decayPolicy !== "default" ? { decayPolicy: n.decayPolicy } : {}),
         ...(n.steps?.length ? { steps: [...n.steps] } : {}),
         ...(n.skillGateStatus ? { skillGateStatus: n.skillGateStatus } : {}),
         updatedAt: keepLocalTombstone && existing ? existing.updatedAt : n.updatedAt,
@@ -1448,6 +1940,12 @@ export class StereoscopicAtlas {
       if (looksSecret(`${e.relation} ${e.source} ${e.membranePolicy ?? ""}`)) {
         throw new AtlasError("ATLAS_SECRET_REJECTED", `Refused secret-like content in snapshot edge ${e.from}->${e.to}`);
       }
+      if (e.membranePolicy && !ALLOWED_MEMBRANE_POLICIES.has(e.membranePolicy)) {
+        throw new AtlasError(
+          "ATLAS_WRITE_AUTHORITY_VIOLATION",
+          `Disallowed membranePolicy '${e.membranePolicy}' in snapshot edge ${e.from}->${e.to}`,
+        );
+      }
       const fromNode = projectedNodes.get(e.from);
       const toNode = projectedNodes.get(e.to);
       const isCrossPlane =
@@ -1475,6 +1973,8 @@ export class StereoscopicAtlas {
         to: e.to,
         weight: e.weight,
         source: e.source,
+        ...(e.packId && e.packId !== "core" ? { packId: e.packId } : {}),
+        ...(e.properties && Object.keys(e.properties).length > 0 ? { properties: { ...e.properties } } : {}),
         ...(e.isMembraneEdge ? { isMembraneEdge: true } : {}),
         ...(e.membranePolicy ? { membranePolicy: e.membranePolicy } : {}),
         ...(e.principalAcl?.length ? { principalAcl: Array.from(new Set(e.principalAcl)) } : {}),
@@ -1509,7 +2009,9 @@ export class StereoscopicAtlas {
       this.db.exec("ROLLBACK");
       throw err;
     }
-    this.writeSnapshot();
+    if (importedNodes > 0 || importedEdges > 0) {
+      this.snapshotDirty = true;
+    }
     return { importedNodes, importedEdges };
   }
 
@@ -1790,7 +2292,9 @@ export class StereoscopicAtlas {
       this.db.exec("ROLLBACK");
       throw err;
     }
-    this.writeSnapshot();
+    if (importedNodes > 0 || importedEdges > 0) {
+      this.snapshotDirty = true;
+    }
     return { importedNodes, importedEdges };
   }
 
@@ -1938,12 +2442,65 @@ export class StereoscopicAtlas {
 
     const vectorSimMap = new Map<string, number>();
     if (resolvedQueryVec && resolvedQueryVec.length > 0) {
-      for (const node of eligibleNodes.values()) {
-        const emb = this.embeddings.get(node.id);
-        if (!emb || emb.dim !== resolvedQueryVec.length) continue;
-        const sim = cosineSimilarity(resolvedQueryVec, emb.vector);
-        if (sim > 0.15) {
-          vectorSimMap.set(node.id, sim);
+      const qDim = resolvedQueryVec.length;
+      if (this.persistedEmbeddingCount <= this.embeddings.size) {
+        for (const node of eligibleNodes.values()) {
+          const emb = this.touchEmbeddingLru(node.id);
+          if (!emb || emb.dim !== qDim) continue;
+          const sim = cosineSimilarity(resolvedQueryVec, emb.vector);
+          if (sim > 0.15) {
+            vectorSimMap.set(node.id, sim);
+          }
+        }
+      } else {
+        const missingFromRam: string[] = [];
+        for (const node of eligibleNodes.values()) {
+          const cached = this.touchEmbeddingLru(node.id);
+          if (cached) {
+            if (cached.dim === qDim) {
+              const sim = cosineSimilarity(resolvedQueryVec, cached.vector);
+              if (sim > 0.15) vectorSimMap.set(node.id, sim);
+            }
+          } else {
+            missingFromRam.push(node.id);
+          }
+        }
+        if (missingFromRam.length > 0) {
+          const rows = (
+            planesSet && planesSet.size > 0
+              ? this.db
+                  .prepare(
+                    `SELECT e.node_id, e.dim, e.vector_blob, e.model_id, e.updated_at
+                     FROM atlas_embeddings e
+                     JOIN atlas_nodes n ON n.id = e.node_id
+                     WHERE e.dim = ? AND n.plane IN (${Array.from(planesSet).map(() => "?").join(", ")})`,
+                  )
+                  .all(qDim, ...Array.from(planesSet))
+              : this.db
+                  .prepare(
+                    `SELECT node_id, dim, vector_blob, model_id, updated_at
+                     FROM atlas_embeddings WHERE dim = ?`,
+                  )
+                  .all(qDim)
+          ) as Record<string, unknown>[];
+          const missingSet = new Set<string>(missingFromRam);
+          for (const row of rows) {
+            const nodeId = String(row.node_id);
+            if (!missingSet.has(nodeId)) continue;
+            if (!(row.vector_blob instanceof Uint8Array)) continue;
+            const vec = decodeFloat32Blob(row.vector_blob);
+            if (vec.length !== qDim) continue;
+            const sim = cosineSimilarity(resolvedQueryVec, vec);
+            if (sim > 0.15) {
+              vectorSimMap.set(nodeId, sim);
+              this.putEmbeddingLru(nodeId, {
+                dim: qDim,
+                vector: vec,
+                modelId: String(row.model_id),
+                updatedAt: String(row.updated_at),
+              });
+            }
+          }
         }
       }
     }

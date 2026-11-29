@@ -607,12 +607,32 @@ function mergeAtlasNodeRecords(a: SyncableAtlasNode, b: SyncableAtlasNode): Sync
     archA && archB ? (archA <= archB ? archA : archB) : (archA ?? archB);
 
   const tags = Array.from(new Set([...(winner.tags ?? []), ...(loser.tags ?? [])]));
-  const principalAcl = winner.principalAcl?.length
-    ? [...winner.principalAcl]
-    : [...(loser.principalAcl ?? ["sugent_self", "owner:M"])];
+  const winnerAcl = winner.principalAcl?.filter(Boolean) ?? [];
+  const loserAcl = loser.principalAcl?.filter(Boolean) ?? [];
+  let principalAcl: PrincipalId[];
+  if (winnerAcl.length > 0 && loserAcl.length > 0) {
+    const loserSet = new Set<string>(loserAcl);
+    const meet = Array.from(new Set(winnerAcl.filter((p) => loserSet.has(p))));
+    principalAcl = meet.length > 0 ? meet : ["owner:M"];
+  } else if (winnerAcl.length > 0) {
+    principalAcl = Array.from(new Set(winnerAcl));
+  } else if (loserAcl.length > 0) {
+    principalAcl = Array.from(new Set(loserAcl));
+  } else {
+    principalAcl = ["sugent_self", "owner:M"];
+  }
+
+  const isGuardOrTombstone =
+    winner.id.startsWith("guard:") ||
+    winner.kind === "guardrail" ||
+    winner.kind === "tombstone" ||
+    loser.kind === "guardrail" ||
+    loser.kind === "tombstone";
+  const stratum: EpistemicStratum = isGuardOrTombstone ? "crystallized_wisdom" : winner.stratum;
 
   return {
     ...winner,
+    stratum,
     tags,
     principalAcl,
     reinforcements: Math.max(a.reinforcements ?? 0, b.reinforcements ?? 0),
@@ -635,8 +655,20 @@ function mergeAtlasEdgeRecords(a: SyncableAtlasEdge, b: SyncableAtlasEdge): Sync
         : b.validFrom
       : winner.validFrom || loser.validFrom;
 
+  const wAcl = winner.principalAcl?.filter(Boolean) ?? [];
+  const lAcl = loser.principalAcl?.filter(Boolean) ?? [];
+  let edgeAcl: PrincipalId[] | null | undefined = winner.principalAcl;
+  if (wAcl.length > 0 && lAcl.length > 0) {
+    const lSet = new Set<string>(lAcl);
+    const meet = Array.from(new Set(wAcl.filter((p) => lSet.has(p))));
+    edgeAcl = meet.length > 0 ? meet : ["owner:M"];
+  } else if (wAcl.length > 0 || lAcl.length > 0) {
+    edgeAcl = Array.from(new Set(wAcl.length > 0 ? wAcl : lAcl));
+  }
+
   return {
     ...winner,
+    ...(edgeAcl !== undefined ? { principalAcl: edgeAcl } : {}),
     weight: Math.max(a.weight ?? 1, b.weight ?? 1),
     validFrom,
     supersededAt: mergedSupersededAt,
@@ -699,6 +731,16 @@ function inferPlaneFromLegacyId(
       principalAcl: ["sugent_self", "owner:M"],
     };
   }
+  if (/^(?:goal|commit|guard|res|mem|user|scope):/.test(id)) {
+    return {
+      plane: "owner_life",
+      stratum:
+        id.startsWith("guard:") || kind === "guardrail" || kind === "tombstone"
+          ? "crystallized_wisdom"
+          : "verified_fact",
+      principalAcl: ["owner:M"],
+    };
+  }
   if (/^(?:rel|duo|crystal|peer):/.test(id)) {
     const sub = id.split(":")[1] || "default";
     const plane: GraphPlaneId = id.startsWith("peer:")
@@ -734,7 +776,10 @@ function inferPlaneFromLegacyId(
   }
   return {
     plane: "owner_life",
-    stratum: kind === "workflow" ? "crystallized_wisdom" : "verified_fact",
+    stratum:
+      kind === "workflow" || kind === "guardrail" || kind === "tombstone"
+        ? "crystallized_wisdom"
+        : "verified_fact",
     principalAcl: ["owner:M"],
   };
 }

@@ -1308,6 +1308,7 @@ function finalizeTakeoutCommitSync(
             tags: ["gemini_app", "gemini_takeout"],
             principalAcl: conv.inferredPlane === "owner_life" ? ["owner:M"] : ["sugent_self", "owner:M"],
             sourceTrust: "llm_inferred",
+            decayPolicy: "never",
             confidence: 0.68,
           },
         );
@@ -1325,7 +1326,10 @@ function finalizeTakeoutCommitSync(
     }
 
     if (batchNodes.length > 0 || batchEdges.length > 0) {
-      opts.atlas.applyDelta({ nodes: batchNodes, edges: batchEdges }, nowIso);
+      opts.atlas.applyDelta(
+        { nodes: batchNodes, edges: batchEdges, writeAuthority: "external_ingested" },
+        nowIso,
+      );
     }
 
     const tmpLedger = `${ledgerPath}.tmp`;
@@ -1703,6 +1707,7 @@ export async function importGeminiTakeoutArchiveAsync(
             tags: ["gemini_app", "gemini_takeout"],
             principalAcl: conv.inferredPlane === "owner_life" ? ["owner:M"] : ["sugent_self", "owner:M"],
             sourceTrust: "llm_inferred",
+            decayPolicy: "never",
             confidence: 0.68,
           },
         );
@@ -1720,7 +1725,10 @@ export async function importGeminiTakeoutArchiveAsync(
     }
 
     if (chunkNodes.length > 0 || chunkEdges.length > 0) {
-      opts.atlas.applyDelta({ nodes: chunkNodes, edges: chunkEdges }, nowIso);
+      opts.atlas.applyDelta(
+        { nodes: chunkNodes, edges: chunkEdges, writeAuthority: "external_ingested" },
+        nowIso,
+      );
     }
     await yieldEventLoop();
   }

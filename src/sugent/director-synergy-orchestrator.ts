@@ -75,6 +75,7 @@ export interface PendingDirectorPauseRecord {
   conversationId: string;
   projectKey: string;
   projectDisplayName: string;
+  nodeId?: string;
   topicKey: string;
   question: string;
   options: string[];
@@ -233,6 +234,7 @@ export function planAntigravityDelegation(input: {
     ...(goalLines.length ? ["【业务对齐】", ...goalLines] : []),
     ...(railLines.length ? ["【不可逾越红线】", ...railLines] : []),
     ...(lessonLines.length ? ["【经验教训】", ...lessonLines] : []),
+    "【停顿请示约定】若中途遇到架构分叉或关键需求不确定需要主理人拍板，请在最后输出 `[SUGENT_ASK_OWNER]: <单问核心分叉>` 并附上 `1) ... / 2) ...` 选项（若环境已配 SUGENT_HUB_STOP_URL 可同步 POST `/amb/api/steward/edge/session-stop`），绝不盲猜硬做。",
     "【收尾门禁】完工前必须运行仓库既有 typecheck / test / verify 门禁，确保工作区无半截遗漏后再停下交卷。",
   ]
     .filter(Boolean)
@@ -555,6 +557,7 @@ export class DirectorSynergyOrchestrator {
     conversationId: string;
     projectKey: string;
     projectDisplayName: string;
+    nodeId?: string;
     pulse: LiveExecutionPulse;
     topicKey?: string;
     guardrails?: ReadonlyArray<Pick<ValueGuardrail, "kind" | "statement">>;
@@ -613,6 +616,7 @@ export class DirectorSynergyOrchestrator {
       conversationId: input.conversationId,
       projectKey: input.projectKey,
       projectDisplayName: input.projectDisplayName,
+      ...(input.nodeId ? { nodeId: input.nodeId } : {}),
       topicKey,
       question: questionText,
       options,
@@ -900,6 +904,7 @@ export class DirectorSynergyOrchestrator {
           conversationId: s.conversationId,
           projectKey: proj.projectKey,
           projectDisplayName: displayName,
+          nodeId: s.nodeId || input.nodeId,
           pulse: { isRunning: false, stepCount: s.stepCount, activeSubagentCount: s.activeSubagentCount, runningTaskSnippets: [], activeChildActivities: [], pendingAskQuestions: [{ question: q.question, options: q.options }], ...(s.previewScreenshots?.length ? { previewScreenshots: s.previewScreenshots } : {}) },
           ...(s.runState === "error_blocked" ? { topicKey: "session_error_blocked" } : {}),
           guardrails: input.guardrails,
