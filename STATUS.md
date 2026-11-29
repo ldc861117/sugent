@@ -3,7 +3,7 @@ status_version: 1
 project: sugent
 review_state: pending_review
 updated_by: agent@local-mac
-updated_at: "2026-11-29T10:42:00+08:00"
+updated_at: "2026-11-29T10:56:00+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
@@ -23,7 +23,7 @@ Wave P7 含自发会话伴随感知合龙，静候扫码
 
 ## 下一步
 
-1. [我] 审阅确认 `feat/p7-director-mode-and-antigravity-synergy` 分支合并入 `main` 并推送升级云端中枢
+1. [AI] 跟进云端镜像自动滚动升级与本机 15 秒伴随脉冲稳定运行
 2. [我·2026-12-02] 养号满期当天拿备用手机扫一次二维码确认登录助理微信号（关联 P3.7）
 
 ## 卡点
