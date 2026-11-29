@@ -121,3 +121,7 @@
 - **对内全知统合 vs 对外准则投射**：面向主理人本人时彻底废除“把各渠道/容器切成失忆孤岛”的机械隔离，通过 `AgentManager` 薄钩子（`stewardPanoramicRecall` / `onOwnerTurnCompleted`）与 `amb-steward-fleet`（`panoramic_portrait` / `recall_memory`）将 Web DSH 会话与顶层管家主脑合二为一；对外及跨伴侣边界继续由 `CognitiveMembrane`（`M1–M5`）守口。
 - **`duo-site` 回流伦理边界**：双人空间中的合盘底色（`synastrySummary`）、共认星晶、在途微约定、阶段报告以及主理人本人（`M`）的日笺与 `M` 侧口袋随笔全量回流至主脑立体人像；伴侣（`W`）单方日笺与 `W` 私密口袋保持物理硬隔离（`viewer: "M"` 锁死，零越权读取）。
 - **三阶知己侧写、场合门控与诚实劝阻**：区分一阶确凿事实（零编造）与二阶行为折射侧写（主动推演并坦诚欢迎纠偏），用 1～2 个情境好奇替代挂号单式填表盘问；`classifyDuoContextRelevance` 确保感情与双人约定后台常驻算总账、前台纯公事不生硬歪楼；深夜熬穿开新坑触发 `EARNEST_PUSHBACK_HOLD` 暂存备忘并认真劝阻，待主理人显式清醒确认后放行；“有个秘密别告诉某人”自动锁入 `hard_redline` 并从 `M5` 外事提示词剥离秘密本体，同时赋予外事信使按熟络度自主拿捏周旋话术的自由度。
+
+### 2026-11-28 Wave P7 前置架构纠偏：Sugent 驻场甲方幕僚长 × Antigravity 原生强编排协同
+- **严禁外层盲拆抢总工活（杜绝双头指挥）**：Antigravity 原生具备 `Plan`、`Orchestrator / Teamwork`（哨兵记录、定时进度、编排器拉起）与 `Swarm` 多智能体并行协同，且在紧耦合跨仓改动时原生支持多仓库联合挂载看着真实代码联调。Sugent 绝不在不掌握细粒度代码的情况下凭摘要硬拆“A 改这块、B 改那块”，而是站在「驻场甲方幕僚长」位置：选对委托模式、注入全局意图/红线与黑盒 `AC`、凭借历史品味经验池替主理人过滤琐碎分叉并对核心底座/公开展示变更守门，同时结合行程预判合盖前兆提前分流云端常驻环境。详细本地接力清单见 `docs/plans/2026-11-28-p7-director-mode-and-antigravity-synergy-handoff.md`。
+
