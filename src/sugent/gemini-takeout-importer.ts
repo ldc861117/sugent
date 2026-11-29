@@ -21,11 +21,17 @@ import {
   buildEpisodeAnchorId,
   redactTranscriptSecrets,
   type ChatTranscriptRecallService,
+  type DirectStewardTurnInput,
 } from "./chat-transcript-recall.js";
 import { sealExternalEvent } from "./security-envelope.js";
 import type { GraphPlaneId, StereoscopicAtlas } from "./stereoscopic-atlas.js";
 
-const DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
+type AtlasDeltaInput = Parameters<StereoscopicAtlas["applyDelta"]>[0];
+type AtlasNodePatchItem = NonNullable<AtlasDeltaInput["nodes"]>[number];
+type AtlasEdgePatchItem = NonNullable<AtlasDeltaInput["edges"]>[number];
+
+const DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
+const MAX_SEALED_ENVELOPES_PER_IMPORT = 50;
 const SESSION_CLUSTER_GAP_MS = 30 * 60_000;
 
 export interface ParsedGeminiExchange {
@@ -585,6 +591,161 @@ export function readZipTextEntries(
   return { entries, allFileNames };
 }
 
+function readExactAt(fd: number, offset: number, length: number): Buffer {
+  const buf = Buffer.allocUnsafe(length);
+  let total = 0;
+  while (total < length) {
+    const n = fs.readSync(fd, buf, total, length - total, offset + total);
+    if (n <= 0) break;
+    total += n;
+  }
+  return total === length ? buf : buf.subarray(0, total);
+}
+
+/**
+ * 基于文件描述符（`pread`）按需读取大型 Takeout `.zip`（兼容 >2GB / ZIP64 归档）：
+ * 仅扫描末尾 Central Directory 元数据并解压 `MyActivity.json` / `.html`，完全跳过包内数 GB 的图片/视频附件，杜绝容器 OOM。
+ */
+export function readZipActivityEntriesFromFile(
+  zipPath: string,
+  maxUncompressedBytes = DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
+): { entries: ExtractedArchiveEntry[]; allFileNames: string[] } {
+  const fd = fs.openSync(zipPath, "r");
+  try {
+    const fileSize = fs.fstatSync(fd).size;
+    const minEocdSize = 22;
+    if (fileSize < minEocdSize) {
+      throw new Error("Invalid ZIP archive: file too small");
+    }
+    const tailLen = Math.min(fileSize, minEocdSize + 0xffff + 20);
+    const tailOffset = fileSize - tailLen;
+    const tailBuf = readExactAt(fd, tailOffset, tailLen);
+
+    let eocdPos = -1;
+    for (let pos = tailBuf.length - minEocdSize; pos >= 0; pos--) {
+      if (tailBuf.readUInt32LE(pos) === 0x06054b50) {
+        eocdPos = pos;
+        break;
+      }
+    }
+    if (eocdPos < 0) {
+      throw new Error("Invalid ZIP archive: End of Central Directory signature not found");
+    }
+
+    let totalEntries = tailBuf.readUInt16LE(eocdPos + 10);
+    let centralDirSize = tailBuf.readUInt32LE(eocdPos + 12);
+    let centralDirOffset = tailBuf.readUInt32LE(eocdPos + 16);
+
+    // ZIP64 End of Central Directory Locator (20 bytes right before EOCD: 0x07064b50)
+    if (
+      (totalEntries === 0xffff || centralDirSize === 0xffffffff || centralDirOffset === 0xffffffff) &&
+      eocdPos >= 20 &&
+      tailBuf.readUInt32LE(eocdPos - 20) === 0x07064b50
+    ) {
+      const zip64EocdOffset = Number(tailBuf.readBigUInt64LE(eocdPos - 12));
+      const zip64Hdr = readExactAt(fd, zip64EocdOffset, 56);
+      if (zip64Hdr.length >= 56 && zip64Hdr.readUInt32LE(0) === 0x06064b50) {
+        totalEntries = Number(zip64Hdr.readBigUInt64LE(32));
+        centralDirSize = Number(zip64Hdr.readBigUInt64LE(40));
+        centralDirOffset = Number(zip64Hdr.readBigUInt64LE(48));
+      }
+    }
+
+    const cdBuf = readExactAt(fd, centralDirOffset, Math.min(centralDirSize, Math.max(0, fileSize - centralDirOffset)));
+    const allFileNames: string[] = [];
+    const entries: ExtractedArchiveEntry[] = [];
+    let cumulativeBytes = 0;
+    let ptr = 0;
+
+    for (let i = 0; i < totalEntries && ptr + 46 <= cdBuf.length; i++) {
+      if (cdBuf.readUInt32LE(ptr) !== 0x02014b50) break;
+      const compressionMethod = cdBuf.readUInt16LE(ptr + 10);
+      let compressedSize = cdBuf.readUInt32LE(ptr + 20);
+      let uncompressedSize = cdBuf.readUInt32LE(ptr + 24);
+      const fileNameLen = cdBuf.readUInt16LE(ptr + 28);
+      const extraLen = cdBuf.readUInt16LE(ptr + 30);
+      const commentLen = cdBuf.readUInt16LE(ptr + 32);
+      let localHeaderOffset = cdBuf.readUInt32LE(ptr + 42);
+
+      const nameEnd = ptr + 46 + fileNameLen;
+      const extraEnd = nameEnd + extraLen;
+      const fileName = cdBuf.subarray(ptr + 46, nameEnd).toString("utf8").replace(/\\/g, "/");
+
+      // Parse ZIP64 Extended Information Extra Field (0x0001) if 32-bit fields overflowed
+      if (
+        (uncompressedSize === 0xffffffff || compressedSize === 0xffffffff || localHeaderOffset === 0xffffffff) &&
+        extraEnd <= cdBuf.length
+      ) {
+        let ep = nameEnd;
+        while (ep + 4 <= extraEnd) {
+          const headerId = cdBuf.readUInt16LE(ep);
+          const dataSize = cdBuf.readUInt16LE(ep + 2);
+          if (headerId === 0x0001 && ep + 4 + dataSize <= extraEnd) {
+            let zp = ep + 4;
+            if (uncompressedSize === 0xffffffff && zp + 8 <= ep + 4 + dataSize) {
+              uncompressedSize = Number(cdBuf.readBigUInt64LE(zp));
+              zp += 8;
+            }
+            if (compressedSize === 0xffffffff && zp + 8 <= ep + 4 + dataSize) {
+              compressedSize = Number(cdBuf.readBigUInt64LE(zp));
+              zp += 8;
+            }
+            if (localHeaderOffset === 0xffffffff && zp + 8 <= ep + 4 + dataSize) {
+              localHeaderOffset = Number(cdBuf.readBigUInt64LE(zp));
+            }
+            break;
+          }
+          ep += 4 + dataSize;
+        }
+      }
+
+      ptr = extraEnd + commentLen;
+      if (!fileName || fileName.endsWith("/")) continue;
+      allFileNames.push(fileName);
+
+      if (!isGeminiActivityFilePath(fileName)) {
+        continue;
+      }
+
+      if (cumulativeBytes + uncompressedSize > maxUncompressedBytes) {
+        const err = new Error("ZIP uncompressed payload exceeds safety limit");
+        (err as NodeJS.ErrnoException).code = "ZIP_SIZE_LIMIT_EXCEEDED";
+        throw err;
+      }
+
+      const localHdr = readExactAt(fd, localHeaderOffset, 30);
+      if (localHdr.length < 30 || localHdr.readUInt32LE(0) !== 0x04034b50) continue;
+      const localNameLen = localHdr.readUInt16LE(26);
+      const localExtraLen = localHdr.readUInt16LE(28);
+      const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+      if (dataStart + compressedSize > fileSize) continue;
+
+      const rawSlice = readExactAt(fd, dataStart, compressedSize);
+      let outBuf: Buffer;
+      if (compressionMethod === 0) {
+        outBuf = rawSlice;
+      } else if (compressionMethod === 8) {
+        outBuf = zlib.inflateRawSync(rawSlice, { maxOutputLength: maxUncompressedBytes - cumulativeBytes });
+      } else {
+        continue;
+      }
+      cumulativeBytes += outBuf.length;
+      entries.push({
+        relativePath: fileName,
+        contentUtf8: outBuf.toString("utf8"),
+      });
+    }
+
+    return { entries, allFileNames };
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
 /**
  * 构建无压缩（Stored）标准 ZIP Buffer，用于离线测试与诊断夹具。
  */
@@ -741,10 +902,12 @@ export function importGeminiTakeoutArchive(opts: ImportGeminiTakeoutOptions): Im
         }
       }
     } else if (resolvedSource.toLowerCase().endsWith(".zip")) {
-      const zipBuf = fs.readFileSync(resolvedSource);
-      const unzipped = readZipTextEntries(zipBuf, opts.maxZipUncompressedBytes ?? DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES);
+      const unzipped = readZipActivityEntriesFromFile(
+        resolvedSource,
+        opts.maxZipUncompressedBytes ?? DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
+      );
       allRelativePaths = unzipped.allFileNames;
-      candidateEntries = unzipped.entries.filter((e) => isGeminiActivityFilePath(e.relativePath));
+      candidateEntries = unzipped.entries;
     } else {
       const baseName = path.basename(resolvedSource);
       allRelativePaths = [baseName];
@@ -889,29 +1052,25 @@ export function importGeminiTakeoutArchive(opts: ImportGeminiTakeoutOptions): Im
   let salientAtlasNodesCreated = 0;
 
   if (!dryRun) {
+    const batchTurns: DirectStewardTurnInput[] = [];
+    const firstTurnIdxByConv = new Map<string, number>();
+
     for (const conv of conversations) {
-      let firstEpisodeId: string | undefined;
       for (const ex of conv.exchanges) {
         if (ex.userPrompt) {
-          const recUser = opts.chatRecall.recordDirectStewardTurn({
+          if (!firstTurnIdxByConv.has(conv.conversationId)) {
+            firstTurnIdxByConv.set(conv.conversationId, batchTurns.length);
+          }
+          batchTurns.push({
             channel: "gemini_app",
             peerId: conv.conversationId,
             role: "user",
             content: ex.userPrompt,
             createdAtMs: ex.timestampMs,
           });
-          if (!firstEpisodeId) {
-            firstEpisodeId =
-              recUser.episodeId ??
-              buildEpisodeAnchorId({
-                channel: "gemini_app",
-                createdAtMs: ex.timestampMs,
-                content: ex.userPrompt,
-              });
-          }
         }
         if (ex.assistantResponse) {
-          opts.chatRecall.recordDirectStewardTurn({
+          batchTurns.push({
             channel: "gemini_app",
             peerId: conv.conversationId,
             role: "assistant",
@@ -922,14 +1081,42 @@ export function importGeminiTakeoutArchive(opts: ImportGeminiTakeoutOptions): Im
         importedSet.add(ex.exchangeId);
         importedExchanges++;
       }
+    }
 
-      if (conv.salient) {
-        const safeConvSlug = conv.conversationId.replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 48);
-        const transcriptDigest = conv.exchanges
-          .slice(0, 6)
-          .map((e) => `Q: ${e.userPrompt.slice(0, 160)}\nA: ${e.assistantResponse.slice(0, 220)}`)
-          .join("\n---\n");
+    const batchResults =
+      typeof opts.chatRecall.recordDirectStewardTurnsBatch === "function"
+        ? opts.chatRecall.recordDirectStewardTurnsBatch(batchTurns)
+        : batchTurns.map((t) => opts.chatRecall.recordDirectStewardTurn(t));
 
+    const salientConversations = conversations.filter((c) => c.salient);
+    const sealCutoffIndex = Math.max(0, salientConversations.length - MAX_SEALED_ENVELOPES_PER_IMPORT);
+    const batchNodes: AtlasNodePatchItem[] = [];
+    const batchEdges: AtlasEdgePatchItem[] = [];
+
+    for (let sIdx = 0; sIdx < salientConversations.length; sIdx++) {
+      const conv = salientConversations[sIdx]!;
+      const firstIdx = firstTurnIdxByConv.get(conv.conversationId);
+      const firstEpisodeId =
+        firstIdx !== undefined
+          ? (batchResults[firstIdx]?.episodeId ??
+            buildEpisodeAnchorId({
+              channel: "gemini_app",
+              createdAtMs: conv.exchanges[0]?.timestampMs ?? conv.startedAtMs,
+              content: conv.exchanges[0]?.userPrompt ?? conv.title,
+            }))
+          : buildEpisodeAnchorId({
+              channel: "gemini_app",
+              createdAtMs: conv.startedAtMs,
+              content: conv.title,
+            });
+
+      const safeConvSlug = conv.conversationId.replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 48);
+      const transcriptDigest = conv.exchanges
+        .slice(0, 6)
+        .map((e) => `Q: ${e.userPrompt.slice(0, 160)}\nA: ${e.assistantResponse.slice(0, 220)}`)
+        .join("\n---\n");
+
+      if (sIdx >= sealCutoffIndex) {
         sealExternalEvent({
           workspaceDir: sealWorkspaceDir,
           source: "gemini_takeout",
@@ -945,63 +1132,53 @@ export function importGeminiTakeoutArchive(opts: ImportGeminiTakeoutOptions): Im
           },
           privilegedFieldMode: "strip",
         });
-
-        const epAnchorId =
-          firstEpisodeId ??
-          buildEpisodeAnchorId({
-            channel: "gemini_app",
-            createdAtMs: conv.startedAtMs,
-            content: conv.title,
-          });
-        const episodeNodeId = `episode:${epAnchorId}`;
-        const candidateNodeId = `gemini:takeout:${safeConvSlug}`;
-        const existingNode = opts.atlas.getNode(candidateNodeId);
-        if (!existingNode || (existingNode.stratum !== "crystallized_wisdom" && existingNode.sourceTrust !== "owner_confirmed")) {
-          opts.atlas.applyDelta(
-            {
-              nodes: [
-                {
-                  id: episodeNodeId,
-                  plane: conv.inferredPlane,
-                  stratum: "raw_episodic",
-                  kind: "episode",
-                  name: sanitizeForAtlas(`[Gemini Takeout] ${conv.title}`, 120),
-                  summary: sanitizeForAtlas(transcriptDigest, 480),
-                  tags: ["episode", "gemini_app", "gemini_takeout"],
-                  principalAcl: ["owner:M"],
-                  sourceTrust: "external_untrusted",
-                  confidence: 0.72,
-                },
-                {
-                  id: candidateNodeId,
-                  plane: conv.inferredPlane,
-                  stratum: "digested_state",
-                  kind: conv.inferredPlane.startsWith("domain_work") ? "project" : "concept",
-                  name: sanitizeForAtlas(conv.title, 120),
-                  summary: sanitizeForAtlas(transcriptDigest, 720),
-                  tags: ["gemini_app", "gemini_takeout"],
-                  principalAcl: conv.inferredPlane === "owner_life" ? ["owner:M"] : ["sugent_self", "owner:M"],
-                  sourceTrust: "llm_inferred",
-                  confidence: 0.68,
-                },
-              ],
-              edges: [
-                {
-                  plane: conv.inferredPlane,
-                  from: candidateNodeId,
-                  relation: "derived_from_episode",
-                  to: episodeNodeId,
-                  weight: 1,
-                  source: "gemini_takeout_importer",
-                  principalAcl: ["owner:M"],
-                },
-              ],
-            },
-            conv.endedAtIso || nowIso,
-          );
-          salientAtlasNodesCreated++;
-        }
       }
+
+      const episodeNodeId = `episode:${firstEpisodeId}`;
+      const candidateNodeId = `gemini:takeout:${safeConvSlug}`;
+      const existingNode = opts.atlas.getNode(candidateNodeId);
+      if (!existingNode || (existingNode.stratum !== "crystallized_wisdom" && existingNode.sourceTrust !== "owner_confirmed")) {
+        batchNodes.push(
+          {
+            id: episodeNodeId,
+            plane: conv.inferredPlane,
+            stratum: "raw_episodic",
+            kind: "episode",
+            name: sanitizeForAtlas(`[Gemini Takeout] ${conv.title}`, 120),
+            summary: sanitizeForAtlas(transcriptDigest, 480),
+            tags: ["episode", "gemini_app", "gemini_takeout"],
+            principalAcl: ["owner:M"],
+            sourceTrust: "external_untrusted",
+            confidence: 0.72,
+          },
+          {
+            id: candidateNodeId,
+            plane: conv.inferredPlane,
+            stratum: "digested_state",
+            kind: conv.inferredPlane.startsWith("domain_work") ? "project" : "concept",
+            name: sanitizeForAtlas(conv.title, 120),
+            summary: sanitizeForAtlas(transcriptDigest, 720),
+            tags: ["gemini_app", "gemini_takeout"],
+            principalAcl: conv.inferredPlane === "owner_life" ? ["owner:M"] : ["sugent_self", "owner:M"],
+            sourceTrust: "llm_inferred",
+            confidence: 0.68,
+          },
+        );
+        batchEdges.push({
+          plane: conv.inferredPlane,
+          from: candidateNodeId,
+          relation: "derived_from_episode",
+          to: episodeNodeId,
+          weight: 1,
+          source: "gemini_takeout_importer",
+          principalAcl: ["owner:M"],
+        });
+        salientAtlasNodesCreated++;
+      }
+    }
+
+    if (batchNodes.length > 0 || batchEdges.length > 0) {
+      opts.atlas.applyDelta({ nodes: batchNodes, edges: batchEdges }, nowIso);
     }
 
     const tmpLedger = `${ledgerPath}.tmp`;

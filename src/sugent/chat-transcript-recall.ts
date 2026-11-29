@@ -526,6 +526,77 @@ export class ChatTranscriptRecallService {
     return { recorded: true, deduplicated: false, filePath, episodeId };
   }
 
+  recordDirectStewardTurnsBatch(inputs: ReadonlyArray<DirectStewardTurnInput>): DirectStewardTurnRecordResult[] {
+    const filePath = this.getWebTurnsFilePath();
+    if (inputs.length === 0) return [];
+
+    const seenKeys = new Set<string>();
+    for (const t of this.readDirectWebTurns()) {
+      seenKeys.add(`${t.channel}:${t.episodeId}:${t.role}`);
+    }
+
+    const linesToAppend: string[] = [];
+    const results: DirectStewardTurnRecordResult[] = [];
+
+    for (const input of inputs) {
+      const rawContent = String(input.content ?? "").trim();
+      if (!rawContent) {
+        results.push({ recorded: false, deduplicated: false, filePath });
+        continue;
+      }
+      const createdAtMs = input.createdAtMs ?? this.nowMsFn();
+      const channel = String(input.channel ?? "web_ui").trim().toLowerCase() || "web_ui";
+      const peerId = String(input.peerId ?? "owner").trim() || "owner";
+      const episodeId = buildEpisodeAnchorId({ channel, createdAtMs, content: rawContent });
+
+      const dup = this.findDuplicateInSqlite(channel, input.role, rawContent, createdAtMs);
+      if (dup.duplicated) {
+        results.push({
+          recorded: false,
+          deduplicated: true,
+          filePath,
+          episodeId: dup.episodeId ?? episodeId,
+        });
+        continue;
+      }
+
+      const memKey = `${channel}:${episodeId}:${input.role}`;
+      if (seenKeys.has(memKey)) {
+        results.push({
+          recorded: false,
+          deduplicated: true,
+          filePath,
+          episodeId,
+        });
+        continue;
+      }
+      seenKeys.add(memKey);
+
+      const record: StoredWebTurnRecord = {
+        channel,
+        peerId,
+        role: input.role,
+        content: redactTranscriptSecrets(rawContent),
+        createdAtMs,
+        episodeId,
+      };
+      linesToAppend.push(JSON.stringify(record));
+      results.push({ recorded: true, deduplicated: false, filePath, episodeId });
+    }
+
+    if (linesToAppend.length > 0) {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+      fs.appendFileSync(filePath, `${linesToAppend.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
+      try {
+        fs.chmodSync(filePath, 0o600);
+      } catch {
+        // ignore chmod on unsupported fs
+      }
+    }
+
+    return results;
+  }
+
   private readDirectWebTurns(): StoredWebTurnRecord[] {
     const filePath = this.getWebTurnsFilePath();
     if (!fs.existsSync(filePath)) return [];
