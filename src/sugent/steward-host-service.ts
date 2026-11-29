@@ -21,11 +21,11 @@ import {
 } from "./antigravity-bridge.js";
 import {
   AntigravityDispatcher,
-  LocalDiffCanonPublisher,
   PrivacyFilteredOpsProjectionSink,
   type AgentApiRunner,
   type AgyCliRunner,
   type DispatchOutcome,
+  type PublicCanonPublisher,
 } from "./antigravity-dispatcher.js";
 import {
   DirectorSynergyOrchestrator,
@@ -175,7 +175,10 @@ import {
   type OpsRemoteCommand,
   type OpsStewardPendingSnapshot,
   type OpsStewardProjectItem,
+  type OpsTopicSparkSourceKind,
+  type OpsTopicSparkTargetKind,
 } from "./ops-bridge-client.js";
+import { ThinkTankSparksService } from "./think-tank-canon-bridge.js";
 import {
   E2eeOfflineDigestVault,
   PowerSaveBlockerController,
@@ -550,7 +553,8 @@ export class SugentStewardHostService {
   readonly causalLedger: CausalLedger;
   readonly simStore: SugentSIMStore;
   readonly suspendedStore: SuspendedRoundStore;
-  readonly canonPublisher: LocalDiffCanonPublisher;
+  readonly thinkTank: ThinkTankSparksService;
+  readonly canonPublisher: PublicCanonPublisher;
   readonly opsSink: PrivacyFilteredOpsProjectionSink;
   readonly artifacts: ArtifactComprehensionPipeline;
   readonly dispatcher: AntigravityDispatcher;
@@ -683,7 +687,12 @@ export class SugentStewardHostService {
     });
     this.causalLedger = new CausalLedger(stewardDir);
     this.suspendedStore = new SuspendedRoundStore(stewardDir);
-    this.canonPublisher = new LocalDiffCanonPublisher();
+    this.thinkTank = new ThinkTankSparksService({
+      opsBridge: opts.opsBridge ?? new OpsBridgeClient({}),
+      stateFilePath: path.join(stewardDir, "think-tank-sparks-and-drafts.json"),
+      nowIso: this.nowIsoFn,
+    });
+    this.canonPublisher = this.thinkTank.canonPublisher;
     this.opsSink = new PrivacyFilteredOpsProjectionSink(this.privacy);
     this.artifacts = new ArtifactComprehensionPipeline({
       homeDir,
@@ -948,6 +957,7 @@ export class SugentStewardHostService {
         recallChatHistory: (input) => this.recallChatHistory(input),
         dispatchEdgeAntigravity: (input) => this.dispatchDirectorCoding(input),
         executeDirectorSynergyOp: (sub, args) => this.executeDirectorSynergyOp(sub, args),
+        executeThinkTankOp: (sub, args) => this.executeThinkTankOp(sub, args),
         analyzeForwardedChat: (input) => this.ingestForwardedWeixinChat(input),
         manageWeChatEnvoy: (input) => this.executeWeChatEnvoyToolAction(input),
         manageAirTokenOps: (input) => this.executeAirTokenOpsToolAction(input),
@@ -1160,6 +1170,16 @@ export class SugentStewardHostService {
           assistantReply: turn.assistantReply,
           plane: turn.plane,
           ...(turn.episodeId ? { episodeId: turn.episodeId } : {}),
+        });
+      },
+      onCaptureTopicSpark: async (sparkInput) => {
+        return this.thinkTank.captureSpark({
+          title: sparkInput.title,
+          counterIntuitiveHook: sparkInput.counterIntuitiveHook,
+          evidenceAnchor: sparkInput.evidenceAnchor,
+          sourceKind: "gemini_drop",
+          targetKind: sparkInput.targetKind ?? "insight_essay",
+          ...(sparkInput.sourceRef ? { sourceRef: sparkInput.sourceRef } : {}),
         });
       },
       nowIso: this.nowIsoFn,
@@ -3378,6 +3398,7 @@ export class SugentStewardHostService {
     const res = await bridge.fetchFleetSnapshot();
     if (res.ok && res.snapshot) {
       this.setRemoteOpsSnapshot(res.snapshot);
+      await this.thinkTank.flushStagedToOps().catch(() => undefined);
       return { ok: true, configured: true, snapshot: this.getMergedOpsFleetSnapshot() ?? res.snapshot };
     }
     const fallback = this.getMergedOpsFleetSnapshot();
@@ -4509,6 +4530,9 @@ export class SugentStewardHostService {
     if (op === "director_synergy" && String(args.subAction ?? "status") === "status") {
       return this.executeDirectorSynergyOp("status", args);
     }
+    if (op === "think_tank" && ["list_sparks", "weekly_brief"].includes(String(args.subAction ?? "weekly_brief"))) {
+      return this.executeThinkTankOp(String(args.subAction ?? "weekly_brief"), args);
+    }
     if (params.isObserveRule) {
       return { ok: false, errorCode: "OBSERVE_RULE_READ_ONLY", error: "只读观察规则禁止执行写操作" };
     }
@@ -4563,6 +4587,9 @@ export class SugentStewardHostService {
     }
     if (op === "director_synergy") {
       return this.executeDirectorSynergyOp(String(args.subAction ?? "status"), args);
+    }
+    if (op === "think_tank") {
+      return this.executeThinkTankOp(String(args.subAction ?? "weekly_brief"), args);
     }
     return { ok: false, errorCode: `UNKNOWN_OP:${op}` };
   }
@@ -4659,6 +4686,59 @@ export class SugentStewardHostService {
       });
     }
     return remoteLaunch;
+  }
+
+  async executeThinkTankOp(subAction: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    const act = String(subAction || "weekly_brief").trim();
+    if (act === "list_sparks" || act === "weekly_brief") {
+      const limit = typeof args.limit === "number" ? args.limit : 6;
+      return this.thinkTank.listPoolAndWeeklyBrief(limit);
+    }
+    if (act === "capture_spark") {
+      const targetKind = String(args.targetKind ?? "insight_essay") as OpsTopicSparkTargetKind;
+      const sourceKind = String(args.sourceKind ?? "sugent_chat") as OpsTopicSparkSourceKind;
+      return this.thinkTank.captureSpark({
+        title: String(args.title ?? "").trim(),
+        ...(typeof args.counterIntuitiveHook === "string" ? { counterIntuitiveHook: args.counterIntuitiveHook } : {}),
+        ...(typeof args.evidenceAnchor === "string" ? { evidenceAnchor: args.evidenceAnchor } : {}),
+        ...(typeof args.ownerTake === "string" ? { ownerTake: args.ownerTake } : {}),
+        sourceKind,
+        targetKind,
+        ...(typeof args.sourceRef === "string" ? { sourceRef: args.sourceRef } : {}),
+      });
+    }
+    if (act === "select_spark") {
+      return this.thinkTank.selectAndAnnotateSpark({
+        sparkId: String(args.sparkId ?? "").trim(),
+        ...(typeof args.ownerTake === "string" ? { ownerTake: args.ownerTake } : {}),
+        ...(typeof args.targetKind === "string" ? { targetKind: args.targetKind as OpsTopicSparkTargetKind } : {}),
+        ...(args.status === "spark" || args.status === "selected" || args.status === "archived" ? { status: args.status } : {}),
+        ...(args.promoteToProposal === true ? { promoteToProposal: true } : {}),
+      });
+    }
+    if (act === "propose_draft") {
+      const rawKind = String(args.targetKind ?? args.kind ?? "insight_essay");
+      const kind =
+        rawKind === "tombstone" || rawKind === "radio_log" || rawKind === "axiom_patch" || rawKind === "insight_essay"
+          ? rawKind
+          : "insight_essay";
+      return this.thinkTank.proposeDraft({
+        kind,
+        ...(typeof args.slug === "string" ? { slug: args.slug } : {}),
+        title: String(args.title ?? "").trim(),
+        ...(typeof args.markdownBody === "string" ? { markdownBody: args.markdownBody } : {}),
+        ...(typeof args.carbonVerdict === "string" ? { carbonVerdict: args.carbonVerdict } : {}),
+        ...(typeof args.siliconAnalysis === "string" ? { siliconAnalysis: args.siliconAnalysis } : {}),
+        ...(typeof args.sparkId === "string" ? { sourceSparkId: args.sparkId } : {}),
+      });
+    }
+    if (act === "publish_confirmed") {
+      return this.thinkTank.publishConfirmed({
+        targetIdOrSlug: String(args.slug ?? args.sparkId ?? args.proposalId ?? "").trim(),
+        ownerConfirmedHash: String(args.ownerConfirmedHash ?? "").trim(),
+      });
+    }
+    return { ok: false, errorCode: `UNKNOWN_THINK_TANK_SUBACTION:${act}` };
   }
 
   async dispatchDirectorCoding(input: Parameters<SugentStewardHostService["dispatchEdgeAntigravity"]>[0]) {
@@ -4963,6 +5043,7 @@ export class SugentStewardHostService {
       ...(focusLines.length ? focusLines : ["- 暂无本地脉冲快照，可调用 steward_fleet(action='overview') 实时拉取。"]),
       "- 凡主理人询问你对他的了解/画像/性格/关系共识，务必调用 `steward_fleet(action='panoramic_portrait')` 或无参 `recall()` 实时拉取宿主机立体图谱、五维账本与 `duo-site` 记忆（已通过回环桥全量打通，严禁声称“容器沙盒无法读取 `/data` 图谱与账本”或“对你本人了解为空”），并以敏锐知己视角做三阶立体侧写，顺势至多问 1~2 个具体小好奇。",
       "- 凡主理人询问任意项目进展、哪些代码未合入/未同步、路线图或 TASKS.md 工单队列（#slug 与 AC），或需跨端派单/销账，务必优先调用 `steward_fleet`（`overview` 含 `gitSyncAlerts` 与 `tasksSummary`；`read_doc` 支持 `ROADMAP.md` / `TASKS.md` / `STATUS.md` / `docs/plans/*.md`；派单优先引用 `#slug` 与 `AC:`）。",
+      "- 当日常对话或 Gemini 讨论碰撞出反常识洞察或踩坑教训，或主理人审看每周选题时，可调用 `steward_fleet(action='think_tank', subAction='capture_spark'|'weekly_brief'|'select_spark'|'propose_draft'|'publish_confirmed')` 打通 `andylyu.com` `/insights` 长文与《证伪墓碑库》选题池及 `/ops/cms` 签发流。",
     ].join("\n"));
     return parts.join("\n\n");
   }

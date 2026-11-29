@@ -928,6 +928,8 @@ export class AntigravityDispatcher {
     return { ok: true, roundId, hopCount, maxHops: this.maxHops, executionTarget: "local_antigravity", ...(res.conversationId ? { conversationId: res.conversationId } : {}) };
   }
 }
+export type CanonProposalKind = "insight_essay" | "tombstone" | "radio_log" | "axiom_patch";
+
 export interface CanonPublishDraft {
   canonId: string;
   title: string;
@@ -936,6 +938,18 @@ export interface CanonPublishDraft {
   privacyTier: Exclude<PrivacySovereigntyTier, "local_only">;
   sourceRefs: string[];
   unifiedDiffPreview: string;
+  kind?: CanonProposalKind;
+  subtitle?: string;
+  summary?: string;
+  carbonVerdict?: string;
+  siliconAnalysis?: string;
+  sourceSparkId?: string;
+  sourceProjectKey?: string;
+  tags?: string[];
+  domain?: string;
+  temptation?: string;
+  casualty?: string;
+  siliconRule?: string;
 }
 
 export interface PublicCanonPublisher {

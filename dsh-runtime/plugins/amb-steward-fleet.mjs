@@ -34,13 +34,13 @@ export function apply(ctx) {
   ctx.tools.register(defineTool({
     name: 'steward_fleet',
     description:
-      'Query real-time /ops + edge project status, gitSyncAlerts, TASKS.md queue, full roadmap stages/items, and holistic owner portrait & Duo/Atlas memory (panoramic_portrait / recall_memory); read sanitized governance docs; mark human todos complete; or dispatch coding tasks.',
+      'Query real-time /ops + edge project status, gitSyncAlerts, TASKS.md queue, full roadmap stages/items, holistic owner portrait & Duo/Atlas memory, and Topic Sparks / Think Tank publishing pipeline (think_tank); read sanitized governance docs; mark human todos complete; or dispatch coding tasks.',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'dispatch_coding', 'complete_todo', 'director_synergy'],
-        description: 'Operation: overview, read_doc, panoramic_portrait, recall_memory, dispatch_coding, complete_todo, or director_synergy.',
+        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'dispatch_coding', 'complete_todo', 'director_synergy', 'think_tank'],
+        description: 'Operation: overview, read_doc, panoramic_portrait, recall_memory, dispatch_coding, complete_todo, director_synergy, or think_tank.',
       },
       projectQuery: {
         type: 'string',
@@ -53,8 +53,19 @@ export function apply(ctx) {
       },
       subAction: {
         type: 'string',
-        description: 'Sub-action for director_synergy: status, respond_pause, approve_release, correct_proxy, or audit_closeout.',
+        description: 'Sub-action for director_synergy (status, respond_pause, approve_release, correct_proxy, audit_closeout) or think_tank (capture_spark, list_sparks, weekly_brief, select_spark, propose_draft, publish_confirmed).',
       },
+      sparkId: { type: 'string', description: 'Topic spark ID (SPK-...) for think_tank select_spark.' },
+      targetKind: { type: 'string', description: 'Target publication genre for think_tank: insight_essay, tombstone, or radio_log.' },
+      sourceKind: { type: 'string', description: 'Spark source kind: sugent_chat, gemini_drop, public_signal, or manual.' },
+      counterIntuitiveHook: { type: 'string', description: 'Counter-intuitive insight angle for think_tank capture_spark.' },
+      evidenceAnchor: { type: 'string', description: 'Evidence or ledger excerpt for think_tank capture_spark.' },
+      ownerTake: { type: 'string', description: 'Owner first-hand verdict/notes for think_tank select_spark.' },
+      markdownBody: { type: 'string', description: 'Full markdown body for think_tank propose_draft.' },
+      carbonVerdict: { type: 'string', description: 'Carbon verdict for think_tank propose_draft.' },
+      siliconAnalysis: { type: 'string', description: 'Silicon analysis summary for think_tank propose_draft.' },
+      slug: { type: 'string', description: 'URL slug for think_tank propose_draft / publish_confirmed.' },
+      ownerConfirmedHash: { type: 'string', description: 'Owner confirmation hash required for think_tank publish_confirmed.' },
       pauseId: { type: 'string', description: 'Optional pauseId for director_synergy respond_pause.' },
       releaseId: { type: 'string', description: 'Optional releaseId for director_synergy approve_release.' },
       replyText: { type: 'string', description: 'Owner reply or proxy correction text for director_synergy.' },

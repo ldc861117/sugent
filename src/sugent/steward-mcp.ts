@@ -209,6 +209,7 @@ export class SugentStewardMcpServer {
       if (!this.opts.canonPublisher) {
         return { ok: false, errorCode: "publisher_not_configured" };
       }
+      const rawKind = typeof args.kind === "string" ? args.kind.trim() : "";
       const draft: CanonPublishDraft = {
         canonId: `can-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`,
         slug: String(args.slug ?? "draft"),
@@ -217,6 +218,12 @@ export class SugentStewardMcpServer {
         privacyTier: policy.tier === 2 ? "summary_allowed" : "metadata_only",
         sourceRefs: [projectKey],
         unifiedDiffPreview: "",
+        ...(rawKind === "insight_essay" || rawKind === "tombstone" || rawKind === "radio_log" || rawKind === "axiom_patch"
+          ? { kind: rawKind }
+          : {}),
+        ...(typeof args.subtitle === "string" ? { subtitle: args.subtitle } : {}),
+        ...(typeof args.carbonVerdict === "string" ? { carbonVerdict: args.carbonVerdict } : {}),
+        ...(typeof args.siliconAnalysis === "string" ? { siliconAnalysis: args.siliconAnalysis } : {}),
       };
       const dry = await this.opts.canonPublisher.dryRunDiff(draft);
       const ownerHash = typeof args.ownerConfirmedHash === "string" ? args.ownerConfirmedHash.trim() : "";
