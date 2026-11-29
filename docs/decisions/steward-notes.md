@@ -165,3 +165,11 @@
 3. **Google Takeout 导出双重陷阱与大包 `O(N)` 零内存膨胀导入**：
    - Takeout 产品列表勾选 `Gemini` 只会导出自定义 `Gems` 配置，真实对话必须在 `My Activity` 子项勾选 `Gemini Apps`，且 `MyActivity.json` 同一文件内会混杂 `details` 数组（Variant A）与序列化 `userInteractions`（Variant B）单轮事件；导入器通过识别 `TAKEOUT_GEMS_ONLY_WRONG_SELECTION` 防呆、按 `titleUrl` (`/app/c/<id>`) 时间升序重组多轮会话，并将琐碎寒暄留在 `ChatTranscriptRecallService` (`channel: "gemini_app"`) 而仅将高显著性对话以 `S1` (`llm_inferred`) 写入 `StereoscopicAtlas`。
    - 真实用户的 Takeout `-001.zip` 常包含数 GB 生成图片附件与数千轮历史对话：若整包 `readFileSync` 入内存并逐轮重扫 JSONL 去重（`O(N^2)`），会在 `1536m` 容器内触发健康检查超时或 OOM 重启。改为通过 `readZipActivityEntriesFromFile`（`fs.readSync` `pread` 末尾 Central Directory + ZIP64 定位，仅解压 `MyActivity.*` 跳过全部二进制媒体）配合 `recordDirectStewardTurnsBatch` 单次扫描追加与单事务 `atlas.applyDelta`，使数千轮历史在亚秒级落库。
+
+## 2026-11-29 Wave P9 审计与规划：高主动工作占比（`>50%`）× 注意力守恒 × 能力前置自检
+
+1. **为什么早期 AutoGPT 循环不可取，必须将「主动工作率」与「打扰频次」正交解耦**：
+   - 无约束自我生任务的循环极易偏离主目标并刷屏制造看护税。Sugent 采用 **BDI（单并发 Intention 槽位）+ 主动推理双价值（遗留实用收敛 + 兴趣好奇探路）+ S/M/L 三速动作跨度**，让 `>50%` 的有效工作由后台自主发起，但 80% 以上的微/中程探索静默物化为简报与星图节点，仅在「缺工具权限 / 重大路线分叉 / 门禁阻断」三类高价值节点发微信 3 行单选卡主动沟通。
+2. **立项前 `CapabilityPreflightGate`、前后台联网搜索对齐与云端三处直发断点**：
+   - 源码审计（[2026-11-29 云端自治全景审计](../../research/2026-11-29-cloud-autonomy-and-proactive-loop-review.md)）定位了微信 `StewardLlmAgent` 漏接 `dispatchDirectorCoding`、`respond_pause` 未直唤云端 `remoteAgent` 及 TUI 礼貌发问提取 3 处接线断点；同时明确宿主虽已有 `SearchService`（免 Key `Exa MCP → Bing → DDG` + 可选 `Tavily/Exa/博查/智谱/SearXNG`）与 DSH `web_search` + `web_fetch`，但立项前必须过 0 Token 能力预检（核查搜索后端冷却态、飞书/Notion 授权、仓库 Tier `0` 隐私与本地脏改动、`agy` 发射器与自主日预算），能降级则降级、缺关键授权则转结构化解锁请示。完整规划见 [2026-11-29 Wave P9 方案](../plans/2026-11-29-p9-autonomous-initiative-and-capability-loop.md)。
+
