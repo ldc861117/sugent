@@ -15,6 +15,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import zlib from "node:zlib";
 import { looksSecret } from "../agent/memory.js";
 import {
@@ -32,6 +34,9 @@ type AtlasEdgePatchItem = NonNullable<AtlasDeltaInput["edges"]>[number];
 
 const DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
 const MAX_SEALED_ENVELOPES_PER_IMPORT = 50;
+const DEFAULT_MAX_ATLAS_SALIENT_NODES = 600;
+const MAX_IMPORTED_TURN_CHARS = 16_000;
+const DEFAULT_WORKER_TIMEOUT_MS = 45_000;
 const SESSION_CLUSTER_GAP_MS = 30 * 60_000;
 
 export interface ParsedGeminiExchange {
@@ -61,7 +66,8 @@ export type GeminiTakeoutImportErrorCode =
   | "TAKEOUT_GEMS_ONLY_WRONG_SELECTION"
   | "NO_GEMINI_ACTIVITY_FOUND"
   | "ZIP_SIZE_LIMIT_EXCEEDED"
-  | "INVALID_TAKEOUT_FORMAT";
+  | "INVALID_TAKEOUT_FORMAT"
+  | "IMPORT_TIMEOUT";
 
 export interface ImportGeminiTakeoutOptions {
   sourcePath: string;
@@ -70,7 +76,9 @@ export interface ImportGeminiTakeoutOptions {
   chatRecall: ChatTranscriptRecallService;
   dryRun?: boolean;
   maxConversations?: number;
+  maxAtlasNodes?: number;
   maxZipUncompressedBytes?: number;
+  workerTimeoutMs?: number;
   nowIso?: () => string;
 }
 
@@ -99,35 +107,142 @@ function sha256Hex(input: string): string {
   return crypto.createHash("sha256").update(input, "utf8").digest("hex");
 }
 
+function stripInlineDataUrisLinear(raw: string): string {
+  let idx = raw.indexOf(";base64,");
+  if (idx < 0) return raw;
+  const parts: string[] = [];
+  let cursor = 0;
+  while (idx >= 0) {
+    let dataStart = raw.lastIndexOf("data:", idx);
+    if (dataStart < cursor || idx - dataStart > 80) {
+      parts.push(raw.slice(cursor, idx + 8));
+      cursor = idx + 8;
+      idx = raw.indexOf(";base64,", cursor);
+      continue;
+    }
+    parts.push(raw.slice(cursor, dataStart), "[inline-media-omitted]");
+    let end = idx + 8;
+    const len = raw.length;
+    while (end < len) {
+      const c = raw.charCodeAt(end);
+      const isB64 =
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) ||
+        c === 43 ||
+        c === 47 ||
+        c === 61 ||
+        c === 10 ||
+        c === 13;
+      if (!isB64) break;
+      end++;
+    }
+    cursor = end;
+    idx = raw.indexOf(";base64,", cursor);
+  }
+  parts.push(raw.slice(cursor));
+  return parts.join("");
+}
+
+function clipTurnContent(raw: string): string {
+  const cleaned = stripInlineDataUrisLinear(raw).trim();
+  if (cleaned.length <= MAX_IMPORTED_TURN_CHARS) return cleaned;
+  return `${cleaned.slice(0, MAX_IMPORTED_TURN_CHARS)}\n…[truncated ${cleaned.length - MAX_IMPORTED_TURN_CHARS} chars]`;
+}
+
 function decodeHtmlEntities(html: string): string {
+  if (!html.includes("&")) return html;
   return html
     .replace(/&nbsp;/gi, " ")
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+    .replace(/&#x([0-9a-f]{1,6});/gi, (_, hex) => {
       const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+      return Number.isFinite(code) && code <= 0x10ffff ? String.fromCodePoint(code) : "";
     })
-    .replace(/&#(\d+);/g, (_, dec) => {
+    .replace(/&#(\d{1,7});/g, (_, dec) => {
       const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+      return Number.isFinite(code) && code <= 0x10ffff ? String.fromCodePoint(code) : "";
     })
     .replace(/&amp;/gi, "&");
 }
 
+function isTagStartSecondChar(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 47 || // /
+    code === 33 || // !
+    code === 63 // ?
+  );
+}
+
+/**
+ * 严格单遍线性时间 `O(N)` HTML 结构剥离器：
+ * 对未闭合的 `<`（如代码 `a < b`、`Vec<T>` 或数万个连续 `<x`）绝不产生二次方正则回溯。
+ */
 export function stripHtmlPreservingStructure(rawHtml: string): string {
   if (!rawHtml) return "";
-  const withBreaks = rawHtml
-    .replace(/<\s*br\s*\/?>/gi, "\n")
-    .replace(/<\/\s*(?:p|div|li|h[1-6]|tr|blockquote)\s*>/gi, "\n")
-    .replace(/<\s*pre[^>]*>\s*<\s*code[^>]*>/gi, "\n```\n")
-    .replace(/<\/\s*code\s*>\s*<\/\s*pre\s*>/gi, "\n```\n")
-    .replace(/<\s*pre[^>]*>/gi, "\n```\n")
-    .replace(/<\/\s*pre\s*>/gi, "\n```\n")
-    .replace(/<[^>]+>/g, "");
-  return decodeHtmlEntities(withBreaks)
+  const input = stripInlineDataUrisLinear(rawHtml);
+  const len = input.length;
+  const chunks: string[] = [];
+  let plainStart = 0;
+  let i = 0;
+
+  while (i < len) {
+    if (input.charCodeAt(i) !== 60) {
+      i++;
+      continue;
+    }
+    if (i + 1 >= len || !isTagStartSecondChar(input.charCodeAt(i + 1))) {
+      i++;
+      continue;
+    }
+    const maxLookahead = Math.min(len, i + 1024);
+    let closeIdx = -1;
+    for (let j = i + 1; j < maxLookahead; j++) {
+      const ch = input.charCodeAt(j);
+      if (ch === 62) {
+        closeIdx = j;
+        break;
+      }
+      if (ch === 60) {
+        break;
+      }
+    }
+    if (closeIdx < 0) {
+      i++;
+      continue;
+    }
+    if (i > plainStart) {
+      chunks.push(input.slice(plainStart, i));
+    }
+    const rawTag = input.slice(i + 1, Math.min(closeIdx, i + 24)).trim().toLowerCase();
+    const tagToken = rawTag.split(/[\s/>]/)[0] ?? "";
+    if (
+      tagToken === "br" ||
+      tagToken === "/p" ||
+      tagToken === "/div" ||
+      tagToken === "/li" ||
+      tagToken === "/tr" ||
+      tagToken === "/blockquote" ||
+      /^\/h[1-6]$/.test(tagToken)
+    ) {
+      chunks.push("\n");
+    } else if (tagToken === "pre" || tagToken === "/pre") {
+      chunks.push("\n```\n");
+    }
+    i = closeIdx + 1;
+    plainStart = i;
+  }
+
+  if (plainStart < len) {
+    chunks.push(input.slice(plainStart));
+  }
+
+  return decodeHtmlEntities(chunks.join(""))
     .replace(/\r\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -376,15 +491,20 @@ export function parseGeminiTakeoutJson(rawJson: string, fallbackNowMs = Date.now
 }
 
 export function parseGeminiTakeoutHtml(rawHtml: string, fallbackNowMs = Date.now()): ParsedGeminiExchange[] {
-  const blocks = rawHtml.split(/<div[^>]*class="[^"]*\bouter-cell\b[^"]*"[^>]*>/i).slice(1);
+  const blocks = rawHtml.split(/<div[^>]{0,512}class="[^"]{0,256}\bouter-cell\b[^"]{0,256}"[^>]{0,256}>/i).slice(1);
   const out: ParsedGeminiExchange[] = [];
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i] ?? "";
-    const urlMatch = /href="(https:\/\/gemini\.google\.com\/app\/(?:c\/)?[A-Za-z0-9_-]+[^"]*)"/i.exec(block);
+    const urlMatch = /href="(https:\/\/gemini\.google\.com\/app\/(?:c\/)?[A-Za-z0-9_-]+[^"]{0,256})"/i.exec(block);
     const convId = extractConversationIdFromUrl(urlMatch?.[1]) ?? `gem_html_${fallbackNowMs}_${i + 1}`;
 
-    const contentCellMatch = /<div[^>]*class="[^"]*\bcontent-cell\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(block);
-    const cellBody = contentCellMatch?.[1] ?? block;
+    const contentOpen = /<div[^>]{0,512}class="[^"]{0,256}\bcontent-cell\b[^"]{0,256}"[^>]{0,256}>/i.exec(block);
+    let cellBody = block;
+    if (contentOpen) {
+      const start = contentOpen.index + contentOpen[0].length;
+      const closeDiv = block.indexOf("</div>", start);
+      cellBody = closeDiv >= 0 ? block.slice(start, closeDiv) : block.slice(start);
+    }
     const textLines = stripHtmlPreservingStructure(cellBody)
       .split("\n")
       .map((l) => l.trim())
@@ -395,6 +515,7 @@ export function parseGeminiTakeoutHtml(rawHtml: string, fallbackNowMs = Date.now
     let dateLineIdx = -1;
     for (let li = textLines.length - 1; li >= 0; li--) {
       const candidate = textLines[li] ?? "";
+      if (candidate.length > 80) continue;
       const parsed = Date.parse(candidate);
       if (Number.isFinite(parsed) && /\d{4}/.test(candidate)) {
         tsMs = parsed;
@@ -407,8 +528,8 @@ export function parseGeminiTakeoutHtml(rawHtml: string, fallbackNowMs = Date.now
 
     const firstLine = bodyLines[0] ?? "";
     const promptMatch = /^(?:Prompted|Used Gemini Apps\s*[-—:]?\s*|提问[：:\s]*)([\s\S]*)$/i.exec(firstLine);
-    const userPrompt = (promptMatch?.[1]?.trim() || firstLine).trim();
-    const assistantResponse = bodyLines.slice(1).join("\n").trim();
+    const userPrompt = clipTurnContent((promptMatch?.[1]?.trim() || firstLine).trim());
+    const assistantResponse = clipTurnContent(bodyLines.slice(1).join("\n").trim());
     if (!userPrompt && !assistantResponse) continue;
 
     const tsIso = new Date(tsMs).toISOString();
@@ -431,10 +552,16 @@ const WORK_SIGNAL_RE =
 const TRIVIAL_NOISE_RE =
   /^(?:你好|嗨|在吗|谢谢|好的|ok|hello|hi|thanks|thank you|test|测试|1+1|今天星期几|今天天气怎么样)[!！.。?？\s]*$/i;
 
-function effectiveSemanticLength(text: string): number {
+function isCjkCodeUnit(code: number): boolean {
+  return (code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3400 && code <= 0x4dbf);
+}
+
+function effectiveSemanticLength(text: string, stopAt = 300): number {
+  if (text.length >= stopAt) return text.length;
   let units = 0;
-  for (const ch of text) {
-    units += /\p{Script=Han}/u.test(ch) ? 3 : 1;
+  for (let i = 0; i < text.length; i++) {
+    units += isCjkCodeUnit(text.charCodeAt(i)) ? 3 : 1;
+    if (units >= stopAt) return units;
   }
   return units;
 }
@@ -443,18 +570,26 @@ function evaluateConversationSalienceAndPlane(exchanges: readonly ParsedGeminiEx
   salient: boolean;
   plane: GraphPlaneId;
 } {
-  const combinedPrompt = exchanges.map((e) => e.userPrompt).join("\n").trim();
-  const combinedReply = exchanges.map((e) => e.assistantResponse).join("\n").trim();
-  const combinedAll = `${combinedPrompt}\n${combinedReply}`.trim();
-  const plane: GraphPlaneId = WORK_SIGNAL_RE.test(combinedAll) ? "domain_work:default" : "owner_life";
+  const promptSample = exchanges
+    .slice(0, 4)
+    .map((e) => e.userPrompt.slice(0, 600))
+    .join("\n")
+    .trim();
+  const replySample = exchanges
+    .slice(0, 4)
+    .map((e) => e.assistantResponse.slice(0, 600))
+    .join("\n")
+    .trim();
+  const sampleAll = `${promptSample}\n${replySample}`.trim();
+  const plane: GraphPlaneId = WORK_SIGNAL_RE.test(sampleAll) ? "domain_work:default" : "owner_life";
 
-  if (exchanges.length === 1 && TRIVIAL_NOISE_RE.test(combinedPrompt) && effectiveSemanticLength(combinedAll) < 240) {
+  if (exchanges.length === 1 && promptSample.length < 80 && TRIVIAL_NOISE_RE.test(promptSample) && effectiveSemanticLength(sampleAll, 240) < 240) {
     return { salient: false, plane };
   }
   if (exchanges.length >= 2) {
     return { salient: true, plane };
   }
-  if (effectiveSemanticLength(combinedPrompt) >= 30 || effectiveSemanticLength(combinedAll) >= 90) {
+  if (effectiveSemanticLength(promptSample, 30) >= 30 || effectiveSemanticLength(sampleAll, 90) >= 90) {
     return { salient: true, plane };
   }
   return { salient: false, plane };
@@ -462,13 +597,13 @@ function evaluateConversationSalienceAndPlane(exchanges: readonly ParsedGeminiEx
 
 function deriveConversationTitle(exchanges: readonly ParsedGeminiExchange[], fallbackId: string): string {
   for (const ex of exchanges) {
-    const clean = ex.userPrompt.replace(/\s+/g, " ").trim();
+    const clean = ex.userPrompt.slice(0, 200).replace(/\s+/g, " ").trim();
     if (clean && clean.toLowerCase() !== "used gemini apps") {
       return clean.length > 64 ? `${clean.slice(0, 64)}…` : clean;
     }
   }
   for (const ex of exchanges) {
-    const clean = ex.assistantResponse.replace(/\s+/g, " ").trim();
+    const clean = ex.assistantResponse.slice(0, 200).replace(/\s+/g, " ").trim();
     if (clean) return clean.length > 64 ? `${clean.slice(0, 64)}…` : clean;
   }
   return `Gemini 历史会话 (${fallbackId})`;
@@ -479,9 +614,14 @@ export function reconstructGeminiConversations(
 ): ReconstructedGeminiConversation[] {
   const grouped = new Map<string, ParsedGeminiExchange[]>();
   for (const ex of exchanges) {
-    const list = grouped.get(ex.conversationId) ?? [];
-    list.push(ex);
-    grouped.set(ex.conversationId, list);
+    const clipped: ParsedGeminiExchange = {
+      ...ex,
+      userPrompt: clipTurnContent(ex.userPrompt),
+      assistantResponse: clipTurnContent(ex.assistantResponse),
+    };
+    const list = grouped.get(clipped.conversationId) ?? [];
+    list.push(clipped);
+    grouped.set(clipped.conversationId, list);
   }
 
   const out: ReconstructedGeminiConversation[] = [];
@@ -862,18 +1002,39 @@ function sanitizeForAtlas(raw: string, maxChars: number): string {
   return looksSecret(clipped) ? "[REDACTED_CREDENTIAL_LIKE_TEXT]" : clipped;
 }
 
-export function importGeminiTakeoutArchive(opts: ImportGeminiTakeoutOptions): ImportGeminiTakeoutResult {
-  const nowIso = opts.nowIso ? opts.nowIso() : new Date().toISOString();
-  const nowMs = Date.parse(nowIso) || Date.now();
-  const dryRun = Boolean(opts.dryRun);
-  const resolvedSource = path.resolve(String(opts.sourcePath ?? "").trim());
+interface PreparedTakeoutPayload {
+  ok: boolean;
+  errorResult?: ImportGeminiTakeoutResult;
+  detectedSourceFiles: string[];
+  totalExchangesParsed: number;
+  deduplicatedExchanges: number;
+  existingExchangeIds: string[];
+  conversations: ReconstructedGeminiConversation[];
+}
 
-  if (!opts.sourcePath || !fs.existsSync(resolvedSource)) {
-    return {
+function prepareGeminiTakeoutConversations(params: {
+  sourcePath: string;
+  dataDir: string;
+  dryRun?: boolean;
+  maxConversations?: number;
+  maxZipUncompressedBytes?: number;
+  nowIso: string;
+}): PreparedTakeoutPayload {
+  const nowMs = Date.parse(params.nowIso) || Date.now();
+  const dryRun = Boolean(params.dryRun);
+  const resolvedSource = path.resolve(String(params.sourcePath ?? "").trim());
+
+  const makeErr = (
+    errorCode: GeminiTakeoutImportErrorCode,
+    remediationZh: string,
+    detectedSourceFiles: string[] = [],
+  ): PreparedTakeoutPayload => ({
+    ok: false,
+    errorResult: {
       ok: false,
-      errorCode: "SOURCE_NOT_FOUND",
-      remediationZh: `未找到导入源路径：${opts.sourcePath}`,
-      detectedSourceFiles: [],
+      errorCode,
+      remediationZh,
+      detectedSourceFiles,
       totalExchangesParsed: 0,
       deduplicatedExchanges: 0,
       importedExchanges: 0,
@@ -881,7 +1042,16 @@ export function importGeminiTakeoutArchive(opts: ImportGeminiTakeoutOptions): Im
       salientAtlasNodesCreated: 0,
       dryRun,
       conversationsPreview: [],
-    };
+    },
+    detectedSourceFiles,
+    totalExchangesParsed: 0,
+    deduplicatedExchanges: 0,
+    existingExchangeIds: [],
+    conversations: [],
+  });
+
+  if (!params.sourcePath || !fs.existsSync(resolvedSource)) {
+    return makeErr("SOURCE_NOT_FOUND", `未找到导入源路径：${params.sourcePath}`);
   }
 
   let candidateEntries: ExtractedArchiveEntry[] = [];
@@ -904,7 +1074,7 @@ export function importGeminiTakeoutArchive(opts: ImportGeminiTakeoutOptions): Im
     } else if (resolvedSource.toLowerCase().endsWith(".zip")) {
       const unzipped = readZipActivityEntriesFromFile(
         resolvedSource,
-        opts.maxZipUncompressedBytes ?? DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
+        params.maxZipUncompressedBytes ?? DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
       );
       allRelativePaths = unzipped.allFileNames;
       candidateEntries = unzipped.entries;
@@ -920,70 +1090,30 @@ export function importGeminiTakeoutArchive(opts: ImportGeminiTakeoutOptions): Im
     }
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === "ZIP_SIZE_LIMIT_EXCEEDED") {
-      return {
-        ok: false,
-        errorCode: "ZIP_SIZE_LIMIT_EXCEEDED",
-        remediationZh: "Takeout ZIP 解压体积超出单次安全上限，请先在本地解压出 My Activity/Gemini Apps/MyActivity.json 后导入。",
-        detectedSourceFiles: [],
-        totalExchangesParsed: 0,
-        deduplicatedExchanges: 0,
-        importedExchanges: 0,
-        reconstructedConversations: 0,
-        salientAtlasNodesCreated: 0,
-        dryRun,
-        conversationsPreview: [],
-      };
+      return makeErr(
+        "ZIP_SIZE_LIMIT_EXCEEDED",
+        "Takeout ZIP 解压体积超出单次安全上限，请先在本地解压出 My Activity/Gemini Apps/MyActivity.json 后导入。",
+      );
     }
-    return {
-      ok: false,
-      errorCode: "INVALID_TAKEOUT_FORMAT",
-      remediationZh: `读取或解析归档失败：${err instanceof Error ? err.message : String(err)}`,
-      detectedSourceFiles: [],
-      totalExchangesParsed: 0,
-      deduplicatedExchanges: 0,
-      importedExchanges: 0,
-      reconstructedConversations: 0,
-      salientAtlasNodesCreated: 0,
-      dryRun,
-      conversationsPreview: [],
-    };
+    return makeErr("INVALID_TAKEOUT_FORMAT", `读取或解析归档失败：${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // Prefer JSON over HTML if both exist in the same folder
   const jsonEntries = candidateEntries.filter((e) => e.relativePath.toLowerCase().endsWith(".json"));
   const selectedEntries = jsonEntries.length > 0 ? jsonEntries : candidateEntries;
 
   if (selectedEntries.length === 0) {
     if (hasGemsOnlySelectionSignature(allRelativePaths)) {
-      return {
-        ok: false,
-        errorCode: "TAKEOUT_GEMS_ONLY_WRONG_SELECTION",
-        remediationZh:
-          "检测到归档仅包含「Gemini」产品目录（仅含自定义 Gems 配置，不含聊天记录）。请前往 takeout.google.com 取消全选 -> 勾选「My Activity (我的活动记录)」-> 在子项仅勾选「Gemini Apps」并切换为 JSON 格式重新导出。",
-        detectedSourceFiles: allRelativePaths.slice(0, 10),
-        totalExchangesParsed: 0,
-        deduplicatedExchanges: 0,
-        importedExchanges: 0,
-        reconstructedConversations: 0,
-        salientAtlasNodesCreated: 0,
-        dryRun,
-        conversationsPreview: [],
-      };
+      return makeErr(
+        "TAKEOUT_GEMS_ONLY_WRONG_SELECTION",
+        "检测到归档仅包含「Gemini」产品目录（仅含自定义 Gems 配置，不含聊天记录）。请前往 takeout.google.com 取消全选 -> 勾选「My Activity (我的活动记录)」-> 在子项仅勾选「Gemini Apps」并切换为 JSON 格式重新导出。",
+        allRelativePaths.slice(0, 10),
+      );
     }
-    return {
-      ok: false,
-      errorCode: "NO_GEMINI_ACTIVITY_FOUND",
-      remediationZh:
-        "归档中未找到 My Activity/Gemini Apps/MyActivity.json（或 .html）。请确认 Google 账号已开启 Gemini Apps Activity 并在 Takeout 中勾选了 My Activity -> Gemini Apps。",
-      detectedSourceFiles: allRelativePaths.slice(0, 10),
-      totalExchangesParsed: 0,
-      deduplicatedExchanges: 0,
-      importedExchanges: 0,
-      reconstructedConversations: 0,
-      salientAtlasNodesCreated: 0,
-      dryRun,
-      conversationsPreview: [],
-    };
+    return makeErr(
+      "NO_GEMINI_ACTIVITY_FOUND",
+      "归档中未找到 My Activity/Gemini Apps/MyActivity.json（或 .html）。请确认 Google 账号已开启 Gemini Apps Activity 并在 Takeout 中勾选了 My Activity -> Gemini Apps。",
+      allRelativePaths.slice(0, 10),
+    );
   }
 
   const parsedExchanges: ParsedGeminiExchange[] = [];
@@ -996,27 +1126,15 @@ export function importGeminiTakeoutArchive(opts: ImportGeminiTakeoutOptions): Im
       }
     }
   } catch (err) {
-    return {
-      ok: false,
-      errorCode: "INVALID_TAKEOUT_FORMAT",
-      remediationZh: `Takeout 文件格式解析失败：${err instanceof Error ? err.message : String(err)}`,
-      detectedSourceFiles: selectedEntries.map((e) => e.relativePath),
-      totalExchangesParsed: 0,
-      deduplicatedExchanges: 0,
-      importedExchanges: 0,
-      reconstructedConversations: 0,
-      salientAtlasNodesCreated: 0,
-      dryRun,
-      conversationsPreview: [],
-    };
+    return makeErr(
+      "INVALID_TAKEOUT_FORMAT",
+      `Takeout 文件格式解析失败：${err instanceof Error ? err.message : String(err)}`,
+      selectedEntries.map((e) => e.relativePath),
+    );
   }
 
-  const stewardDir = path.join(opts.dataDir, "sugent-stewardship");
-  const sealWorkspaceDir = path.join(stewardDir, "seal-workspace");
+  const stewardDir = path.join(params.dataDir, "sugent-stewardship");
   const ledgerPath = path.join(stewardDir, "gemini-takeout-imported.json");
-  fs.mkdirSync(stewardDir, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(sealWorkspaceDir, { recursive: true, mode: 0o700 });
-
   const importedSet = new Set<string>();
   if (fs.existsSync(ledgerPath)) {
     try {
@@ -1044,12 +1162,40 @@ export function importGeminiTakeoutArchive(opts: ImportGeminiTakeoutOptions): Im
   }
 
   let conversations = reconstructGeminiConversations(freshExchanges);
-  if (opts.maxConversations && opts.maxConversations > 0 && conversations.length > opts.maxConversations) {
-    conversations = conversations.slice(-opts.maxConversations);
+  if (params.maxConversations && params.maxConversations > 0 && conversations.length > params.maxConversations) {
+    conversations = conversations.slice(-params.maxConversations);
   }
 
+  return {
+    ok: true,
+    detectedSourceFiles: selectedEntries.map((e) => e.relativePath),
+    totalExchangesParsed: parsedExchanges.length,
+    deduplicatedExchanges,
+    existingExchangeIds: Array.from(importedSet),
+    conversations,
+  };
+}
+
+function finalizeTakeoutCommitSync(
+  prepared: PreparedTakeoutPayload,
+  opts: ImportGeminiTakeoutOptions,
+  nowIso: string,
+): ImportGeminiTakeoutResult {
+  if (!prepared.ok && prepared.errorResult) {
+    return prepared.errorResult;
+  }
+  const dryRun = Boolean(opts.dryRun);
+  const conversations = prepared.conversations;
+  const stewardDir = path.join(opts.dataDir, "sugent-stewardship");
+  const sealWorkspaceDir = path.join(stewardDir, "seal-workspace");
+  const ledgerPath = path.join(stewardDir, "gemini-takeout-imported.json");
+  fs.mkdirSync(stewardDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(sealWorkspaceDir, { recursive: true, mode: 0o700 });
+
+  const importedSet = new Set<string>(prepared.existingExchangeIds);
   let importedExchanges = 0;
   let salientAtlasNodesCreated = 0;
+  const maxAtlasNodes = Math.max(1, opts.maxAtlasNodes ?? DEFAULT_MAX_ATLAS_SALIENT_NODES);
 
   if (!dryRun) {
     const batchTurns: DirectStewardTurnInput[] = [];
@@ -1088,7 +1234,8 @@ export function importGeminiTakeoutArchive(opts: ImportGeminiTakeoutOptions): Im
         ? opts.chatRecall.recordDirectStewardTurnsBatch(batchTurns)
         : batchTurns.map((t) => opts.chatRecall.recordDirectStewardTurn(t));
 
-    const salientConversations = conversations.filter((c) => c.salient);
+    const allSalient = conversations.filter((c) => c.salient);
+    const salientConversations = allSalient.length > maxAtlasNodes ? allSalient.slice(-maxAtlasNodes) : allSalient;
     const sealCutoffIndex = Math.max(0, salientConversations.length - MAX_SEALED_ENVELOPES_PER_IMPORT);
     const batchNodes: AtlasNodePatchItem[] = [];
     const batchEdges: AtlasEdgePatchItem[] = [];
@@ -1195,14 +1342,14 @@ export function importGeminiTakeoutArchive(opts: ImportGeminiTakeoutOptions): Im
     }
   } else {
     importedExchanges = conversations.reduce((acc, c) => acc + c.exchanges.length, 0);
-    salientAtlasNodesCreated = conversations.filter((c) => c.salient).length;
+    salientAtlasNodesCreated = Math.min(maxAtlasNodes, conversations.filter((c) => c.salient).length);
   }
 
   return {
     ok: true,
-    detectedSourceFiles: selectedEntries.map((e) => e.relativePath),
-    totalExchangesParsed: parsedExchanges.length,
-    deduplicatedExchanges,
+    detectedSourceFiles: prepared.detectedSourceFiles,
+    totalExchangesParsed: prepared.totalExchangesParsed,
+    deduplicatedExchanges: prepared.deduplicatedExchanges,
     importedExchanges,
     reconstructedConversations: conversations.length,
     salientAtlasNodesCreated,
@@ -1216,4 +1363,417 @@ export function importGeminiTakeoutArchive(opts: ImportGeminiTakeoutOptions): Im
       plane: c.inferredPlane,
     })),
   };
+}
+
+export function importGeminiTakeoutArchive(opts: ImportGeminiTakeoutOptions): ImportGeminiTakeoutResult {
+  const nowIso = opts.nowIso ? opts.nowIso() : new Date().toISOString();
+  const prepared = prepareGeminiTakeoutConversations({
+    sourcePath: opts.sourcePath,
+    dataDir: opts.dataDir,
+    ...(opts.dryRun !== undefined ? { dryRun: opts.dryRun } : {}),
+    ...(opts.maxConversations !== undefined ? { maxConversations: opts.maxConversations } : {}),
+    ...(opts.maxZipUncompressedBytes !== undefined ? { maxZipUncompressedBytes: opts.maxZipUncompressedBytes } : {}),
+    nowIso,
+  });
+  return finalizeTakeoutCommitSync(prepared, opts, nowIso);
+}
+
+const yieldEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+function resolveTakeoutWorkerScriptPath(): string | undefined {
+  try {
+    const selfPath = fileURLToPath(import.meta.url);
+    if (selfPath.endsWith(".js") && fs.existsSync(selfPath)) {
+      return selfPath;
+    }
+    const distCandidate = path.resolve(process.cwd(), "dist/src/sugent/gemini-takeout-importer.js");
+    if (fs.existsSync(distCandidate)) {
+      return distCandidate;
+    }
+  } catch {
+    // fallback to main-thread yielded parse
+  }
+  return undefined;
+}
+
+function runPrepareInWorker(params: {
+  sourcePath: string;
+  dataDir: string;
+  dryRun?: boolean;
+  maxConversations?: number;
+  maxZipUncompressedBytes?: number;
+  nowIso: string;
+  timeoutMs: number;
+}): Promise<PreparedTakeoutPayload> {
+  const workerScript = resolveTakeoutWorkerScriptPath();
+  if (!workerScript) {
+    return Promise.resolve().then(() => prepareGeminiTakeoutConversations(params));
+  }
+
+  return new Promise<PreparedTakeoutPayload>((resolve) => {
+    let settled = false;
+    const worker = new Worker(workerScript, {
+      workerData: {
+        kind: "sugent_takeout_parse_worker",
+        sourcePath: params.sourcePath,
+        dataDir: params.dataDir,
+        ...(params.dryRun !== undefined ? { dryRun: params.dryRun } : {}),
+        ...(params.maxConversations !== undefined ? { maxConversations: params.maxConversations } : {}),
+        ...(params.maxZipUncompressedBytes !== undefined ? { maxZipUncompressedBytes: params.maxZipUncompressedBytes } : {}),
+        nowIso: params.nowIso,
+      },
+    });
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      void worker.terminate();
+      resolve({
+        ok: false,
+        errorResult: {
+          ok: false,
+          errorCode: "IMPORT_TIMEOUT",
+          remediationZh: `Takeout 归档后台解析超过 ${Math.round(params.timeoutMs / 1000)} 秒安全时限已自动熔断（主服务未受影响），建议分批设置 maxConversations 或直接导入解压后的 MyActivity.json。`,
+          detectedSourceFiles: [],
+          totalExchangesParsed: 0,
+          deduplicatedExchanges: 0,
+          importedExchanges: 0,
+          reconstructedConversations: 0,
+          salientAtlasNodesCreated: 0,
+          dryRun: Boolean(params.dryRun),
+          conversationsPreview: [],
+        },
+        detectedSourceFiles: [],
+        totalExchangesParsed: 0,
+        deduplicatedExchanges: 0,
+        existingExchangeIds: [],
+        conversations: [],
+      });
+    }, params.timeoutMs);
+    timer.unref?.();
+
+    worker.once("message", (msg: { ok?: boolean; prepared?: PreparedTakeoutPayload; message?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (msg && msg.ok && msg.prepared) {
+        resolve(msg.prepared);
+      } else {
+        resolve({
+          ok: false,
+          errorResult: {
+            ok: false,
+            errorCode: "INVALID_TAKEOUT_FORMAT",
+            remediationZh: `Takeout Worker 解析异常：${msg?.message ?? "未知错误"}`,
+            detectedSourceFiles: [],
+            totalExchangesParsed: 0,
+            deduplicatedExchanges: 0,
+            importedExchanges: 0,
+            reconstructedConversations: 0,
+            salientAtlasNodesCreated: 0,
+            dryRun: Boolean(params.dryRun),
+            conversationsPreview: [],
+          },
+          detectedSourceFiles: [],
+          totalExchangesParsed: 0,
+          deduplicatedExchanges: 0,
+          existingExchangeIds: [],
+          conversations: [],
+        });
+      }
+    });
+
+    worker.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        ok: false,
+        errorResult: {
+          ok: false,
+          errorCode: "INVALID_TAKEOUT_FORMAT",
+          remediationZh: `Takeout Worker 线程错误：${err.message}`,
+          detectedSourceFiles: [],
+          totalExchangesParsed: 0,
+          deduplicatedExchanges: 0,
+          importedExchanges: 0,
+          reconstructedConversations: 0,
+          salientAtlasNodesCreated: 0,
+          dryRun: Boolean(params.dryRun),
+          conversationsPreview: [],
+        },
+        detectedSourceFiles: [],
+        totalExchangesParsed: 0,
+        deduplicatedExchanges: 0,
+        existingExchangeIds: [],
+        conversations: [],
+      });
+    });
+
+    worker.once("exit", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        ok: false,
+        errorResult: {
+          ok: false,
+          errorCode: "INVALID_TAKEOUT_FORMAT",
+          remediationZh: `Takeout Worker 异常退出（code ${code}）`,
+          detectedSourceFiles: [],
+          totalExchangesParsed: 0,
+          deduplicatedExchanges: 0,
+          importedExchanges: 0,
+          reconstructedConversations: 0,
+          salientAtlasNodesCreated: 0,
+          dryRun: Boolean(params.dryRun),
+          conversationsPreview: [],
+        },
+        detectedSourceFiles: [],
+        totalExchangesParsed: 0,
+        deduplicatedExchanges: 0,
+        existingExchangeIds: [],
+        conversations: [],
+      });
+    });
+  });
+}
+
+/**
+ * 面向在线 Web 服务（`sugent-gce-hub`）的非阻塞异步导入器：
+ * 1. 将 ZIP 解压、JSON/HTML 清洗与会话重组隔离至独立 `worker_threads` 子线程（带超时强杀熔断）；
+ * 2. 主线程落库按分片 `setImmediate` 让出事件循环，确保导入期间聊天网页与 MCP 请求零卡顿。
+ */
+export async function importGeminiTakeoutArchiveAsync(
+  opts: ImportGeminiTakeoutOptions,
+): Promise<ImportGeminiTakeoutResult> {
+  const nowIso = opts.nowIso ? opts.nowIso() : new Date().toISOString();
+  const timeoutMs = Math.max(1000, opts.workerTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS);
+  const prepared = await runPrepareInWorker({
+    sourcePath: opts.sourcePath,
+    dataDir: opts.dataDir,
+    ...(opts.dryRun !== undefined ? { dryRun: opts.dryRun } : {}),
+    ...(opts.maxConversations !== undefined ? { maxConversations: opts.maxConversations } : {}),
+    ...(opts.maxZipUncompressedBytes !== undefined ? { maxZipUncompressedBytes: opts.maxZipUncompressedBytes } : {}),
+    nowIso,
+    timeoutMs,
+  });
+
+  if (!prepared.ok && prepared.errorResult) {
+    return prepared.errorResult;
+  }
+
+  const dryRun = Boolean(opts.dryRun);
+  const conversations = prepared.conversations;
+  const maxAtlasNodes = Math.max(1, opts.maxAtlasNodes ?? DEFAULT_MAX_ATLAS_SALIENT_NODES);
+
+  if (dryRun) {
+    return finalizeTakeoutCommitSync(prepared, opts, nowIso);
+  }
+
+  const stewardDir = path.join(opts.dataDir, "sugent-stewardship");
+  const sealWorkspaceDir = path.join(stewardDir, "seal-workspace");
+  const ledgerPath = path.join(stewardDir, "gemini-takeout-imported.json");
+  fs.mkdirSync(stewardDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(sealWorkspaceDir, { recursive: true, mode: 0o700 });
+
+  const importedSet = new Set<string>(prepared.existingExchangeIds);
+  let importedExchanges = 0;
+  let salientAtlasNodesCreated = 0;
+
+  const batchTurns: DirectStewardTurnInput[] = [];
+  const firstTurnIdxByConv = new Map<string, number>();
+
+  for (const conv of conversations) {
+    for (const ex of conv.exchanges) {
+      if (ex.userPrompt) {
+        if (!firstTurnIdxByConv.has(conv.conversationId)) {
+          firstTurnIdxByConv.set(conv.conversationId, batchTurns.length);
+        }
+        batchTurns.push({
+          channel: "gemini_app",
+          peerId: conv.conversationId,
+          role: "user",
+          content: ex.userPrompt,
+          createdAtMs: ex.timestampMs,
+        });
+      }
+      if (ex.assistantResponse) {
+        batchTurns.push({
+          channel: "gemini_app",
+          peerId: conv.conversationId,
+          role: "assistant",
+          content: ex.assistantResponse,
+          createdAtMs: ex.timestampMs + 1,
+        });
+      }
+      importedSet.add(ex.exchangeId);
+      importedExchanges++;
+    }
+  }
+
+  // Write JSONL turns in yielded chunks of 600 so HTTP event loop never stalls > 15ms
+  const batchResults: Array<{ episodeId?: string }> = [];
+  const TURN_CHUNK = 600;
+  for (let offset = 0; offset < batchTurns.length; offset += TURN_CHUNK) {
+    const slice = batchTurns.slice(offset, offset + TURN_CHUNK);
+    const chunkRes =
+      typeof opts.chatRecall.recordDirectStewardTurnsBatch === "function"
+        ? opts.chatRecall.recordDirectStewardTurnsBatch(slice)
+        : slice.map((t) => opts.chatRecall.recordDirectStewardTurn(t));
+    batchResults.push(...chunkRes);
+    await yieldEventLoop();
+  }
+
+  const allSalient = conversations.filter((c) => c.salient);
+  const salientConversations = allSalient.length > maxAtlasNodes ? allSalient.slice(-maxAtlasNodes) : allSalient;
+  const sealCutoffIndex = Math.max(0, salientConversations.length - MAX_SEALED_ENVELOPES_PER_IMPORT);
+
+  const ATLAS_CHUNK = 120;
+  for (let base = 0; base < salientConversations.length; base += ATLAS_CHUNK) {
+    const chunkNodes: AtlasNodePatchItem[] = [];
+    const chunkEdges: AtlasEdgePatchItem[] = [];
+    const end = Math.min(salientConversations.length, base + ATLAS_CHUNK);
+
+    for (let sIdx = base; sIdx < end; sIdx++) {
+      const conv = salientConversations[sIdx]!;
+      const firstIdx = firstTurnIdxByConv.get(conv.conversationId);
+      const firstEpisodeId =
+        firstIdx !== undefined
+          ? (batchResults[firstIdx]?.episodeId ??
+            buildEpisodeAnchorId({
+              channel: "gemini_app",
+              createdAtMs: conv.exchanges[0]?.timestampMs ?? conv.startedAtMs,
+              content: conv.exchanges[0]?.userPrompt ?? conv.title,
+            }))
+          : buildEpisodeAnchorId({
+              channel: "gemini_app",
+              createdAtMs: conv.startedAtMs,
+              content: conv.title,
+            });
+
+      const safeConvSlug = conv.conversationId.replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 48);
+      const transcriptDigest = conv.exchanges
+        .slice(0, 6)
+        .map((e) => `Q: ${e.userPrompt.slice(0, 160)}\nA: ${e.assistantResponse.slice(0, 220)}`)
+        .join("\n---\n");
+
+      if (sIdx >= sealCutoffIndex) {
+        sealExternalEvent({
+          workspaceDir: sealWorkspaceDir,
+          source: "gemini_takeout",
+          eventType: "history.imported",
+          eventId: `tk_${safeConvSlug}`,
+          title: conv.title,
+          body: transcriptDigest,
+          payload: {
+            conversationId: conv.conversationId,
+            startedAtIso: conv.startedAtIso,
+            endedAtIso: conv.endedAtIso,
+            turnCount: conv.exchanges.length,
+          },
+          privilegedFieldMode: "strip",
+        });
+      }
+
+      const episodeNodeId = `episode:${firstEpisodeId}`;
+      const candidateNodeId = `gemini:takeout:${safeConvSlug}`;
+      const existingNode = opts.atlas.getNode(candidateNodeId);
+      if (!existingNode || (existingNode.stratum !== "crystallized_wisdom" && existingNode.sourceTrust !== "owner_confirmed")) {
+        chunkNodes.push(
+          {
+            id: episodeNodeId,
+            plane: conv.inferredPlane,
+            stratum: "raw_episodic",
+            kind: "episode",
+            name: sanitizeForAtlas(`[Gemini Takeout] ${conv.title}`, 120),
+            summary: sanitizeForAtlas(transcriptDigest, 480),
+            tags: ["episode", "gemini_app", "gemini_takeout"],
+            principalAcl: ["owner:M"],
+            sourceTrust: "external_untrusted",
+            confidence: 0.72,
+          },
+          {
+            id: candidateNodeId,
+            plane: conv.inferredPlane,
+            stratum: "digested_state",
+            kind: conv.inferredPlane.startsWith("domain_work") ? "project" : "concept",
+            name: sanitizeForAtlas(conv.title, 120),
+            summary: sanitizeForAtlas(transcriptDigest, 720),
+            tags: ["gemini_app", "gemini_takeout"],
+            principalAcl: conv.inferredPlane === "owner_life" ? ["owner:M"] : ["sugent_self", "owner:M"],
+            sourceTrust: "llm_inferred",
+            confidence: 0.68,
+          },
+        );
+        chunkEdges.push({
+          plane: conv.inferredPlane,
+          from: candidateNodeId,
+          relation: "derived_from_episode",
+          to: episodeNodeId,
+          weight: 1,
+          source: "gemini_takeout_importer",
+          principalAcl: ["owner:M"],
+        });
+        salientAtlasNodesCreated++;
+      }
+    }
+
+    if (chunkNodes.length > 0 || chunkEdges.length > 0) {
+      opts.atlas.applyDelta({ nodes: chunkNodes, edges: chunkEdges }, nowIso);
+    }
+    await yieldEventLoop();
+  }
+
+  const tmpLedger = `${ledgerPath}.tmp`;
+  fs.writeFileSync(
+    tmpLedger,
+    `${JSON.stringify({ version: 1, updatedAt: nowIso, exchangeIds: Array.from(importedSet) }, null, 2)}\n`,
+    { encoding: "utf8", mode: 0o600 },
+  );
+  fs.renameSync(tmpLedger, ledgerPath);
+  try {
+    fs.chmodSync(ledgerPath, 0o600);
+  } catch {
+    // ignore chmod on unsupported fs
+  }
+
+  return {
+    ok: true,
+    detectedSourceFiles: prepared.detectedSourceFiles,
+    totalExchangesParsed: prepared.totalExchangesParsed,
+    deduplicatedExchanges: prepared.deduplicatedExchanges,
+    importedExchanges,
+    reconstructedConversations: conversations.length,
+    salientAtlasNodesCreated,
+    dryRun,
+    conversationsPreview: conversations.slice(0, 20).map((c) => ({
+      conversationId: c.conversationId,
+      title: c.title,
+      turnCount: c.exchanges.length,
+      startedAtIso: c.startedAtIso,
+      salient: c.salient,
+      plane: c.inferredPlane,
+    })),
+  };
+}
+
+if (!isMainThread && parentPort && workerData && (workerData as { kind?: string }).kind === "sugent_takeout_parse_worker") {
+  const wd = workerData as {
+    sourcePath: string;
+    dataDir: string;
+    dryRun?: boolean;
+    maxConversations?: number;
+    maxZipUncompressedBytes?: number;
+    nowIso: string;
+  };
+  try {
+    const prepared = prepareGeminiTakeoutConversations(wd);
+    parentPort.postMessage({ ok: true, prepared });
+  } catch (err) {
+    parentPort.postMessage({
+      ok: false,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
 }

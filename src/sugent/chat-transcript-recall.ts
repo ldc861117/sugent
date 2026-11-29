@@ -420,6 +420,12 @@ export class ChatTranscriptRecallService {
   private readonly explicitDb: DatabaseSync | undefined;
   private readonly getDbFn: (() => DatabaseSync | undefined) | undefined;
   private readonly nowMsFn: () => number;
+  private webTurnsCache?: {
+    size: number;
+    mtimeMs: number;
+    records: StoredWebTurnRecord[];
+    seenKeys: Set<string>;
+  };
 
   constructor(options: ChatTranscriptRecallServiceOptions) {
     this.dataDir = options.dataDir;
@@ -442,6 +448,7 @@ export class ChatTranscriptRecallService {
     rawContent: string,
     createdAtMs: number,
   ): { duplicated: boolean; episodeId?: string } {
+    if (channel === "gemini_app") return { duplicated: false };
     const db = this.resolveDb();
     if (!db) return { duplicated: false };
     try {
@@ -495,16 +502,15 @@ export class ChatTranscriptRecallService {
         episodeId: dup.episodeId ?? episodeId,
       };
     }
-    if (channel === "gemini_app") {
-      const existing = this.readDirectWebTurns().find((t) => t.episodeId === episodeId && t.role === input.role);
-      if (existing) {
-        return {
-          recorded: false,
-          deduplicated: true,
-          filePath,
-          episodeId,
-        };
-      }
+    const cached = this.loadWebTurnsCache();
+    const memKey = `${channel}:${episodeId}:${input.role}`;
+    if (channel === "gemini_app" && cached.seenKeys.has(memKey)) {
+      return {
+        recorded: false,
+        deduplicated: true,
+        filePath,
+        episodeId,
+      };
     }
 
     const dir = path.dirname(filePath);
@@ -520,8 +526,17 @@ export class ChatTranscriptRecallService {
     fs.appendFileSync(filePath, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
     try {
       fs.chmodSync(filePath, 0o600);
+      const st = fs.statSync(filePath);
+      cached.records.push(record);
+      cached.seenKeys.add(memKey);
+      this.webTurnsCache = {
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        records: cached.records,
+        seenKeys: cached.seenKeys,
+      };
     } catch {
-      // ignore chmod on unsupported fs
+      this.webTurnsCache = undefined;
     }
     return { recorded: true, deduplicated: false, filePath, episodeId };
   }
@@ -530,12 +545,10 @@ export class ChatTranscriptRecallService {
     const filePath = this.getWebTurnsFilePath();
     if (inputs.length === 0) return [];
 
-    const seenKeys = new Set<string>();
-    for (const t of this.readDirectWebTurns()) {
-      seenKeys.add(`${t.channel}:${t.episodeId}:${t.role}`);
-    }
-
+    const cached = this.loadWebTurnsCache();
+    const seenKeys = cached.seenKeys;
     const linesToAppend: string[] = [];
+    const newRecords: StoredWebTurnRecord[] = [];
     const results: DirectStewardTurnRecordResult[] = [];
 
     for (const input of inputs) {
@@ -580,6 +593,7 @@ export class ChatTranscriptRecallService {
         createdAtMs,
         episodeId,
       };
+      newRecords.push(record);
       linesToAppend.push(JSON.stringify(record));
       results.push({ recorded: true, deduplicated: false, filePath, episodeId });
     }
@@ -589,22 +603,91 @@ export class ChatTranscriptRecallService {
       fs.appendFileSync(filePath, `${linesToAppend.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
       try {
         fs.chmodSync(filePath, 0o600);
+        const st = fs.statSync(filePath);
+        cached.records.push(...newRecords);
+        this.webTurnsCache = {
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          records: cached.records,
+          seenKeys,
+        };
       } catch {
-        // ignore chmod on unsupported fs
+        this.webTurnsCache = undefined;
       }
     }
 
     return results;
   }
 
-  private readDirectWebTurns(): StoredWebTurnRecord[] {
+  private sanitizeOversizedStoredContent(raw: string): { cleaned: string; modified: boolean } {
+    let text = raw;
+    let modified = false;
+    let idx = text.indexOf(";base64,");
+    if (idx >= 0) {
+      const parts: string[] = [];
+      let cursor = 0;
+      while (idx >= 0) {
+        const dataStart = text.lastIndexOf("data:", idx);
+        if (dataStart < cursor || idx - dataStart > 80) {
+          parts.push(text.slice(cursor, idx + 8));
+          cursor = idx + 8;
+          idx = text.indexOf(";base64,", cursor);
+          continue;
+        }
+        modified = true;
+        parts.push(text.slice(cursor, dataStart), "[inline-media-omitted]");
+        let end = idx + 8;
+        while (end < text.length) {
+          const c = text.charCodeAt(end);
+          const isB64 =
+            (c >= 65 && c <= 90) ||
+            (c >= 97 && c <= 122) ||
+            (c >= 48 && c <= 57) ||
+            c === 43 ||
+            c === 47 ||
+            c === 61 ||
+            c === 10 ||
+            c === 13;
+          if (!isB64) break;
+          end++;
+        }
+        cursor = end;
+        idx = text.indexOf(";base64,", cursor);
+      }
+      parts.push(text.slice(cursor));
+      text = parts.join("");
+    }
+    if (text.length > 18_000) {
+      modified = true;
+      text = `${text.slice(0, 16_000)}\n…[truncated ${text.length - 16_000} chars]`;
+    }
+    return { cleaned: text, modified };
+  }
+
+  private loadWebTurnsCache(): {
+    size: number;
+    mtimeMs: number;
+    records: StoredWebTurnRecord[];
+    seenKeys: Set<string>;
+  } {
     const filePath = this.getWebTurnsFilePath();
-    if (!fs.existsSync(filePath)) return [];
-    const out: StoredWebTurnRecord[] = [];
+    if (!fs.existsSync(filePath)) {
+      const empty = { size: 0, mtimeMs: 0, records: [] as StoredWebTurnRecord[], seenKeys: new Set<string>() };
+      this.webTurnsCache = empty;
+      return empty;
+    }
     try {
-      for (const line of fs.readFileSync(filePath, "utf8").split("\n")) {
+      let st = fs.statSync(filePath);
+      if (this.webTurnsCache && this.webTurnsCache.size === st.size && this.webTurnsCache.mtimeMs === st.mtimeMs) {
+        return this.webTurnsCache;
+      }
+      const out: StoredWebTurnRecord[] = [];
+      const seenKeys = new Set<string>();
+      let needsCompaction = false;
+
+      const parseOneLine = (line: string) => {
         const trimmed = line.trim();
-        if (!trimmed) continue;
+        if (!trimmed) return;
         try {
           const rec = JSON.parse(trimmed) as Partial<StoredWebTurnRecord>;
           if (
@@ -613,20 +696,28 @@ export class ChatTranscriptRecallService {
             typeof rec.createdAtMs === "number"
           ) {
             const channel = typeof rec.channel === "string" ? rec.channel : "web_ui";
-            const redacted = redactTranscriptSecrets(rec.content);
+            const { cleaned, modified } = this.sanitizeOversizedStoredContent(rec.content);
+            if (modified) needsCompaction = true;
+            const content = channel === "gemini_app" ? cleaned : redactTranscriptSecrets(cleaned);
             const episodeId =
               typeof rec.episodeId === "string" && rec.episodeId.trim()
                 ? rec.episodeId.trim()
                 : buildEpisodeAnchorId({
                     channel,
                     createdAtMs: rec.createdAtMs,
-                    content: redacted,
+                    content,
                   });
+            const memKey = `${channel}:${episodeId}:${rec.role}`;
+            if (channel === "gemini_app" && seenKeys.has(memKey)) {
+              needsCompaction = true;
+              return;
+            }
+            seenKeys.add(memKey);
             out.push({
               channel,
               peerId: typeof rec.peerId === "string" ? rec.peerId : "owner",
               role: rec.role,
-              content: redacted,
+              content,
               createdAtMs: rec.createdAtMs,
               episodeId,
             });
@@ -634,11 +725,61 @@ export class ChatTranscriptRecallService {
         } catch {
           // skip malformed line
         }
+      };
+
+      if (st.size <= 8 * 1024 * 1024) {
+        for (const line of fs.readFileSync(filePath, "utf8").split("\n")) {
+          parseOneLine(line);
+        }
+      } else {
+        // Stream in 4 MB chunks so even >512 MB bloated JSONL files never hit V8 string limit
+        const fd = fs.openSync(filePath, "r");
+        try {
+          const buf = Buffer.allocUnsafe(4 * 1024 * 1024);
+          let carry = "";
+          let pos = 0;
+          while (pos < st.size) {
+            const n = fs.readSync(fd, buf, 0, buf.length, pos);
+            if (n <= 0) break;
+            pos += n;
+            const chunkStr = carry + buf.subarray(0, n).toString("utf8");
+            const lines = chunkStr.split("\n");
+            carry = lines.pop() ?? "";
+            for (const l of lines) parseOneLine(l);
+          }
+          if (carry) parseOneLine(carry);
+        } finally {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // ignore
+          }
+        }
       }
+
+      if (needsCompaction) {
+        try {
+          const tmpPath = `${filePath}.${process.pid}.compact.tmp`;
+          const compacted = out.length > 0 ? `${out.map((r) => JSON.stringify(r)).join("\n")}\n` : "";
+          fs.writeFileSync(tmpPath, compacted, { encoding: "utf8", mode: 0o600 });
+          fs.renameSync(tmpPath, filePath);
+          fs.chmodSync(filePath, 0o600);
+          st = fs.statSync(filePath);
+        } catch {
+          // ignore compaction write errors
+        }
+      }
+
+      const next = { size: st.size, mtimeMs: st.mtimeMs, records: out, seenKeys };
+      this.webTurnsCache = next;
+      return next;
     } catch {
-      return [];
+      return { size: 0, mtimeMs: 0, records: [], seenKeys: new Set<string>() };
     }
-    return out;
+  }
+
+  private readDirectWebTurns(): StoredWebTurnRecord[] {
+    return this.loadWebTurnsCache().records;
   }
 
   hydrateRecentPeerHistory(input: HydrateRecentPeerHistoryInput): HydratedPeerTurn[] {

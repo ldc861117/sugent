@@ -6,7 +6,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { App } from "../src/app.js";
 import { parseImportGeminiCliArgs, runImportGeminiCli } from "../src/cli/import-gemini-takeout.js";
 import { loadConfig } from "../src/config.js";
-import { buildStoredZipBuffer, parseGeminiTakeoutHtml } from "../src/sugent/gemini-takeout-importer.js";
+import {
+  buildStoredZipBuffer,
+  parseGeminiTakeoutHtml,
+  stripHtmlPreservingStructure,
+} from "../src/sugent/gemini-takeout-importer.js";
 import { startWebServer } from "../src/web/server.js";
 
 const HTTP_PROTO = ["http", "://"].join("");
@@ -673,5 +677,58 @@ describe("Wave P8: Gemini App (@Sugent Connected MCP + OAuth 2.1 PKCE) & Takeout
     const cliOut = runImportGeminiCli(cliOpts);
     expect(cliOut.exitCode).toBe(0);
     expect(JSON.parse(cliOut.output).importedExchanges).toBe(1);
+  });
+
+  it("handles pathological unclosed-< HTML and inline base64 in linear O(N) time and runs HTTP import off the main thread", async () => {
+    const t0 = Date.now();
+    const pathological = `${"<x ".repeat(80_000)}<img src="data:image/png;base64,${"A".repeat(200_000)}" /><p>线性扫描保留正文</p>`;
+    const cleaned = stripHtmlPreservingStructure(pathological);
+    const elapsedMs = Date.now() - t0;
+    expect(elapsedMs).toBeLessThan(250);
+    expect(cleaned).toContain("线性扫描保留正文");
+    expect(cleaned).not.toContain("AAAA");
+
+    const { web } = await createTestAppWithWeb();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-takeout-worker-"));
+    cleanups.push(async () => {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    const bulkItems = Array.from({ length: 120 }, (_, idx) => ({
+      header: "Gemini Apps",
+      title: `Prompted 请设计第 ${idx} 号边缘节点与多模型网关容灾架构`,
+      titleUrl: `https://gemini.google.com/app/c/worker_conv_${idx}`,
+      time: new Date(Date.UTC(2026, 10, 20, 0, idx, 0)).toISOString(),
+      safeHtmlItem: [{ html: `<p>节点 ${idx} 采用无状态幂等重连：<code>if (retry &lt; 3)</code> ${"<vec ".repeat(200)}。</p>` }],
+    }));
+    const zipPath = path.join(tmpDir, "bulk-worker.zip");
+    fs.writeFileSync(
+      zipPath,
+      buildStoredZipBuffer([
+        {
+          path: "Takeout/My Activity/Gemini Apps/MyActivity.json",
+          content: JSON.stringify(bulkItems),
+        },
+      ]),
+    );
+
+    const [importHttpRes, concurrentDiscoveryRes] = await Promise.all([
+      web.inject("/amb/api/steward/gemini-takeout/import", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sourcePath: zipPath }),
+      }),
+      web.inject("/.well-known/oauth-authorization-server", {
+        method: "GET",
+        headers: { "x-amb-token": "" },
+      }),
+    ]);
+
+    expect(concurrentDiscoveryRes.status).toBe(200);
+    expect(importHttpRes.status).toBe(200);
+    const body = JSON.parse(importHttpRes.text) as { ok: boolean; importedExchanges: number; salientAtlasNodesCreated: number };
+    expect(body.ok).toBe(true);
+    expect(body.importedExchanges).toBe(120);
+    expect(body.salientAtlasNodesCreated).toBe(120);
   });
 });

@@ -162,9 +162,9 @@
 2. **Google Connected Apps Platform 传输与 OAuth 2.1 避坑**：
    - 上游 `src/web/server.ts` 的 `api()` 默认拦截所有非 `application/json` 的 `POST` 返回 `415`，且全站 `authorized()` 未带 `amb_token` 时直接返回无 `WWW-Authenticate` 头的 `401 text/plain`（会导致 Gemini App 报 `This MCP server uses an authentication method that Gemini doesn't support`）。必须在顶层路由独立放行 RFC 9728/8414/OIDC 全路径发现别名（`/.well-known/oauth-protected-resource*`、`/.well-known/oauth-authorization-server*`、`/.well-known/openid-configuration*`、`/mcp/gemini/.well-known/*`），对未认证 `/mcp/gemini` 返回带 `WWW-Authenticate: Bearer ... resource_metadata="..."` 的 `401 JSON`，对无状态 Streamable HTTP 的 `GET /mcp/gemini` 返回 `405`（`Allow: POST, DELETE, OPTIONS`）、对 `notifications/*` 返回 `202 Accepted`。
    - **DCR 机密客户端默认与非轮转 `refresh_token`**：按 RFC 7591 §2，`POST /oauth/register` 未传 `token_endpoint_auth_method` 时必须默认签发 `client_secret`（机密客户端），同时在手动 `Advanced settings` 模式下允许以 `Client ID: sugent-gemini-connected-app` + 主理人 `AMB_UI_TOKEN` 作为 `Client secret` 鉴权；此外 Google Gemini Connected Apps 后端不轮转存储 `refresh_token`，每次 `grant_type=refresh_token` 换发新 `access_token` 时必须原样返回同一 `refresh_token` 并顺延滑窗有效期（磁盘仍仅存 SHA-256），否则第二次刷新会触发自动断连。
-3. **Google Takeout 导出双重陷阱与大包 `O(N)` 零内存膨胀导入**：
+3. **Google Takeout 导出双重陷阱与大包 `O(N)` 线性清洗 + Worker 子线程无阻塞导入**：
    - Takeout 产品列表勾选 `Gemini` 只会导出自定义 `Gems` 配置，真实对话必须在 `My Activity` 子项勾选 `Gemini Apps`，且 `MyActivity.json` 同一文件内会混杂 `details` 数组（Variant A）与序列化 `userInteractions`（Variant B）单轮事件；导入器通过识别 `TAKEOUT_GEMS_ONLY_WRONG_SELECTION` 防呆、按 `titleUrl` (`/app/c/<id>`) 时间升序重组多轮会话，并将琐碎寒暄留在 `ChatTranscriptRecallService` (`channel: "gemini_app"`) 而仅将高显著性对话以 `S1` (`llm_inferred`) 写入 `StereoscopicAtlas`。
-   - 真实用户的 Takeout `-001.zip` 常包含数 GB 生成图片附件与数千轮历史对话：若整包 `readFileSync` 入内存并逐轮重扫 JSONL 去重（`O(N^2)`），会在 `1536m` 容器内触发健康检查超时或 OOM 重启。改为通过 `readZipActivityEntriesFromFile`（`fs.readSync` `pread` 末尾 Central Directory + ZIP64 定位，仅解压 `MyActivity.*` 跳过全部二进制媒体）配合 `recordDirectStewardTurnsBatch` 单次扫描追加与单事务 `atlas.applyDelta`，使数千轮历史在亚秒级落库。
+   - **防 OOM、防 ReDoS、超大 JSONL 自愈压缩与主事件循环零阻塞**：真实 Takeout `-001.zip` 常含数 GB 媒体、内联 `data:...;base64` 图片及大量未闭合 `<` 代码块（传统 `/<[^>]+>/g` 正则在未闭合 `<` 上会退化为 $O(N^2)$ 卡死单线程 Web 服务，且未裁剪内联 base64 会撑爆 `steward-web-turns.jsonl` 拖慢后续每次对话召回）。通过五层防线彻底根治：① `readZipActivityEntriesFromFile` 基于 `pread` 仅读取末尾目录索引解压 `MyActivity.*`；② `stripHtmlPreservingStructure` 改为严格单遍线性状态机扫描并线性剥离内联 base64；③ `ChatTranscriptRecallService` 增加 `size + mtimeMs` 内存缓存、跳过 `gemini_app` 无效 SQLite 查重，并对 `> 8 MB` 历史 `steward-web-turns.jsonl` 按 `4 MB` 分块流式自愈剥离 base64 重写落盘；④ `StereoscopicAtlas.validateDelta` 对新建节点短路跳过已存节点重扫；⑤ `importGeminiTakeoutArchiveAsync` 将解析放入带 `45s` 超时强杀熔断的 `worker_threads` 子线程，主线程按分片 `setImmediate` 让出事件循环落库，确保导入期间聊天网页毫秒级秒开。
 
 ## 2026-11-29 Wave P9 审计与规划：高主动工作占比（`>50%`）× 注意力守恒 × 能力前置自检
 
@@ -184,5 +184,3 @@
    - `e2ee-sync.ts` `mergeAtlasNodeRecords` 对 `principalAcl` 取 LWW 胜者存在多端提权风险（须改最小权限交集）且 `inferPlaneFromLegacyId` 漏判 `guard:` 致认知阶漂移；
    - `self-evolution.ts` `assessSelfEditPath` 源码态未将 `cognitive-membrane.ts`、`security-envelope.ts`、`concierge-guardrails.ts`、`stereoscopic-atlas.ts`、`e2ee-sync.ts`、`executive-arbiter.ts` 纳入 `APPROVAL_REQUIRED_PATHS`；
    - `concierge-dispatcher.ts` 撤回窗与 `StewardLlmAgent` 二次确认驻留易失内存（须落盘 SQLite）；同时 `eval:memory` 须补齐 Suite E 真实入模对抗、Suite F 真 ≥384d 向量及 L3 ≥40 例跨领域校准样本。
-
-

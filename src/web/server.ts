@@ -1041,10 +1041,12 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         return send(
           res,
           200,
-          app.stewardService.importGeminiTakeout({
+          await app.stewardService.importGeminiTakeoutAsync({
             sourcePath,
             ...(typeof b.dryRun === "boolean" ? { dryRun: b.dryRun } : {}),
             ...(typeof b.maxConversations === "number" ? { maxConversations: b.maxConversations } : {}),
+            ...(typeof b.maxAtlasNodes === "number" ? { maxAtlasNodes: b.maxAtlasNodes } : {}),
+            ...(typeof b.workerTimeoutMs === "number" ? { workerTimeoutMs: b.workerTimeoutMs } : {}),
           }),
         );
       }

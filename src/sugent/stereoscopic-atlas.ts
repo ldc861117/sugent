@@ -1184,7 +1184,7 @@ export class StereoscopicAtlas {
     }
     for (const input of delta.nodes ?? []) {
       const merged = projectedNodes.get(input.id.trim())!;
-      if (merged.stratum !== "raw_episodic") continue;
+      if (merged.stratum !== "raw_episodic" || !this.nodes.has(merged.id)) continue;
       for (const edge of this.edges.values()) {
         if (edge.supersededAt || (edge.from !== merged.id && edge.to !== merged.id)) continue;
         const fromN = projectedNodes.get(edge.from);

@@ -128,7 +128,11 @@ import {
 } from "./steward-llm-agent.js";
 import { SugentStewardMcpServer } from "./steward-mcp.js";
 import { GeminiConnectedMcpServer, GeminiConnectedOAuthBroker } from "./gemini-connected-mcp.js";
-import { importGeminiTakeoutArchive, type ImportGeminiTakeoutResult } from "./gemini-takeout-importer.js";
+import {
+  importGeminiTakeoutArchive,
+  importGeminiTakeoutArchiveAsync,
+  type ImportGeminiTakeoutResult,
+} from "./gemini-takeout-importer.js";
 import { CapabilityAwarenessEngine, type CapabilityAwarenessSnapshot } from "./capability-awareness.js";
 import { AuthorizedFileReader, type AuthorizedFileMatch, type AuthorizedProjectRoot, type ReadAuthorizedFileResult } from "./authorized-file-reader.js";
 import {
@@ -1018,10 +1022,13 @@ export class SugentStewardHostService {
     this.syncDuoMembraneToAtlas();
   }
 
+  private takeoutImportChain: Promise<unknown> = Promise.resolve();
+
   importGeminiTakeout(input: {
     sourcePath: string;
     dryRun?: boolean;
     maxConversations?: number;
+    maxAtlasNodes?: number;
   }): ImportGeminiTakeoutResult {
     return importGeminiTakeoutArchive({
       sourcePath: input.sourcePath,
@@ -1030,8 +1037,33 @@ export class SugentStewardHostService {
       chatRecall: this.chatRecall,
       ...(input.dryRun !== undefined ? { dryRun: input.dryRun } : {}),
       ...(input.maxConversations !== undefined ? { maxConversations: input.maxConversations } : {}),
+      ...(input.maxAtlasNodes !== undefined ? { maxAtlasNodes: input.maxAtlasNodes } : {}),
       nowIso: this.nowIsoFn,
     });
+  }
+
+  importGeminiTakeoutAsync(input: {
+    sourcePath: string;
+    dryRun?: boolean;
+    maxConversations?: number;
+    maxAtlasNodes?: number;
+    workerTimeoutMs?: number;
+  }): Promise<ImportGeminiTakeoutResult> {
+    const run = () =>
+      importGeminiTakeoutArchiveAsync({
+        sourcePath: input.sourcePath,
+        dataDir: this.opts.dataDir,
+        atlas: this.atlas,
+        chatRecall: this.chatRecall,
+        ...(input.dryRun !== undefined ? { dryRun: input.dryRun } : {}),
+        ...(input.maxConversations !== undefined ? { maxConversations: input.maxConversations } : {}),
+        ...(input.maxAtlasNodes !== undefined ? { maxAtlasNodes: input.maxAtlasNodes } : {}),
+        ...(input.workerTimeoutMs !== undefined ? { workerTimeoutMs: input.workerTimeoutMs } : {}),
+        nowIso: this.nowIsoFn,
+      });
+    const next = this.takeoutImportChain.then(run, run);
+    this.takeoutImportChain = next.catch(() => undefined);
+    return next;
   }
 
   dispose(): void {
