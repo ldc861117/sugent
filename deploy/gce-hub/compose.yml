@@ -28,6 +28,7 @@ services:
       SUGENT_NODE_ID: ${SUGENT_NODE_ID:-gce-hub}
       SUGENT_STEWARD_HUB_NODE: ${SUGENT_STEWARD_HUB_NODE:-gce-hub}
       SUGENT_WEIXIN_OWNER_NODE: ${SUGENT_WEIXIN_OWNER_NODE:-gce-hub}
+      SUGENT_REMOTE_AGENT_ONLY: ${SUGENT_REMOTE_AGENT_ONLY:-1}
     volumes:
       - sugent-data:/data
     healthcheck:

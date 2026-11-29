@@ -2295,7 +2295,51 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
   assert.equal(retryCalls, 3);
 }
 
+// 38. P7.4 云端直发发射器、remoteOnly 保护与回执可观测 (Cloud-Direct Remote Launcher)
+{
+  const { buildSafeAgyCliArgv } = await import("../dist/src/sugent/index.js");
+  const s38Dir = fs.mkdtempSync(path.join(os.tmpdir(), "verify-sugent-s38-"));
+  try {
+    const dispRemoteOnly = new AntigravityDispatcher({ remoteOnly: true, sidecarsDir: path.join(s38Dir, "sidecars"), remoteLauncherAvailable: false });
+    const blockedLocal = await dispRemoteOnly.startNewSession({ prompt: "local disallowed", workspacePath: s38Dir, remoteAgent: false });
+    assert.equal(blockedLocal.ok, false);
+    assert.equal(blockedLocal.errorCode, "REMOTE_ONLY_ENFORCED");
+    assert.equal(dispRemoteOnly.hasRemoteLauncherAvailable(), false);
+
+    const argvStream = buildSafeAgyCliArgv({ prompt: "stream remote", remoteAgent: true, mode: "accept-edits", outputFormat: "stream-json" });
+    assert.deepEqual(argvStream, ["--remote-agent", "--mode", "accept-edits", "-p", "stream remote", "--output-format", "stream-json"]);
+
+    const svc38 = new SugentStewardHostService({
+      dataDir: s38Dir,
+      homeDir: s38Dir,
+      nodeId: "gce-hub",
+      knowledgeGraph: new SugentKnowledgeGraph(path.join(s38Dir, "kg")),
+      localBudgets: new LocalBudgetLedger(s38Dir),
+      nowIso: () => "2026-11-29T12:30:00+08:00",
+      agyRunner: {
+        async runAgySession() {
+          return { ok: true, exitCode: 0, launchedAsync: true, conversationId: "77777777-8888-4999-8aaa-bbbbbbbbbbbb", stdout: "", stderr: "" };
+        },
+      },
+    });
+    svc38.ingestEdgeNodePulse({
+      nodeId: "local-mac",
+      atIso: "2026-11-29T12:29:50+08:00",
+      projects: [{ projectKey: "repo:org/sugent", displayName: "sugent", domain: "ai_products", tier: 2, gitSync: { branch: "main", dirtyCount: 0, aheadCount: 0, behindCount: 0, needsAttention: false } }],
+    });
+    const d38 = await svc38.executeDshStewardFleetOp({ op: "dispatch_coding", isGroup: false, args: { projectQuery: "sugent", title: "验证云端直发", prompt: "出门了帮我云端跑" } });
+    assert.equal(d38.ok, true);
+    assert.equal(d38.command.targetNodeId, "cloud-hub");
+    const ov38 = await svc38.executeDshStewardFleetOp({ op: "overview", isGroup: false, args: {} });
+    assert.equal(ov38.remoteLauncherReady, true);
+    assert.equal(ov38.recentCommands[0].status, "accepted");
+    svc38.dispose();
+  } finally {
+    fs.rmSync(s38Dir, { recursive: true, force: true });
+  }
+}
+
 console.log(
-  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双轨隐式自省与睡眠重整、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱)",
+  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双轨隐式自省与睡眠重整、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测)",
 );
 

@@ -266,6 +266,9 @@ export interface SugentStewardHostServiceOptions {
   syncBotMemoryEntry?: (text: string, topic?: string) => void;
   listBotIds?: () => string[];
   demoteProactiveRule?: (ruleId: string) => void;
+  notifyOwner?: (text: string, opts?: { urgency?: "normal" | "high" | "urgent"; title?: string }) => Promise<boolean> | boolean | void;
+  remoteOnlyDispatcher?: boolean;
+  remoteLauncherAvailable?: boolean;
 }
 
 export interface RecentDropRecord {
@@ -624,6 +627,8 @@ export class SugentStewardHostService {
       getGatewayConfig: opts.getGatewayConfig,
       suspendedStore: this.suspendedStore,
     });
+    const remoteOnlyDispatcher =
+      opts.remoteOnlyDispatcher ?? (nodeId === "gce-hub" || process.env.SUGENT_REMOTE_AGENT_ONLY === "1");
     this.dispatcher = new AntigravityDispatcher({
       runner: opts.agentApiRunner,
       ...(opts.agyRunner ? { agyRunner: opts.agyRunner } : {}),
@@ -632,6 +637,8 @@ export class SugentStewardHostService {
         : {}),
       causalLedger: this.causalLedger,
       sidecarsDir: opts.sidecarsDir ?? path.join(homeDir, ".gemini", "config", "sidecars"),
+      ...(remoteOnlyDispatcher ? { remoteOnly: true } : {}),
+      ...(typeof opts.remoteLauncherAvailable === "boolean" ? { remoteLauncherAvailable: opts.remoteLauncherAvailable } : {}),
       nowIso: this.nowIsoFn,
     });
     this.mcpServer = new SugentStewardMcpServer({
@@ -2772,7 +2779,7 @@ export class SugentStewardHostService {
     atIso?: string;
   }) {
     const nowIso = input.atIso ?? this.nowIsoFn();
-    const isRemote = /^(?:remote|cloud)/i.test(input.nodeId);
+    const isRemote = /(?:remote|cloud)/i.test(input.nodeId);
     const graceMs = input.unviewedGraceMs ?? (isRemote ? 0 : 60_000);
     const lastMs = Date.parse(nowIso) || Date.now();
     const ambient = this.processAmbientSessionsAndNotify(
@@ -2829,6 +2836,25 @@ export class SugentStewardHostService {
     return Array.from(matched.values());
   }
 
+  private summarizeRecentEdgeCommands(limit = 15) {
+    return this.edgeHub.listCommands({ limit }).map((c) => ({
+      id: c.id,
+      targetNodeId: c.targetNodeId,
+      action: c.action,
+      title: c.title,
+      ...(c.projectKey ? { projectKey: c.projectKey } : {}),
+      ...(c.delegationMode ? { delegationMode: c.delegationMode } : {}),
+      ...(c.executionTarget ? { executionTarget: c.executionTarget } : {}),
+      ...(c.remoteProject ? { remoteProject: c.remoteProject } : {}),
+      status: c.status,
+      ...(c.summary ? { summary: c.summary.slice(0, 240) } : {}),
+      ...(c.conversationId ? { conversationId: c.conversationId } : {}),
+      createdAtIso: c.createdAtIso,
+      ...(c.updatedAtIso ? { updatedAtIso: c.updatedAtIso } : {}),
+      ...(c.ackedAtIso ? { ackedAtIso: c.ackedAtIso } : {}),
+    }));
+  }
+
   dispatchEdgeAntigravity(input: {
     targetNodeId?: string;
     mode?: "new" | "resume";
@@ -2878,8 +2904,11 @@ export class SugentStewardHostService {
       nowIso: this.nowIsoFn(),
       ...(input.cloudUnmountedProjectKeys ? { cloudUnmountedProjectKeys: input.cloudUnmountedProjectKeys } : {}),
     });
-    const targetNodeId =
-      input.targetNodeId?.trim() || primaryProj?.nodeId || primaryProj?.nodes?.[0] || nodes.find((n) => n.online)?.nodeId || "local-mac";
+    const remoteDirect =
+      envDecision.target === "antigravity_remote_sandbox" && this.dispatcher.hasRemoteLauncherAvailable();
+    const targetNodeId = remoteDirect
+      ? "cloud-hub"
+      : (input.targetNodeId?.trim() || primaryProj?.nodeId || primaryProj?.nodes?.[0] || nodes.find((n) => n.online)?.nodeId || "local-mac");
     const action = input.mode === "resume" && input.conversationId ? "dispatch_antigravity_resume" : "dispatch_antigravity_new";
     if (envDecision.target === "defer_until_local_online" || envDecision.target === "defer_dirty_local_protection") {
       return {
@@ -4026,7 +4055,9 @@ export class SugentStewardHostService {
       return {
         ok: true,
         opsConfigured: refreshed.configured,
+        remoteLauncherReady: this.dispatcher.hasRemoteLauncherAvailable(),
         edgeNodes: this.edgeHub.listNodes(),
+        recentCommands: this.summarizeRecentEdgeCommands(15),
         totalProjects: allProjects.length,
         matchedCount: list.length,
         gitSyncAlerts,
@@ -4060,7 +4091,7 @@ export class SugentStewardHostService {
       };
     }
     if (op === "director_synergy" && String(args.subAction ?? "status") === "status") {
-      return { ok: true, ...this.directorSynergy.getStatusSnapshot() };
+      return this.executeDirectorSynergyOp("status", args);
     }
     if (params.isObserveRule) {
       return { ok: false, errorCode: "OBSERVE_RULE_READ_ONLY", error: "只读观察规则禁止执行写操作" };
@@ -4122,26 +4153,91 @@ export class SugentStewardHostService {
 
   async dispatchDirectorCoding(input: Parameters<SugentStewardHostService["dispatchEdgeAntigravity"]>[0]) {
     const res = this.dispatchEdgeAntigravity(input);
-    if (
-      res.ok &&
-      res.envDecision?.target === "antigravity_remote_sandbox" &&
-      !res.nodes.some((n) => n.nodeId === res.command.targetNodeId && n.online)
-    ) {
+    if (!res.ok || res.envDecision?.target !== "antigravity_remote_sandbox") {
+      return res;
+    }
+    if (this.dispatcher.hasRemoteLauncherAvailable()) {
+      const cmdId = res.command.id;
       const remoteLaunch = await this.dispatcher.startNewSession({
         prompt: res.delegationPlan?.clientBriefPrompt ?? input.prompt,
         title: input.title,
         remoteAgent: true,
         ...(res.envDecision.remoteProject ? { remoteProject: res.envDecision.remoteProject } : {}),
         executionMode: res.delegationPlan?.agyMode ?? "accept-edits",
+        backgroundStream: true,
+        onBackgroundComplete: (bg) => {
+          this.edgeHub.ackCommand(cmdId, {
+            nodeId: "cloud-hub",
+            status: bg.ok ? "completed" : "failed",
+            summary: bg.summary,
+            ...(bg.conversationId ? { conversationId: bg.conversationId } : {}),
+          });
+          const stopOut = this.ingestDirectSessionStop({
+            nodeId: "antigravity-remote",
+            conversationId: bg.conversationId || cmdId,
+            projectKey: res.command.projectKey || "remote",
+            ...(res.command.workspaceHint ? { projectDisplayName: res.command.workspaceHint } : {}),
+            title: input.title,
+            stepCount: 1,
+            runState: bg.runState,
+            summary: bg.summary,
+            ...(bg.pendingQuestion ? { pendingQuestion: bg.pendingQuestion } : {}),
+            viewedInWindow: false,
+            unviewedGraceMs: 0,
+          });
+          if (stopOut.ownerDecisionNotifications.length > 0 && !this.getWorkbench("owner_private").quietHoursActive) {
+            for (const card of stopOut.ownerDecisionNotifications) {
+              void this.opts.notifyOwner?.(card, { urgency: "high", title: "云端研发需拍板" });
+            }
+          }
+        },
       });
-      return { ...res, remoteLaunch };
+      if (!remoteLaunch.ok) {
+        this.edgeHub.ackCommand(cmdId, {
+          nodeId: "cloud-hub",
+          status: "failed",
+          summary: remoteLaunch.message ?? remoteLaunch.errorCode ?? "remote_launch_failed",
+        });
+        return {
+          ...res,
+          ok: false,
+          message: `云端沙盒直发失败（指令号 ${cmdId}）：${remoteLaunch.message ?? remoteLaunch.errorCode ?? "unknown"}`,
+          remoteLaunch,
+        };
+      }
+      this.edgeHub.ackCommand(cmdId, {
+        nodeId: "cloud-hub",
+        status: remoteLaunch.launchedAsync ? "accepted" : "completed",
+        summary: remoteLaunch.launchedAsync
+          ? "已从云端中枢直连拉起 Antigravity Remote 沙盒，后台流式执行中"
+          : "已在 Antigravity Remote 云端沙盒执行完毕",
+        ...(remoteLaunch.conversationId ? { conversationId: remoteLaunch.conversationId } : {}),
+      });
+      return {
+        ...res,
+        message: `已从云端中枢直发「${res.command.title}」至 Antigravity Remote 云端沙盒（指令号 ${cmdId}${remoteLaunch.conversationId ? `，会话 ${remoteLaunch.conversationId.slice(0, 8)}` : ""}）。`,
+        remoteLaunch,
+      };
+    }
+    const targetOnline = res.nodes.some((n) => n.nodeId === res.command.targetNodeId && n.online);
+    if (!targetOnline) {
+      return {
+        ...res,
+        deferredPendingLauncher: true,
+        message: `当前云端中枢尚未挂载 agy 发射器且本机离线，任务已安全暂存队列（指令号 ${res.command.id}），待挂载云端发射器或节点上线后自动拉起。`,
+      };
     }
     return res;
   }
 
   async executeDirectorSynergyOp(subAction: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (subAction === "status") {
-      return { ok: true, ...this.directorSynergy.getStatusSnapshot() };
+      return {
+        ok: true,
+        remoteLauncherReady: this.dispatcher.hasRemoteLauncherAvailable(),
+        recentCommands: this.summarizeRecentEdgeCommands(15),
+        ...this.directorSynergy.getStatusSnapshot(),
+      };
     }
     if (subAction === "respond_pause") {
       const res = this.directorSynergy.respondToOwnerPause({

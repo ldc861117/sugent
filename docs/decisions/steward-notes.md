@@ -147,3 +147,10 @@
    - GCE 常驻机与 `airtoken` 共存且 SQLite 为单文件锁写，禁止为“零秒切换”强行起双份 `1.5 GB` 容器。改为在端侧 [chat-outbox.js](../../ui/lib/chat-outbox.js) 与 [edge-tentacle-hub.ts](../../src/sugent/edge-tentacle-hub.ts) 接入瞬态网关错误（`502/503/504`）退避重连：前端 `chat/stream`（被 Nginx 挡回时天然幂等）自动跨 **33 秒**重连，进度条切换为柔和重连提示，触手脉冲自带 **12 秒**退避重试，抹平 Watchtower 15–25 秒容器重启空窗。
 2. **草稿与待发箱本地落盘防丢**：
    - [chat.js](../../ui/screens/chat.js) 实时持久化 `sugent:chat-draft:<botId>` 与 `sugent:chat-outbox:<botId>`（上限 10 条 / 7 天 TTL），仅当后端历史或实时流确认落库后再清理；即使遇 `502` 后刷新页面，失败气泡与 `Retry` 按钮仍稳妥恢复，且点 `Retry` 复用同一 `outboxId` 不产生重复用户气泡。
+
+## 2026-11-29 · Wave P7.4 云端直发发射器、流式异步回执与派单可观测补丁
+
+1. **为什么之前仍会“绕一趟 Mac”并连环报错**：
+   - `edge-tentacle` 未传 `allowedWorkspaceRoots`，导致 `remoteAgent: true` 也被本机 `sidecars` 白名单误杀；同时 `agy -p` 同步阻塞 60s 上限、盲传 `--project` 别名失败以及 `steward_fleet` 缺失 `recentCommands` 字段共同造成“看似没回执”的盲区。
+2. **GCE `310 MB` 内存边界下的零常驻直发解法**：
+   - 官方 `--remote-agent` 必须经 `agy` CLI + OAuth 凭证发射；为避免压垮实盘机，容器内启用 `SUGENT_REMOTE_AGENT_ONLY=1`（`remoteOnly` 物理硬锁严禁 GCE 跑本地会话），仅在 [compose.remote-agy.yml](../../deploy/gce-hub/compose.remote-agy.yml) 只读挂载宿主机单文件 `agy` 与凭证目录（平时 `0 MB` 常驻内存），按需 `spawn(..., --output-format stream-json)` 异步握手并回传 `ecmd` 与微信拍板通知。

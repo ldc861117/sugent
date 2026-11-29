@@ -222,7 +222,42 @@ export async function runEdgeTentacleMain(
   const dispatcher = new AntigravityDispatcher({
     causalLedger: new CausalLedger(ledgerDir),
     sidecarsDir: path.join(homeDir, ".gemini", "config", "sidecars"),
+    allowedWorkspaceRoots: cfg.projectsDirs,
   });
+
+  const postRemoteSessionStop = async (cmd: EdgeQueuedCommand, bg: {
+    ok: boolean;
+    conversationId?: string;
+    runState: "idle_completed" | "paused_needs_decision" | "error_blocked";
+    summary: string;
+    pendingQuestion?: { question: string; options: string[] };
+  }) => {
+    try {
+      await fetch(`${cfg.hubUrl}/amb/api/steward/edge/session-stop`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${cfg.edgeToken}`,
+          "x-sugent-edge-token": cfg.edgeToken,
+        },
+        body: JSON.stringify({
+          nodeId: cfg.nodeId,
+          conversationId: bg.conversationId || cmd.id,
+          projectKey: cmd.projectKey || `local:${cfg.nodeId}:${cmd.workspaceHint || "remote"}`,
+          ...(cmd.workspaceHint ? { projectDisplayName: cmd.workspaceHint } : {}),
+          title: cmd.title,
+          stepCount: 1,
+          runState: bg.runState,
+          summary: bg.summary,
+          ...(bg.pendingQuestion ? { pendingQuestion: bg.pendingQuestion } : {}),
+          viewedInWindow: false,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      /* ignore transient network error from background callback */
+    }
+  };
 
   let lastHealthy: boolean | null = null;
   const runner = deps.createRunner
@@ -255,13 +290,17 @@ export async function runEdgeTentacleMain(
               conversationId: cmd.conversationId,
               content: prompt,
               title: cmd.title,
-              ...(isRemote ? { remoteAgent: true } : {}),
+              ...(isRemote ? { remoteAgent: true, backgroundStream: true, onBackgroundComplete: (bg) => postRemoteSessionStop(cmd, bg) } : {}),
               ...(cmd.remoteProject ? { remoteProject: cmd.remoteProject } : {}),
               ...(executionMode ? { executionMode } : {}),
             });
             return {
               ok: res.ok,
-              summary: res.ok ? `已唤醒会话 ${cmd.conversationId.slice(0, 8)}` : (res.message ?? res.errorCode ?? "resume_failed"),
+              summary: res.ok
+                ? res.launchedAsync
+                  ? `已在云端沙盒续传会话 ${res.conversationId ?? cmd.conversationId}`
+                  : `已唤醒会话 ${cmd.conversationId.slice(0, 8)}`
+                : (res.message ?? res.errorCode ?? "resume_failed"),
               conversationId: res.conversationId ?? cmd.conversationId,
             };
           }
@@ -275,12 +314,16 @@ export async function runEdgeTentacleMain(
             ...(ws ? { workspacePath: ws } : {}),
             ...(additionalWorkspacePaths.length > 0 ? { additionalWorkspacePaths } : {}),
             ...(executionMode ? { executionMode } : {}),
-            ...(isRemote ? { remoteAgent: true } : {}),
+            ...(isRemote ? { remoteAgent: true, backgroundStream: true, onBackgroundComplete: (bg) => postRemoteSessionStop(cmd, bg) } : {}),
             ...(cmd.remoteProject ? { remoteProject: cmd.remoteProject } : {}),
           });
           return {
             ok: res.ok,
-            summary: res.ok ? `已在 ${isRemote ? "Antigravity Remote" : cfg.nodeId} 启动新会话` : (res.message ?? res.errorCode ?? "start_failed"),
+            summary: res.ok
+              ? res.launchedAsync
+                ? `已在 Antigravity Remote 云端沙盒拉起异步执行`
+                : `已在 ${isRemote ? "Antigravity Remote" : cfg.nodeId} 启动新会话`
+              : (res.message ?? res.errorCode ?? "start_failed"),
             ...(res.conversationId ? { conversationId: res.conversationId } : {}),
           };
         },

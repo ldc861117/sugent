@@ -1,0 +1,12 @@
+# 零常驻内存 `agy --remote-agent` 云端直发叠加配置
+# 严禁在 GCE 本地执行代码（仅挂载单文件二进制与凭证目录，平时 0 MB 常驻内存）
+
+services:
+  sugent-hub:
+    environment:
+      SUGENT_AGY_BIN: /usr/local/bin/agy
+      SUGENT_REMOTE_AGENT_ONLY: "1"
+      HOME: /home/node
+    volumes:
+      - ${SUGENT_HOST_AGY_BIN:-/usr/local/bin/agy}:/usr/local/bin/agy:ro
+      - ${SUGENT_HOST_GEMINI_CLI_DIR:-${HOME}/.gemini/antigravity-cli}:/home/node/.gemini/antigravity-cli

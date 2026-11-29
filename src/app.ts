@@ -396,6 +396,7 @@ export class App {
         this.agent?.rememberFromSteward(botId, text, topic);
       },
       listBotIds: () => this.store.listBots().map((b) => b.id),
+      notifyOwner: (text, o) => this.pushToOwner(text, o),
       demoteProactiveRule: (ruleId) => {
         const rule = this.store.getRule(ruleId);
         if (rule && rule.mode === "act") {

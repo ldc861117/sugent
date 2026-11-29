@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -22,6 +22,17 @@ export interface AgentApiMetadataResult {
 
 export type AgyExecutionMode = "accept-edits" | "auto" | "plan";
 
+export interface AgyBackgroundCompleteResult {
+  ok: boolean;
+  exitCode: number;
+  conversationId?: string;
+  runState: "idle_completed" | "paused_needs_decision" | "error_blocked";
+  summary: string;
+  pendingQuestion?: { question: string; options: string[] };
+  stdout: string;
+  stderr: string;
+}
+
 export interface AgyCliRunParams {
   prompt: string;
   conversationId?: string;
@@ -31,6 +42,9 @@ export interface AgyCliRunParams {
   model?: string;
   cwd?: string;
   addDirs?: readonly string[];
+  outputFormat?: "json" | "stream-json";
+  backgroundStream?: boolean;
+  onBackgroundComplete?: (res: AgyBackgroundCompleteResult) => void | Promise<void>;
 }
 
 export interface AgyCliRunner {
@@ -38,6 +52,7 @@ export interface AgyCliRunner {
     ok: boolean;
     exitCode: number;
     conversationId?: string;
+    launchedAsync?: boolean;
     stdout: string;
     stderr: string;
   }>;
@@ -164,23 +179,211 @@ export function buildSafeAgyCliArgv(params: AgyCliRunParams): string[] {
   if (params.model?.trim()) {
     args.push("--model", params.model.trim());
   }
-  args.push("-p", params.prompt, "--output-format", "json");
+  const fmt = params.outputFormat === "stream-json" ? "stream-json" : "json";
+  args.push("-p", params.prompt, "--output-format", fmt);
   return args;
 }
 
-export function createExecFileAgyCliRunner(binPath?: string): AgyCliRunner {
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const UNKNOWN_PROJECT_RE = /project.*(?:not found|unknown|invalid)|unknown project|no such project/i;
+const FATAL_AUTH_RE = /authentication required|not logged in|unauthorized|invalid.*token|login required/i;
+
+export function resolveDefaultAgyBinPath(homeDir = os.homedir(), env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = env.SUGENT_AGY_BIN?.trim();
+  if (fromEnv) return fromEnv;
+  const candidates = [
+    path.join(homeDir, ".gemini", "bin", "agy"),
+    "/usr/local/bin/agy",
+  ];
+  return candidates.find((p) => fs.existsSync(p)) ?? candidates[0]!;
+}
+
+function firstMeaningfulLine(text: string, maxChars = 180): string {
+  const lines = text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const picked = lines[lines.length - 1] ?? "";
+  return picked.length <= maxChars ? picked : `${picked.slice(0, maxChars - 1)}…`;
+}
+
+export function parseAgyStreamFinalOutcome(
+  stdout: string,
+  stderr: string,
+  exitCode: number,
+): AgyBackgroundCompleteResult {
+  const combined = `${stdout}\n${stderr}`;
+  const convMatch = UUID_RE.exec(combined);
+  const parsedLines: Array<Record<string, unknown>> = [];
+  for (const rawLine of stdout.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      parsedLines.push(obj);
+    } catch {
+      /* ignore non-json line */
+    }
+  }
+  let convId = convMatch?.[0];
+  let assistantText = "";
+  let pendingQuestion: { question: string; options: string[] } | undefined;
+  let explicitError = "";
+
+  for (const obj of parsedLines) {
+    const cid = obj.conversationId ?? obj.conversation_id ?? obj.session_id ?? obj.sessionId;
+    if (!convId && typeof cid === "string" && cid.trim()) convId = cid.trim();
+    if (typeof obj.result === "string" && obj.result.trim()) assistantText = obj.result.trim();
+    else if (typeof obj.text === "string" && obj.text.trim()) assistantText = obj.text.trim();
+    else if (typeof obj.message === "string" && obj.message.trim()) assistantText = obj.message.trim();
+    if (typeof obj.error === "string" && obj.error.trim()) explicitError = obj.error.trim();
+    const qObj = (obj.ask_question ?? obj.pendingQuestion ?? obj.question) as Record<string, unknown> | string | undefined;
+    if (qObj && typeof qObj === "object" && typeof qObj.question === "string") {
+      const opts = Array.isArray(qObj.options) ? qObj.options.map(String).filter(Boolean) : [];
+      pendingQuestion = { question: qObj.question.trim(), options: opts };
+    } else if (typeof obj.type === "string" && /ask_question|question/i.test(obj.type) && typeof qObj === "string") {
+      const opts = Array.isArray(obj.options) ? obj.options.map(String).filter(Boolean) : [];
+      pendingQuestion = { question: qObj.trim(), options: opts };
+    }
+  }
+
+  if (exitCode !== 0) {
+    const errDetail = explicitError || firstMeaningfulLine(stderr) || firstMeaningfulLine(stdout) || `agy exit ${exitCode}`;
+    return {
+      ok: false,
+      exitCode,
+      ...(convId ? { conversationId: convId } : {}),
+      runState: "error_blocked",
+      summary: errDetail,
+      stdout,
+      stderr,
+    };
+  }
+  if (pendingQuestion) {
+    return {
+      ok: true,
+      exitCode: 0,
+      ...(convId ? { conversationId: convId } : {}),
+      runState: "paused_needs_decision",
+      summary: pendingQuestion.question,
+      pendingQuestion,
+      stdout,
+      stderr,
+    };
+  }
+  const summary = assistantText || firstMeaningfulLine(stdout) || "Antigravity Remote 云端回合已完成";
+  return {
+    ok: true,
+    exitCode: 0,
+    ...(convId ? { conversationId: convId } : {}),
+    runState: "idle_completed",
+    summary: summary.slice(0, 280),
+    stdout,
+    stderr,
+  };
+}
+
+function runStreamingAgySession(
+  resolvedBin: string,
+  params: AgyCliRunParams,
+  handshakeTimeoutMs: number,
+  maxTurnTimeoutMs: number,
+): Promise<{ ok: boolean; exitCode: number; conversationId?: string; launchedAsync?: boolean; stdout: string; stderr: string }> {
+  const attempt = (callParams: AgyCliRunParams, allowProjectFallback: boolean) =>
+    new Promise<{ ok: boolean; exitCode: number; conversationId?: string; launchedAsync?: boolean; stdout: string; stderr: string }>((resolve) => {
+      const args = buildSafeAgyCliArgv({ ...callParams, outputFormat: "stream-json" });
+      const child = spawn(resolvedBin, args, {
+        ...(callParams.cwd ? { cwd: callParams.cwd } : {}),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      let convId: string | undefined;
+      let settled = false;
+      let settledAsync = false;
+      const finishHandshake = (asAsync: boolean, ok: boolean, exitCode: number) => {
+        if (settled) return;
+        settled = true;
+        settledAsync = asAsync;
+        clearTimeout(handshakeTimer);
+        resolve({
+          ok,
+          exitCode,
+          ...(asAsync ? { launchedAsync: true } : {}),
+          ...(convId ? { conversationId: convId } : {}),
+          stdout,
+          stderr,
+        });
+      };
+      const checkChunk = (chunk: string, fromStderr: boolean) => {
+        if (fromStderr) stderr += chunk;
+        else stdout += chunk;
+        if (!convId) {
+          const m = UUID_RE.exec(chunk);
+          if (m?.[0]) convId = m[0];
+        }
+        if (!settled && convId && !FATAL_AUTH_RE.test(stderr)) finishHandshake(true, true, 0);
+      };
+      child.stdout?.on("data", (d) => checkChunk(String(d), false));
+      child.stderr?.on("data", (d) => checkChunk(String(d), true));
+      const handshakeTimer = setTimeout(() => {
+        if (settled || FATAL_AUTH_RE.test(stderr)) return;
+        finishHandshake(true, true, 0);
+      }, handshakeTimeoutMs);
+      handshakeTimer.unref?.();
+      const maxTimer = setTimeout(() => {
+        try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      }, maxTurnTimeoutMs);
+      maxTimer.unref?.();
+      child.on("error", (err) => {
+        clearTimeout(handshakeTimer);
+        clearTimeout(maxTimer);
+        stderr = stderr || err.message;
+        if (!settled) return finishHandshake(false, false, 127);
+        void callParams.onBackgroundComplete?.(parseAgyStreamFinalOutcome(stdout, stderr, 127));
+      });
+      child.on("close", (code) => {
+        clearTimeout(handshakeTimer);
+        clearTimeout(maxTimer);
+        const exitCode = typeof code === "number" ? code : 1;
+        if (!settled) {
+          if (exitCode !== 0 && allowProjectFallback && callParams.remoteAgent && callParams.project && UNKNOWN_PROJECT_RE.test(`${stdout}\n${stderr}`)) {
+            void attempt({ ...callParams, project: undefined }, false).then(resolve);
+            return;
+          }
+          finishHandshake(false, exitCode === 0, exitCode);
+          return;
+        }
+        if (settledAsync) void callParams.onBackgroundComplete?.(parseAgyStreamFinalOutcome(stdout, stderr, exitCode));
+      });
+    });
+  return attempt(params, true);
+}
+
+export function createExecFileAgyCliRunner(
+  binPath?: string,
+  runnerOpts?: { handshakeTimeoutMs?: number; maxTurnTimeoutMs?: number },
+): AgyCliRunner {
   const defaultHostBin = path.join(os.homedir(), ".gemini", "bin", "agy");
-  const resolvedBin = binPath?.trim() ? binPath.trim() : defaultHostBin;
-  const isLiveHostDefault = path.resolve(resolvedBin) === path.resolve(defaultHostBin);
+  const resolvedBin = binPath?.trim() ? binPath.trim() : resolveDefaultAgyBinPath();
+  const isLiveHostDefault = !binPath?.trim() || path.resolve(resolvedBin) === path.resolve(defaultHostBin);
+  const handshakeMs = Math.max(50, runnerOpts?.handshakeTimeoutMs ?? 6_000);
+  const maxTurnMs = Math.max(5_000, runnerOpts?.maxTurnTimeoutMs ?? 45 * 60_000);
 
   return {
     async runAgySession(params: AgyCliRunParams) {
       if (isLiveHostDefault && isTestRuntimeEnv()) {
         return { ok: false, exitCode: 64, stdout: "", stderr: "blocked_in_test_env" };
       }
+      if (params.backgroundStream) {
+        return runStreamingAgySession(resolvedBin, params, handshakeMs, maxTurnMs);
+      }
       const args = buildSafeAgyCliArgv(params);
-      const res = await runExecFile(resolvedBin, args, 60_000, params.cwd);
-      const idMatch = res.stdout.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+      let res = await runExecFile(resolvedBin, args, 60_000, params.cwd);
+      if (res.exitCode !== 0 && params.remoteAgent && params.project && UNKNOWN_PROJECT_RE.test(`${res.stdout}\n${res.stderr}`)) {
+        res = await runExecFile(resolvedBin, buildSafeAgyCliArgv({ ...params, project: undefined }), 60_000, params.cwd);
+      }
+      const idMatch = res.stdout.match(UUID_RE);
       return {
         ok: res.exitCode === 0,
         exitCode: res.exitCode,
@@ -243,6 +446,8 @@ export interface AntigravityDispatcherOptions {
   allowedWorkspaceRoots?: string[];
   sidecarsDir?: string;
   maxHops?: number;
+  remoteOnly?: boolean;
+  remoteLauncherAvailable?: boolean;
   nowIso?: () => string;
 }
 
@@ -252,22 +457,42 @@ export interface DispatchOutcome {
   hopCount: number;
   maxHops: number;
   conversationId?: string;
+  launchedAsync?: boolean;
   executionTarget?: "local_antigravity" | "antigravity_remote_sandbox";
-  errorCode?: "HOP_CIRCUIT_BROKEN" | "SESSION_UNAVAILABLE" | "SUBAGENT_DISPATCH_FORBIDDEN" | "WORKSPACE_NOT_ALLOWED" | "AGENTAPI_FAILED";
+  errorCode?:
+    | "HOP_CIRCUIT_BROKEN"
+    | "SESSION_UNAVAILABLE"
+    | "SUBAGENT_DISPATCH_FORBIDDEN"
+    | "WORKSPACE_NOT_ALLOWED"
+    | "AGENTAPI_FAILED"
+    | "REMOTE_ONLY_ENFORCED";
   message?: string;
 }
 
 export class AntigravityDispatcher {
   private readonly runner: AgentApiRunner;
   private readonly agyRunner: AgyCliRunner;
+  private readonly resolvedAgyBinPath: string;
   private readonly maxHops: number;
   private readonly nowIsoFn: () => string;
 
   constructor(private readonly opts: AntigravityDispatcherOptions = {}) {
     this.runner = opts.runner ?? createExecFileAgentApiRunner(opts.binPath);
+    this.resolvedAgyBinPath = opts.agyBinPath?.trim() ? opts.agyBinPath.trim() : resolveDefaultAgyBinPath();
     this.agyRunner = opts.agyRunner ?? createExecFileAgyCliRunner(opts.agyBinPath);
     this.maxHops = opts.maxHops ?? DEFAULT_MAX_HOPS;
     this.nowIsoFn = opts.nowIso ?? (() => new Date().toISOString());
+  }
+
+  hasRemoteLauncherAvailable(): boolean {
+    if (typeof this.opts.remoteLauncherAvailable === "boolean") return this.opts.remoteLauncherAvailable;
+    if (this.opts.agyRunner) return true;
+    if (isTestRuntimeEnv()) return false;
+    try {
+      return fs.existsSync(this.resolvedAgyBinPath);
+    } catch {
+      return false;
+    }
   }
 
   private allowedRoots(): string[] {
@@ -343,12 +568,17 @@ export class AntigravityDispatcher {
     remoteAgent?: boolean;
     remoteProject?: string;
     executionMode?: AgyExecutionMode;
+    backgroundStream?: boolean;
+    onBackgroundComplete?: (res: AgyBackgroundCompleteResult) => void | Promise<void>;
   }): Promise<DispatchOutcome> {
     const roundId = `rnd-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
     const blocked = this.checkHopGate(roundId, `antigravity:conv:${input.conversationId}`, input.content, input);
     if (blocked) return blocked;
 
     const hopCount = input.parentTrigger ? (input.parentTrigger.hopCount ?? 0) + 1 : (input.hopCount ?? 0);
+    if (this.opts.remoteOnly && !input.remoteAgent) {
+      return { ok: false, roundId, hopCount, maxHops: this.maxHops, errorCode: "REMOTE_ONLY_ENFORCED", message: "当前节点启用云端只发保护（remoteOnly），禁止在本地执行编码会话。" };
+    }
     if (input.remoteAgent) {
       this.opts.causalLedger?.append({ roundId, kind: "worker_claimed", at: this.nowIsoFn(), workerId: input.conversationId, modelRole: "executor" });
       const res = await this.agyRunner.runAgySession({
@@ -357,12 +587,15 @@ export class AntigravityDispatcher {
         remoteAgent: true,
         ...(input.remoteProject ? { project: input.remoteProject } : {}),
         ...(input.executionMode ? { mode: input.executionMode } : {}),
+        ...(input.backgroundStream ? { backgroundStream: true } : {}),
+        ...(input.onBackgroundComplete ? { onBackgroundComplete: input.onBackgroundComplete } : {}),
       });
       if (!res.ok) {
-        return { ok: false, roundId, hopCount, maxHops: this.maxHops, conversationId: input.conversationId, executionTarget: "antigravity_remote_sandbox", errorCode: "AGENTAPI_FAILED", message: `agy --remote-agent 退出码 ${res.exitCode}` };
+        const detail = firstMeaningfulLine(res.stderr || res.stdout);
+        return { ok: false, roundId, hopCount, maxHops: this.maxHops, conversationId: input.conversationId, executionTarget: "antigravity_remote_sandbox", errorCode: "AGENTAPI_FAILED", message: `agy --remote-agent 退出码 ${res.exitCode}${detail ? `：${detail}` : ""}` };
       }
       this.opts.causalLedger?.append({ roundId, kind: "round_completed", at: this.nowIsoFn(), outcome: "done", summary: `已在云端沙盒续传会话 ${input.conversationId}` });
-      return { ok: true, roundId, hopCount, maxHops: this.maxHops, conversationId: res.conversationId ?? input.conversationId, executionTarget: "antigravity_remote_sandbox" };
+      return { ok: true, roundId, hopCount, maxHops: this.maxHops, conversationId: res.conversationId ?? input.conversationId, ...(res.launchedAsync ? { launchedAsync: true } : {}), executionTarget: "antigravity_remote_sandbox" };
     }
 
     const meta = await this.runner.getConversationMetadata(input.conversationId);
@@ -395,6 +628,8 @@ export class AntigravityDispatcher {
     executionMode?: AgyExecutionMode;
     remoteAgent?: boolean;
     remoteProject?: string;
+    backgroundStream?: boolean;
+    onBackgroundComplete?: (res: AgyBackgroundCompleteResult) => void | Promise<void>;
     hopCount?: number;
     parentTrigger?: PersonalTrigger;
   }): Promise<DispatchOutcome> {
@@ -403,13 +638,18 @@ export class AntigravityDispatcher {
     const blocked = this.checkHopGate(roundId, `antigravity:new:${input.workspacePath ?? input.remoteProject ?? "default"}`, input.prompt, input);
     if (blocked) return blocked;
 
-    if (input.workspacePath && !this.isWorkspaceAllowed(input.workspacePath)) {
+    if (this.opts.remoteOnly && !input.remoteAgent) {
+      return { ok: false, roundId, hopCount, maxHops: this.maxHops, errorCode: "REMOTE_ONLY_ENFORCED", message: "当前节点启用云端只发保护（remoteOnly），禁止在本地执行编码会话。" };
+    }
+    if (!input.remoteAgent && input.workspacePath && !this.isWorkspaceAllowed(input.workspacePath)) {
       return { ok: false, roundId, hopCount, maxHops: this.maxHops, errorCode: "WORKSPACE_NOT_ALLOWED", message: `目录 ${input.workspacePath} 不在允许的工作区白名单内。` };
     }
     const extraDirs = (input.additionalWorkspacePaths ?? []).map((p) => uriToFsPath(p));
-    for (const extra of extraDirs) {
-      if (!this.isWorkspaceAllowed(extra)) {
-        return { ok: false, roundId, hopCount, maxHops: this.maxHops, errorCode: "WORKSPACE_NOT_ALLOWED", message: `联合目录 ${extra} 不在允许的工作区白名单内。` };
+    if (!input.remoteAgent) {
+      for (const extra of extraDirs) {
+        if (!this.isWorkspaceAllowed(extra)) {
+          return { ok: false, roundId, hopCount, maxHops: this.maxHops, errorCode: "WORKSPACE_NOT_ALLOWED", message: `联合目录 ${extra} 不在允许的工作区白名单内。` };
+        }
       }
     }
     const resolvedWorkspace = input.workspacePath ? uriToFsPath(input.workspacePath) : undefined;
@@ -424,12 +664,15 @@ export class AntigravityDispatcher {
         ...(input.model ? { model: input.model } : {}),
         ...(resolvedWorkspace && !input.remoteAgent ? { cwd: resolvedWorkspace } : {}),
         ...(!input.remoteAgent && extraDirs.length > 0 ? { addDirs: extraDirs } : {}),
+        ...(input.backgroundStream ? { backgroundStream: true } : {}),
+        ...(input.onBackgroundComplete ? { onBackgroundComplete: input.onBackgroundComplete } : {}),
       });
       if (!res.ok) {
-        return { ok: false, roundId, hopCount, maxHops: this.maxHops, executionTarget: input.remoteAgent ? "antigravity_remote_sandbox" : "local_antigravity", errorCode: "AGENTAPI_FAILED", message: `agy 执行失败（退出码 ${res.exitCode}）` };
+        const detail = firstMeaningfulLine(res.stderr || res.stdout);
+        return { ok: false, roundId, hopCount, maxHops: this.maxHops, executionTarget: input.remoteAgent ? "antigravity_remote_sandbox" : "local_antigravity", errorCode: "AGENTAPI_FAILED", message: `agy 执行失败（退出码 ${res.exitCode}${detail ? `）：${detail}` : "）"}` };
       }
       this.opts.causalLedger?.append({ roundId, kind: "round_completed", at: this.nowIsoFn(), outcome: "done", summary: `已拉起 ${input.remoteAgent ? "Antigravity Remote" : "agy"} 会话 ${res.conversationId ?? ""}`.trim() });
-      return { ok: true, roundId, hopCount, maxHops: this.maxHops, executionTarget: input.remoteAgent ? "antigravity_remote_sandbox" : "local_antigravity", ...(res.conversationId ? { conversationId: res.conversationId } : {}) };
+      return { ok: true, roundId, hopCount, maxHops: this.maxHops, executionTarget: input.remoteAgent ? "antigravity_remote_sandbox" : "local_antigravity", ...(res.launchedAsync ? { launchedAsync: true } : {}), ...(res.conversationId ? { conversationId: res.conversationId } : {}) };
     }
     this.opts.causalLedger?.append({ roundId, kind: "worker_claimed", at: this.nowIsoFn(), workerId: "agentapi-new", modelRole: "executor" });
     const res = await this.runner.newConversation({
