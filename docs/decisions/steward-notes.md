@@ -140,3 +140,10 @@
    - `DirectorSynergyOrchestrator` 结合 `EpistemicDigestionLoop` 对已结晶纯工程细节自动代拍并留痕，一旦被主理人纠正立即 `falsified` 并锁定回 `ask_owner`；完工区分常规内部小改直发与核心底座/公开展示必审签批；结合行程语义/35 分钟待办/双人护窗提前将任务切入官方 **Antigravity Remote 云端沙盒**（`agy --remote-agent`，零占用 GCE 实盘主机内存），并保护离线未推送本地脏改动现场。
 3. **自发会话伴随感知与「仅需决策时沟通」（`P7.5`）**：
    - `scanLocalProjectsForEdge` 同步携带 `recentSessions`（含桌面 `viewedInWindow`、停顿提问与完工摘要）；`processAmbientProjectSessions` 严格遵守“正常完工静默入账 `ingestDomainWorkNode` 零打扰、窗口已看过不重推、停顿未看超 60 秒或远端 `edge/session-stop` 直报且需拍板时才推微信”，并在主人回 `1/2/3` 时直接将决策拍回主人原本手开的 Antigravity 会话。
+
+## 2026-11-29 · 滚动升级无感抗断与网页对话防丢待发箱
+
+1. **4 GB 单机 SQLite 约束下的「零断感升级」**：
+   - GCE 常驻机与 `airtoken` 共存且 SQLite 为单文件锁写，禁止为“零秒切换”强行起双份 `1.5 GB` 容器。改为在端侧 [chat-outbox.js](../../ui/lib/chat-outbox.js) 与 [edge-tentacle-hub.ts](../../src/sugent/edge-tentacle-hub.ts) 接入瞬态网关错误（`502/503/504`）退避重连：前端 `chat/stream`（被 Nginx 挡回时天然幂等）自动跨 **33 秒**重连，进度条切换为柔和重连提示，触手脉冲自带 **12 秒**退避重试，抹平 Watchtower 15–25 秒容器重启空窗。
+2. **草稿与待发箱本地落盘防丢**：
+   - [chat.js](../../ui/screens/chat.js) 实时持久化 `sugent:chat-draft:<botId>` 与 `sugent:chat-outbox:<botId>`（上限 10 条 / 7 天 TTL），仅当后端历史或实时流确认落库后再清理；即使遇 `502` 后刷新页面，失败气泡与 `Retry` 按钮仍稳妥恢复，且点 `Retry` 复用同一 `outboxId` 不产生重复用户气泡。

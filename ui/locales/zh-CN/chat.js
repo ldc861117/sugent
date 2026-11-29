@@ -52,12 +52,15 @@ export default {
     replying: "正在回复 {d}",
     thinkingFor: "思考中 {d}",
     thinking: "思考中",
+    reconnecting: "服务重启升级中，自动重连发送（第 {n} 次）…",
   },
   error: {
     stopFailed: "停止失败：{error}",
     fixKey: "去更新",
     authInvalid: "Modelflare 密钥失效或已被撤销。",
     loadHistory: "读取历史消息失败：{error}",
+    interruptedRetry: "刚才连接中断或服务正在重启，消息已保存在本地，点重试即可继续发送。",
+    gatewayUnavailable: "服务暂时不可达（可能正在重启升级），消息已保存在本地，稍后点重试即可。",
   },
   menu: {
     more: "更多操作",

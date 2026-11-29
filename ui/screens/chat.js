@@ -11,6 +11,17 @@ import { TaskChip } from "../components/tasks.js";
 import { DeliveredFiles } from "../components/files.js";
 import { GuideChecklist, MediaDemo } from "../components/guide.js";
 import { api, attachChat, streamChat } from "../lib/api.js";
+import {
+  attachServerTrailingRetry,
+  clearChatOutbox,
+  enqueueChatOutbox,
+  isTransientGatewayError,
+  markChatOutboxFailed,
+  readChatDraft,
+  reconcileChatOutbox,
+  removeChatOutbox,
+  writeChatDraft,
+} from "../lib/chat-outbox.js";
 import { confirmSheet, failed, saved, useStore } from "../lib/store.js";
 import { completed, currentStep as guideStep, demo, fill, guide, isActive, isMediaFile, markDone, refreshGuide } from "../lib/guide.js";
 import { fmtSep, fmtClock, fmtDur } from "../lib/format.js";
@@ -173,7 +184,7 @@ export function PromptCard({ requestId, fallback }) {
  * 结束后"用时 N 秒"（短于 3 秒且没有步骤时不显示）。
  * 代理回合有步骤时这一行可以展开成处理过程（默认折叠）；历史消息只知道步数，展开时用 load 取。
  */
-function WorkLine({ live, stopping, text, startedAt, workedMs, steps, count, load }) {
+function WorkLine({ live, stopping, reconnecting = 0, text, startedAt, workedMs, steps, count, load }) {
   const [, tick] = useState(0);
   useEffect(() => {
     if (!live) return;
@@ -189,12 +200,13 @@ function WorkLine({ live, stopping, text, startedAt, workedMs, steps, count, loa
   const label = live
     ? stopping
       ? long ? t("chat.work.stoppingAfter", { d: fmtDur(ms) }) : t("chat.work.stopping")
+      : reconnecting > 0 && !cur && !text ? t("chat.work.reconnecting", { n: reconnecting })
       : cur ? (long ? t("activity.stepFor", { step: cur, d: fmtDur(ms) }) : cur)
       : text ? t("chat.work.replying", { d: fmtDur(ms) })
       : long ? t("chat.work.thinkingFor", { d: fmtDur(ms) }) : t("chat.work.thinking")
     : long ? t("chat.work.done", { d: fmtDur(ms) }) : t("chat.work.process");
   // 换阶段（思考 → 回复 → 用时）时文字淡入：key 变才重播，秒数跳动不重播
-  const phase = !live ? "done" : stopping ? "stop" : !cur && text ? "reply" : "think";
+  const phase = !live ? "done" : stopping ? "stop" : reconnecting > 0 && !cur && !text ? "reconnect" : !cur && text ? "reply" : "think";
   return html`<${ActivityLine} label=${label} phase=${phase} live=${live} steps=${steps} count=${count} load=${load} />`;
 }
 
@@ -264,6 +276,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   useEffect(() => {
     if (!fillReq || fillReq.at < born.current) return;
     setText(fillReq.text);
+    writeChatDraft(bot.id, fillReq.text);
     setSlashOff(true);
     requestAnimationFrame(() => {
       ta.current?.focus();
@@ -280,16 +293,21 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       }
       try { sessionStorage.removeItem("sugent-handoff-draft"); } catch { /* ignore */ }
       setText(draft);
+      writeChatDraft(bot.id, draft);
       setSlashOff(true);
       requestAnimationFrame(() => {
         ta.current?.focus();
         autoGrow(ta.current);
       });
     };
-    try {
-      const stored = sessionStorage.getItem("sugent-handoff-draft");
-      if (stored) applyDraft(stored);
-    } catch { /* ignore */ }
+    let stored = "";
+    try { stored = sessionStorage.getItem("sugent-handoff-draft") || ""; } catch { /* ignore */ }
+    if (stored) applyDraft(stored);
+    else {
+      const savedDraft = readChatDraft(bot.id);
+      setText(savedDraft);
+      if (savedDraft) requestAnimationFrame(() => autoGrow(ta.current));
+    }
     const onHandoff = (e) => applyDraft(e?.detail?.draftText, e?.detail?.hash);
     window.addEventListener("sugent:handoff-draft", onHandoff);
     return () => window.removeEventListener("sugent:handoff-draft", onHandoff);
@@ -303,7 +321,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       convId.current = d.conversationId || "";
       setConvModel(d.model || "");
       setCanOpen(!!d.canOpen);
-      const list = toItems(d.messages || []);
+      const list = attachServerTrailingRetry(toItems(d.messages || []), d.messages || []);
       const reply = ended && list.findLast((x) => x.role !== "user");
       if (reply && reply.at >= ended.since) reply.workedMs = ended.ms;
       const cards = (d.pending || []).map((a) => ({ kind: "prompt", id: "p" + a.id, requestId: a.id, prompt: "" }));
@@ -312,13 +330,27 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       const turns = following.current ? [] : d.live || [];
       turns.forEach((t, i) => list.push(...liveItems(t, i === 0 ? cards : [])));
       if (!turns.length && !following.current) list.push(...cards);
+      const activeLocalOutboxIds = following.current?.outboxId ? [following.current.outboxId] : [];
+      const { extraItems } = reconcileChatOutbox(bot.id, {
+        messages: d.messages || [],
+        live: d.live || [],
+        activeLocalOutboxIds,
+        fallbackErrorText: t("chat.error.interruptedRetry"),
+      });
+      if (!following.current && extraItems.length) list.push(...extraItems);
       setItems((prev) => (following.current ? [...list, ...(prev || []).filter((x) => x.turn)] : list));
       setLoadErr("");
       if (turns.length) attachRef.current(turns[0]);
     } catch (e) {
       if (mounted.current) {
-        setItems((v) => v || []);
-        setLoadErr(e.message);
+        const { extraItems } = reconcileChatOutbox(bot.id, {
+          messages: [],
+          live: [],
+          activeLocalOutboxIds: following.current?.outboxId ? [following.current.outboxId] : [],
+          fallbackErrorText: t("chat.error.interruptedRetry"),
+        });
+        setItems((v) => v || extraItems);
+        setLoadErr(isTransientGatewayError(e) ? t("chat.error.gatewayUnavailable") : e.message);
       }
     }
   }, [bot.id]);
@@ -398,8 +430,8 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
    * 跟着一条消息走到结束：本页发出的（chat/stream）和接上的（chat/live）事件一样。返回最后的回复文字；
    * 切走了（组件卸载、事件流被断开）返回 null。liveId 是回复那一项，turn 是这条消息的几项共用的标记。
    */
-  const follow = async (liveId, turn, open) => {
-    const f = { ac: new AbortController(), local: false, turn };
+  const follow = async (liveId, turn, open, outboxId) => {
+    const f = { ac: new AbortController(), local: false, turn, outboxId };
     following.current = f;
     setGenerating(true);
     let finalText = "";
@@ -414,19 +446,20 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     try {
       await open(
         {
+          reconnecting: ({ attempt }) => patchLive(liveId, (it) => ({ ...it, reconnecting: attempt })),
           snapshot: (d) => {
             finalText = d.text;
-            patchLive(liveId, (it) => ({ ...it, text: d.text, interim: d.interim || [], files: d.files || [], activity: d.steps, startedAt: d.startedAt }));
+            patchLive(liveId, (it) => ({ ...it, reconnecting: 0, text: d.text, interim: d.interim || [], files: d.files || [], activity: d.steps, startedAt: d.startedAt }));
             d.prompts.forEach(card);
             if (d.stopping && mounted.current) setStopping(true);
           },
           text: (d) => {
             finalText = d.text;
-            patchLive(liveId, (it) => ({ ...it, text: d.text }));
+            patchLive(liveId, (it) => ({ ...it, reconnecting: 0, text: d.text }));
           },
           // 模型在回合中间说的一段话：接在已经说过的后面
-          interim: (d) => patchLive(liveId, (it) => ({ ...it, interim: [...(it.interim || []), d.text] })),
-          activity: (d) => patchLive(liveId, (it) => ({ ...it, activity: upsertStep(it.activity, d) })),
+          interim: (d) => patchLive(liveId, (it) => ({ ...it, reconnecting: 0, interim: [...(it.interim || []), d.text] })),
+          activity: (d) => patchLive(liveId, (it) => ({ ...it, reconnecting: 0, activity: upsertStep(it.activity, d) })),
           prompt: (d) => {
             notify(bot.name, t("notify.prompt"), `amb-prompt-${bot.id}`);
             card(d);
@@ -476,6 +509,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
    */
   const steer = async (msg) => {
     setText("");
+    writeChatDraft(bot.id, "");
     requestAnimationFrame(() => autoGrow(ta.current));
     lastUser.current = msg;
     stick.current = true;
@@ -498,12 +532,13 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     }
   };
 
-  const send = async (raw) => {
+  const send = async (raw, retryMeta) => {
     const msg = (raw ?? text).trim();
     if (msg && (generating || following.current) && !msg.startsWith("/") && raw === undefined) return steer(msg);
     if (!msg || generating || following.current) return;
     if (raw === undefined) {
       setText("");
+      writeChatDraft(bot.id, "");
       requestAnimationFrame(() => autoGrow(ta.current));
     }
     if (!msg.startsWith("/")) lastUser.current = msg;
@@ -511,11 +546,23 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     stick.current = true;
     const liveId = uid();
     const isReset = /^\/reset\b/i.test(msg);
-    setItems((l) => [...(l || []), { kind: "msg", id: uid(), role: "user", text: msg, at: Date.now(), enter: true, turn: liveId }, { kind: "msg", id: liveId, role: "assistant", text: "", at: Date.now(), live: true, startedAt: Date.now(), turn: liveId }]);
-    const finalText = await follow(liveId, liveId, (h, signal) => streamChat(bot.id, msg, h, signal));
+    const ob = !msg.startsWith("/") ? enqueueChatOutbox(bot.id, { id: retryMeta?.outboxId, text: msg }) : null;
+    setItems((l) => [
+      ...(l || []).filter((x) => (!ob || x.outboxId !== ob.id) && (!retryMeta?.errorItemId || x.id !== retryMeta.errorItemId)),
+      { kind: "msg", id: uid(), role: "user", text: msg, at: Date.now(), enter: true, turn: liveId, ...(ob ? { outboxId: ob.id } : {}) },
+      { kind: "msg", id: liveId, role: "assistant", text: "", at: Date.now(), live: true, startedAt: Date.now(), turn: liveId, ...(ob ? { outboxId: ob.id } : {}) },
+    ]);
+    const finalText = await follow(liveId, liveId, (h, signal) => streamChat(bot.id, msg, h, signal), ob?.id);
     if (finalText === null) return;
+    const rawErr = isError(finalText) ? errText(finalText) : "";
+    const displayErr = rawErr ? (isTransientGatewayError(rawErr) ? t("chat.error.gatewayUnavailable") : rawErr) : "";
+    if (ob) {
+      if (isError(finalText)) markChatOutboxFailed(bot.id, ob.id, displayErr);
+      else removeChatOutbox(bot.id, ob.id);
+    }
+    if ((isReset || /^\/new\b/i.test(msg)) && !isError(finalText)) clearChatOutbox(bot.id);
     // 窗口不在前台时通知（设置 › 常规 › 回复完成时通知）
-    if (finalText) notify(bot.name, isError(finalText) ? t("notify.replyError", { text: plainSnippet(errText(finalText)) }) : plainSnippet(finalText) || t("notify.replyDone"), `amb-reply-${bot.id}`);
+    if (finalText) notify(bot.name, isError(finalText) ? t("notify.replyError", { text: plainSnippet(displayErr) }) : plainSnippet(finalText) || t("notify.replyDone"), `amb-reply-${bot.id}`);
     // 上手清单：普通消息有了回复就算打过招呼；/model 切换成功算换过模型；其余能从数据里看出来的（记忆、渠道）问一次后端
     if (finalText && !isError(finalText)) {
       if (!msg.startsWith("/")) markDone("hello");
@@ -539,7 +586,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
         const { turn, ...it } = item; // 结束了：不再属于进行中的消息
         if (it.id !== liveId) out.push(it);
         else if (isError(finalText))
-          out.push({ kind: "error", id: liveId, text: errText(finalText), retry: msg.startsWith("/") ? undefined : msg, at: it.at, activity: it.activity, interim: it.interim, files: it.files, workedMs: Date.now() - it.startedAt, enter: true });
+          out.push({ kind: "error", id: liveId, text: displayErr, retry: msg.startsWith("/") ? undefined : msg, ...(ob ? { outboxId: ob.id } : {}), at: it.at, activity: it.activity, interim: it.interim, files: it.files, workedMs: Date.now() - it.startedAt, enter: true });
         else if (finalText || it.activity?.length || it.interim?.length || it.files?.length) out.push({ ...it, text: finalText, live: false, workedMs: Date.now() - it.startedAt });
       }
       return isReset && !isError(finalText) ? out.filter((x) => x.id === liveId) : out;
@@ -578,7 +625,9 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   const slashHits = slashQuery !== null ? commands().filter(([c]) => c.startsWith(slashQuery)) : [];
   const slashOpen = slashHits.length > 0 && !(slashHits.length === 1 && slashHits[0][0] === text);
   const completeSlash = (cmd) => {
-    setText(cmd === "/model" ? "/model " : cmd);
+    const next = cmd === "/model" ? "/model " : cmd;
+    setText(next);
+    writeChatDraft(bot.id, next);
     setSlashOff(cmd === "/model");
     ta.current?.focus();
   };
@@ -707,7 +756,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
         out.push(html`<div class=${`${cls}${it.id === lastAi ? " last" : ""}`} key=${it.id}>
           ${it.role === "user"
             ? html`<div class="msg"><${Linkified} text=${it.text} /></div><${MsgActions} text=${it.text} at=${it.at} />`
-            : html`${(it.live || it.workedMs || it.steps) && html`<${WorkLine} live=${it.live} stopping=${it.live && stopping} text=${it.text} startedAt=${it.startedAt} workedMs=${it.workedMs}
+            : html`${(it.live || it.workedMs || it.steps) && html`<${WorkLine} live=${it.live} stopping=${it.live && stopping} reconnecting=${it.reconnecting} text=${it.text} startedAt=${it.startedAt} workedMs=${it.workedMs}
                 steps=${it.activity} count=${it.steps} load=${it.mid ? loadActivity(it.mid) : undefined} />`}
               ${shown && html`<div class="msg"><${Markdown} text=${shown} /></div>`}
               ${files(it)}
@@ -723,7 +772,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
           ${(it.activity?.length || it.steps) && html`<${WorkLine} workedMs=${it.workedMs} steps=${it.activity} count=${it.steps} load=${it.mid ? loadActivity(it.mid) : undefined} />`}
           ${it.interim?.length > 0 && html`<div class="msg"><${Markdown} text=${it.interim.join("\n\n")} /></div>`}
           ${files(it)}
-          <${ErrorNotice} text=${it.text} onRetry=${it.retry ? () => send(it.retry) : undefined} onFixKey=${() => onOpenSettings("modelflare", "connection")} />
+          <${ErrorNotice} text=${it.text} onRetry=${it.retry ? () => send(it.retry, { outboxId: it.outboxId, errorItemId: it.id }) : undefined} onFixKey=${() => onOpenSettings("modelflare", "connection")} />
         </div>`);
       }
       // 回复下面直接挂在同一行里（在复制按钮之前）；挂在卡片、文件、出错提示后面时自成一行
@@ -815,7 +864,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     <div class="composer-dock">
       <div class="composer" data-guide="composer">
         <textarea ref=${ta} rows="1" placeholder=${t("chat.composer.placeholder", { name: bot.name })} aria-label=${t("chat.composer.label")} value=${text}
-          onInput=${(e) => { setText(e.target.value); setSlashOff(false); setSlashSel(0); autoGrow(e.target); }}
+          onInput=${(e) => { const v = e.target.value; setText(v); writeChatDraft(bot.id, v); setSlashOff(false); setSlashSel(0); autoGrow(e.target); }}
           onKeyDown=${onKey} />
         <div class="composer-bar">
         <button type="button" class="plus" ref=${plusRef} aria-label=${t("chat.menu.more")} aria-haspopup="menu" aria-expanded=${menu === "plus"} onClick=${() => setMenu(menu === "plus" ? null : "plus")}><${Icon} name="plus" size="md" /></button>

@@ -51,12 +51,15 @@ export default {
     replying: "Replying for {d}",
     thinkingFor: "Thinking for {d}",
     thinking: "Thinking",
+    reconnecting: "Service restarting, reconnecting ({n})…",
   },
   error: {
     stopFailed: "Couldn't stop: {error}",
     fixKey: "Update key",
     authInvalid: "Your Modelflare key is invalid or has been revoked.",
     loadHistory: "Couldn't load message history: {error}",
+    interruptedRetry: "Connection interrupted while sending. Your message is saved locally — click Retry to send.",
+    gatewayUnavailable: "Service temporarily unavailable (likely restarting). Your message is saved locally — click Retry shortly.",
   },
   menu: {
     more: "More actions",

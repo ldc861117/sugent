@@ -1,6 +1,7 @@
 // 本机后端接口：JSON 请求 + 流式对话（POST + text/event-stream，EventSource 不支持 POST）。
 // 每个请求带 x-amb-lang（界面当前语言），服务端的报错和状态文字用同一种语言（src/i18n）。
 import { getLang } from "./i18n.js";
+import { DEFAULT_GET_RETRY_DELAYS_MS, DEFAULT_STREAM_RETRY_DELAYS_MS, fetchWithGatewayRetry } from "./chat-outbox.js";
 export class ApiError extends Error {
   constructor(message, status, data) {
     super(message);
@@ -10,12 +11,20 @@ export class ApiError extends Error {
 }
 
 export async function api(path, opts = {}) {
-  const res = await fetch("/amb/api" + path, {
-    method: opts.method || "GET",
-    headers: { "x-amb-lang": getLang(), ...(opts.body !== undefined ? { "content-type": "application/json" } : {}) },
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-    signal: opts.signal,
-  });
+  const method = (opts.method || "GET").toUpperCase();
+  const res = await fetchWithGatewayRetry(
+    () =>
+      fetch("/amb/api" + path, {
+        method: opts.method || "GET",
+        headers: { "x-amb-lang": getLang(), ...(opts.body !== undefined ? { "content-type": "application/json" } : {}) },
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        signal: opts.signal,
+      }),
+    {
+      delaysMs: method === "GET" && !opts.noRetry ? DEFAULT_GET_RETRY_DELAYS_MS : [],
+      signal: opts.signal,
+    },
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new ApiError(data.error || `HTTP ${res.status}`, res.status, data);
   return data;
@@ -99,12 +108,20 @@ async function readEvents(req, handlers) {
  */
 export function streamChat(botId, text, handlers, signal) {
   return readEvents(
-    fetch(`/amb/api/bots/${encodeURIComponent(botId)}/chat/stream`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-amb-lang": getLang() },
-      body: JSON.stringify({ text }),
-      signal,
-    }),
+    fetchWithGatewayRetry(
+      () =>
+        fetch(`/amb/api/bots/${encodeURIComponent(botId)}/chat/stream`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-amb-lang": getLang() },
+          body: JSON.stringify({ text }),
+          signal,
+        }),
+      {
+        delaysMs: DEFAULT_STREAM_RETRY_DELAYS_MS,
+        signal,
+        onRetry: (info) => handlers?.reconnecting?.(info),
+      },
+    ),
     handlers,
   );
 }

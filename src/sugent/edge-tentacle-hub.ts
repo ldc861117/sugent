@@ -271,6 +271,8 @@ export interface EdgeTentacleRunnerOptions {
   platform?: string;
   hostname?: string;
   maxProjects?: number;
+  transientRetryDelaysMs?: readonly number[];
+  sleepImpl?: (ms: number) => Promise<void>;
 }
 
 interface PersistedNodeRecord {
@@ -2146,6 +2148,8 @@ export class EdgeTentacleRunner {
   private readonly fetchFn: typeof fetch;
   private readonly nowIsoFn: () => string;
   private readonly intervalMs: number;
+  private readonly retryDelaysMs: readonly number[];
+  private readonly sleepFn: (ms: number) => Promise<void>;
   private timer: NodeJS.Timeout | undefined;
 
   constructor(private readonly opts: EdgeTentacleRunnerOptions) {
@@ -2156,6 +2160,28 @@ export class EdgeTentacleRunner {
     this.fetchFn = opts.fetchImpl ?? globalThis.fetch;
     this.nowIsoFn = opts.nowIso ?? (() => new Date().toISOString());
     this.intervalMs = Math.max(10_000, opts.intervalMs ?? DEFAULT_RUNNER_INTERVAL_MS);
+    this.retryDelaysMs = opts.transientRetryDelaysMs ?? (opts.fetchImpl ? [] : [2_000, 4_000, 6_000]);
+    this.sleepFn = opts.sleepImpl ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  }
+
+  private async fetchWithTransientRetry(url: string, makeInit: () => RequestInit): Promise<Response> {
+    const transient = new Set([502, 503, 504]);
+    for (let i = 0; i <= this.retryDelaysMs.length; i += 1) {
+      let res: Response | undefined;
+      let err: unknown;
+      try {
+        res = await this.fetchFn(url, makeInit());
+      } catch (e) {
+        err = e;
+      }
+      if (!err && res && !transient.has(res.status)) return res;
+      if (i >= this.retryDelaysMs.length) {
+        if (err) throw err;
+        return res!;
+      }
+      await this.sleepFn(this.retryDelaysMs[i]!);
+    }
+    return this.fetchFn(url, makeInit());
   }
 
   private headers(withJson = false): Record<string, string> {
@@ -2190,7 +2216,7 @@ export class EdgeTentacleRunner {
 
     let pulseOk = false;
     try {
-      const pulseRes = await this.fetchFn(`${this.hubUrl}/amb/api/steward/edge/pulse`, {
+      const pulseRes = await this.fetchWithTransientRetry(`${this.hubUrl}/amb/api/steward/edge/pulse`, () => ({
         method: "POST",
         headers: this.headers(true),
         body: JSON.stringify({
@@ -2201,7 +2227,7 @@ export class EdgeTentacleRunner {
           projects,
         }),
         signal: AbortSignal.timeout(20_000),
-      });
+      }));
       pulseOk = pulseRes.ok;
       if (!pulseRes.ok) errors.push(`PULSE_HTTP_${pulseRes.status}`);
     } catch (e) {
@@ -2210,13 +2236,13 @@ export class EdgeTentacleRunner {
 
     let commandsExecuted = 0;
     try {
-      const cmdRes = await this.fetchFn(
+      const cmdRes = await this.fetchWithTransientRetry(
         `${this.hubUrl}/amb/api/steward/edge/commands?nodeId=${encodeURIComponent(this.nodeId)}`,
-        {
+        () => ({
           method: "GET",
           headers: this.headers(false),
           signal: AbortSignal.timeout(20_000),
-        },
+        }),
       );
       if (!cmdRes.ok) {
         errors.push(`PULL_HTTP_${cmdRes.status}`);
