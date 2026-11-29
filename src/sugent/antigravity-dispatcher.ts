@@ -306,7 +306,15 @@ start = last_out = time.time()
 cid, emitted_cid, sent_at = "", False, 0.0
 step_next = step_done = saw_work = False
 exit_sent, confirm_sent, auth_fail_since = 0.0, False, 0.0
+probe_off, probe_at, snap_clean, abort_sig = -1, 0.0, "", False
 exit_code = None
+def _fwd_sig(_signum, _frame):
+    global abort_sig
+    abort_sig = True
+    try: os.kill(pid, signal.SIGTERM)
+    except OSError: pass
+signal.signal(signal.SIGTERM, _fwd_sig)
+signal.signal(signal.SIGINT, _fwd_sig)
 def strip_ansi(b):
     return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", ansi_re.sub(" ", b.decode("utf-8", "replace")))
 def drain_fd():
@@ -361,9 +369,23 @@ while True:
             exit_code = 2; break
     else:
         auth_fail_since = 0.0
-    idle_ready = "? for shortcuts" in tail[-1200:] and "esc to cancel" not in tail[-500:]
-    if not exit_sent and (sent_at or now - start > 6.0) and idle_ready and (now - last_out >= 3.0) and (saw_work or now - start >= 12.0):
-        os.write(fd, b"/exit\r"); exit_sent = now
+    if not exit_sent and not abort_sig:
+        if probe_at > 0 and now - probe_at >= 0.65:
+            frame = strip_ansi(bytes(buf[probe_off:]))
+            if "? for shortcuts" in frame and "esc to cancel" not in frame:
+                snap_clean = frame
+                os.write(fd, b"/exit\r"); exit_sent = now
+            else:
+                last_out = now
+            probe_at, probe_off = 0.0, -1
+        elif probe_at == 0.0 and (sent_at or now - start > 8.0) and (saw_work or now - start >= 12.0) and (now - last_out >= 2.5):
+            probe_off, probe_at = len(buf), now
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 121, 0, 0))
+            try: os.kill(pid, signal.SIGWINCH)
+            except OSError: pass
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+            try: os.kill(pid, signal.SIGWINCH)
+            except OSError: pass
     elif exit_sent and not confirm_sent and now - exit_sent >= 0.5:
         os.write(fd, b"\r"); confirm_sent = True
     elif exit_sent and now - exit_sent >= 5.0:
@@ -379,7 +401,8 @@ elif not cid:
     um = uuid_re.search(raw_clean)
     if um: cid = um.group(0)
 if exit_sent and exit_code in (0, -15, 143): exit_code = 0
-lines = [re.sub(r"\s+", " ", l).strip() for l in raw_clean.replace("\r", "\n").split("\n")]
+sum_src = snap_clean or raw_clean
+lines = [re.sub(r"\s+", " ", l).strip() for l in sum_src.replace("\r", "\n").split("\n")]
 noise_sub = ("for shortcuts", "esc to cancel", "CLI Project", "Resume with --remote-agent", "--conversation=", "Antigravity CLI", "remote workspace", "Google AI Ultra", "Navigate · enter")
 lines = [l for l in lines if l and l != ">" and not l.startswith("> ") and l != "/exit" and not l.startswith("exit Exit") and not re.match(r"^[─╭╰│▀▄⣷⣯⣟⡿⢿⣻⣽⣾\s]+$", l) and not re.match(r"^[▀▄]+\s+", l) and not any(s in l for s in noise_sub)]
 already_json = any(l.startswith("{") and '"type"' in l for l in lines)
