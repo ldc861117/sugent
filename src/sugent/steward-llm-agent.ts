@@ -487,13 +487,13 @@ const LLM_TOOLS = [
     type: "function",
     function: {
       name: "recall_chat_history",
-      description: "检索主人与管家在微信、网页端、飞书等全渠道的跨天历史对话记录（自动脱敏密钥）。当主人询问“昨天我们聊了什么”、“之前聊过某事吗”、“上次说的决定”时，必须优先调用此工具，严禁声称不保存跨天对话。",
+      description: "检索主人与管家在微信、网页端、飞书及 Gemini App（含 Google Takeout 跨年历史）的全渠道对话记录（自动脱敏密钥，底层 FTS5 倒排秒查）。当主人询问“昨天我们聊了什么”、“之前/几年前聊过某事吗”、“上次说的决定”时，必须优先调用此工具，严禁声称不保存跨天对话。",
       parameters: {
         type: "object",
         properties: {
-          query: { type: "string", description: "时间线索或话题关键词，如 '昨天我们聊了什么' 或 'airtoken'" },
-          daysBack: { type: "number", description: "向前追溯天数，默认按时间词自动推断（如昨天=2，上周=14）" },
-          channel: { type: "string", enum: ["all", "weixin", "feishu", "web", "web_ui"], description: "渠道筛选，默认 all 全渠道合并" },
+          query: { type: "string", description: "时间线索或话题关键词，如 '昨天我们聊了什么' 或 '连带责任免责条款'" },
+          daysBack: { type: "number", description: "可选向前追溯天数；当 query 含明确话题关键词时留空即可直查全量跨年 FTS5 历史（不受 365 天限制）" },
+          channel: { type: "string", enum: ["all", "weixin", "feishu", "web", "web_ui", "gemini_app"], description: "渠道筛选，默认 all 全渠道合并（含 gemini_app 跨年对话）" },
           limit: { type: "number", description: "返回条数上限，默认 24" },
         },
       },
@@ -583,6 +583,7 @@ const LLM_TOOLS = [
     },
   },
 ];
+export const STEWARD_LLM_TOOLS = LLM_TOOLS;
 const shortProj = (k: string): string => k.replace(/^repo:[^/]+\//, "").replace(/^local:[^:]+:/, "");
 const tierLabel = (t: 0 | 1 | 2): string => (t === 0 ? "私密（仅本机）" : t === 1 ? "脱敏摘要" : "深度协同");
 

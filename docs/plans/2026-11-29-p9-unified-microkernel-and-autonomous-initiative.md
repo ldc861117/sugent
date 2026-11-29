@@ -87,7 +87,7 @@ flowchart TD
 
 | 治理维度 | 收敛前现状（Wave P8） | 收敛后目标（Wave P9） | 净减法收益 |
 | :--- | :--- | :--- | :--- |
-| **持久化介质** | 10 处分散存储 + 17 处全量轮询 + 每次写盘重写 `atlas-snapshot.json` | **4 类物理边界**：① `anymodel.db`（上游零侵入）；② `atlas.db`（唯一认知/账本/门禁/候选事实源）；③ `causal-ledger.jsonl`（防篡改哈希链）；④ `pockets/*.enc` + `steward-web-turns.jsonl`（密文口袋与按需回溯冷盘） | 砍掉 6 份活跃 JSON 主存、17 处轮询与全量快照写放大；E2EE 改增量 `sync_changelog` |
+| **持久化介质** | 10 处分散存储 + `steward-web-turns.jsonl` 全量常驻堆内存（200+ MB）+ 17 处全量轮询 + 每次写盘重写 `atlas-snapshot.json` | **4 类物理边界（`10 → 3+1` 零常驻堆）**：① `anymodel.db`（上游零侵入）；② `atlas.db`（唯一认知/账本/门禁/候选事实源 + `transcript_turns` & `transcript_turns_fts` 跨年原话倒排表）；③ `causal-ledger.jsonl`（防篡改哈希链）；④ `pockets/*.enc`（密文口袋） | 砍掉 6 份活跃 JSON 主存、`steward-web-turns.jsonl` 200+ MB 常驻堆缓存、17 处轮询与全量快照写放大；E2EE 改增量 `sync_changelog` |
 | **权限与预检** | 4 套平行权限枚举 + 静态 `CapabilityAwareness` + 未接线 `ExecutiveArbiter` | **1 个零 I/O 纯函数核** `policy-and-preflight-kernel.ts`（最小权限交集 + 单调收紧 + 运行态工具/网络/脏 Git 预检 + `TrustTier` 仲裁） | 堵死提权裂缝，激活闲置纯核，不造平行预检轮子 |
 | **晋升状态机** | 4 套重复“3 次转正”状态机（且私聊退化为 1 次秒转正） | **1 套 `Promotable` 证据门控状态机**（严格区分主理人显式声明 `1x` 永久生效 vs AI 推演/习惯跨会话 `>= 3` 次印证） | 根除顺杆爬幻觉固化与状态机漂移 |
 | **分词与密钥过滤** | 6 套手写分词器 + 2 套不一致密钥正则 | **1 套共享双语分词/Trigram 工具** + **统一高覆盖密钥过滤器** | 消除召回与脱敏漏判分叉 |
@@ -113,22 +113,22 @@ flowchart TD
   - 废除每次 `applyDelta` 同步重写 `atlas-snapshot.json`（在线回合写放大降至 `0`，改为 `close()` 或 `exportSnapshotToDisk()` 按需紧凑导出），向量检索改为按 `plane` SQLite 预过滤 + 默认 `2,000` 条有界 LRU 缓存且 `indexMissingEmbeddings` 直查 SQLite 避免淘汰重算。
 
 > **📍 现实关口衔接点（紧随 P9.0 自动滚更上线后）**：
-> 1. **[我]** 在 GCE 一键将 `/tmp/takeout.zip` 导入云端主脑（此时享受 `decay_policy = "never"` 与零快照写放大保护）；
+> 1. **[我]** 在 GCE 一键将 `/tmp/takeout.zip` 导入云端主脑（存量 `10:14Z` 已导节点由 `P9.1a` 自动回填 `decay_policy = 'never'` 并将 11.7 万轮 JSONL 流式迁入 FTS5 零堆索引）；
 > 2. **[我·2026-12-02]** 备用手机养号满期扫码确认登录助理微信号（`P3.7`，外事审批窗已由 `P9.0a` SQLite 持久化守护）。
 
 ---
 
 ### Wave P9.1（第 3–7 天 · 微内核净减法收口与本地声明式领域包）
-**目标**：兑现 `10 → 4` 存储合一、策略/预检/显著性/执行仲裁四核归一、防顺杆爬晋升状态机与核心代码彻底去个人硬编码。
+**目标**：兑现存储单库合一（含 11.7 万轮跨年原话 FTS5 零堆常驻）、策略/预检/显著性/执行仲裁四核归一、防顺杆爬晋升状态机与核心代码彻底去个人硬编码。
 
-- [x] **P9.1a [AI] `10 → 4` 存储单次幂等迁入 `atlas.db` 与增量 E2EE**
-  - 实现启动时单事务幂等迁移器：将 `ledger.json`、`mind-journal.json`、`duo-vault.json`（含 `duo-kg`）、`gardener-sandbox.json`、`self-evolution-sim.json`、`group-scribe-state.json` 全量无损合入 `atlas.db`（`atlas_kv_store` + 图谱节点），成功后将旧文件原子重命名为 `*.migrated.bak`（`0o400` 只读保留 14 天备查并支持到期自动清理）。
+- [x] **P9.1a [AI] 存储单次幂等迁入 `atlas.db`（含 `steward-web-turns.jsonl` 流式 FTS5 零堆迁移与存量 Takeout 免衰减回填）与增量 E2EE**
+  - 实现启动时单事务幂等迁移器：将 `ledger.json`、`mind-journal.json`、`duo-vault.json`（含 `duo-kg`）、`gardener-sandbox.json`、`self-evolution-sim.json`、`group-scribe-state.json` 全量无损合入 `atlas.db`，并以 `4 MB` 分块流式将 `steward-web-turns.jsonl`（含 11.7 万轮跨年对话）迁入 `transcript_turns` + `transcript_turns_fts`（`content=''` 双语倒排索引，彻底删除 `webTurnsCache` 常驻内存数组，将 `200+ MB` Node 堆占用降为 `0 MB`），旧文件统一原子重命名为 `*.migrated.bak`（`0o400` 只读保留 14 天备查并支持到期自动清理）；同时幂等执行 `backfillNeverDecayNodes()` 为早于 `P9.0c` 落盘的存量 `gemini:takeout:*` 节点回填 `decay_policy = 'never'`。
   - 删除 [`steward-host-service.ts`](../../src/sugent/steward-host-service.ts) 中全部 17 处 `syncAtlasFromKnowledgeGraph()` 轮询（改为 `subscribeDelta` $O(|\Delta|)$ 增量订阅）与 `post-turn-digester.ts` 保密红线双写；新增 `atlas_sync_changelog` 增量 E2EE 同步协议（向后兼容 v2 快照）。
 - [x] **P9.1b [AI] 零 I/O 统一策略与动态能力预检微内核（`policy-and-preflight-kernel.ts`）**
   - 以 `(ActorPrincipal, ResourcePlane, Classification, Action)` 最小权限交集收编 4 套存量权限抽象（泛化主体闭集 `owner | sugent_self | participant(slot) | space_shared | external_peer`）。
   - 正式接通 [`salience-gate.ts`](../../src/sugent/salience-gate.ts) 与 [`executive-arbiter.ts`](../../src/sugent/executive-arbiter.ts)（`TrustTier L0–L3` 运行时真门控 + 工具 EMA），合一输出 `READY | DEGRADE_HORIZON | BLOCKED_CAPABILITY` 动态能力预检裁决（核查 [`SearchService`](../../src/agent/search.ts) 冷却态、飞书/Notion 授权态、项目 `Tier 0` 本地锁、本机 Git 脏状态、云端 `agy` 可用性与自主日预算）。
-- [x] **P9.1c [AI] 单一 `Promotable` 防顺杆爬状态机、受控睡眠结晶与分词器归一**
-  - 合并 4 套重复晋升状态机与共享双语分词器；锁死 AI 推演/习惯必须跨 `>= 3` 次独立会话正向印证（或点校准卡确认）才升 `S3`，清除零分回退误绑；升级 [`memory-gardener.ts`](../../src/sugent/memory-gardener.ts) 新增 `runAtlasSleepConsolidationAsync` 调中立网关 `steward` 角色做受控语义综合（`mode: "none"` 降级确定性子句去重归并，冲突簇仍 100% 熔断产出消歧卡），并修复 `weeklyCalibrationDue: true` 硬编码旁路为真 7 天门控。
+- [x] **P9.1c [AI] 单一 `Promotable` 防顺杆爬状态机、跨年原话 FTS5 全量解锁、受控睡眠结晶与分词器归一**
+  - 合并 4 套重复晋升状态机与共享双语分词器；锁死 AI 推演/习惯必须跨 `>= 3` 次独立会话正向印证（或点校准卡确认）才升 `S3`，清除零分回退误绑；在 [`chat-transcript-recall.ts`](../../src/sugent/chat-transcript-recall.ts) 与 [`gemini-connected-mcp.ts`](../../src/sugent/gemini-connected-mcp.ts) 解除关键词检索的 3 天默认窗与 365 天上限截断（支持直查 `transcript_turns_fts` 全量跨年原话），并在 [`steward-llm-agent.ts`](../../src/sugent/steward-llm-agent.ts) `recall_chat_history` 工具 `channel` 枚举补齐 `"gemini_app"`；升级 [`memory-gardener.ts`](../../src/sugent/memory-gardener.ts) 新增 `runAtlasSleepConsolidationAsync` 调中立网关 `steward` 角色做受控语义综合（`mode: "none"` 降级确定性子句去重归并，冲突簇仍 100% 熔断产出消歧卡），并修复 `weeklyCalibrationDue: true` 硬编码旁路为真 7 天门控。
 - [x] **P9.1d [AI] 核心去 Andy 化 + 本地静态 `pack.json` + 4 个闭集刚性膜算子**
   - 清空核心 TS 文件中的个人人名与项目名硬编码；将 [`cognitive-membrane.ts`](../../src/sugent/cognitive-membrane.ts) 升级为 `EnumCapsule`、`SymmetricPocket`、`DeidentifiedHeuristic`、`WhitelistStyleCapsule` 4 个闭集算子（加载时强制校验 PDP 单调收紧门禁）。
   - 在 [`config/packs/`](../../config/packs) 落地 `dev-fleet`、`airtoken-quant`、`rel-duo`、`wechat-envoy` 四个纯声明式本地包（`<= 8KB` + 尾部按需披露 `skillTailMarkdown` 保全 Prompt KV-Cache 前缀），并接入 [`SugentSIMStore`](../../src/sugent/self-improvement-memory.ts) 支持单包一键隔离回滚。

@@ -74,7 +74,7 @@ export function runImportGeminiCli(opts: ImportGeminiCliOptions): { exitCode: nu
 
   const stewardDir = resolveUnifiedCausalLedgerDir(opts.dataDir);
   const atlas = new StereoscopicAtlas(path.join(stewardDir, "atlas"));
-  const chatRecall = new ChatTranscriptRecallService({ dataDir: opts.dataDir });
+  const chatRecall = new ChatTranscriptRecallService({ dataDir: opts.dataDir, atlas });
   try {
     const res = importGeminiTakeoutArchive({
       sourcePath: opts.sourcePath,
@@ -106,6 +106,7 @@ export function runImportGeminiCli(opts: ImportGeminiCliOptions): { exitCode: nu
     ];
     return { exitCode: 0, output: lines.join("\n") };
   } finally {
+    chatRecall.close();
     try {
       atlas.close();
     } catch {

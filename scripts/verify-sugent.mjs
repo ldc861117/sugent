@@ -2729,6 +2729,57 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
     });
     assert.equal(mem41.operator, "EnumCapsule");
 
+    const s41WebTurns = path.join(stDir, "steward-web-turns.jsonl");
+    fs.writeFileSync(
+      s41WebTurns,
+      `${JSON.stringify({
+        channel: "gemini_app",
+        peerId: "gem_2023_v41",
+        role: "user",
+        content: "2023年跨年外贸免责上限条款复盘",
+        createdAtMs: Date.parse("2023-05-10T08:00:00.000Z"),
+      })}\n`,
+      { encoding: "utf8", mode: 0o600 },
+    );
+    const mig41 = host41.atlas.migrateLegacyJsonStoresToAtlas({
+      dataDir: s41Dir,
+      stewardDir: stDir,
+      nowIso: "2026-11-29T12:00:00.000Z",
+    });
+    assert.equal((mig41.migratedTranscriptTurns ?? 0) >= 1, true);
+    assert.equal(fs.existsSync(s41WebTurns), false);
+    assert.equal((fs.statSync(`${s41WebTurns}.migrated.bak`).mode & 0o777) === 0o400, true);
+    const crossYear41 = host41.recallChatHistory({
+      query: "外贸免责上限条款",
+      nowMs: Date.parse("2026-11-29T12:00:00.000Z"),
+    });
+    assert.equal(crossYear41.totalMatched, 1);
+    assert.equal(crossYear41.channelsCovered.includes("gemini_app"), true);
+
+    host41.atlas.applyDelta(
+      {
+        nodes: [
+          {
+            id: "gemini:takeout:gem_skew_v41",
+            plane: "domain_work:default",
+            stratum: "digested_state",
+            kind: "project",
+            name: "Takeout Skew Node",
+            summary: "模拟 1f73f01 导入存量节点",
+            sourceTrust: "llm_inferred",
+          },
+        ],
+        writeAuthority: "external_ingested",
+      },
+      "2024-01-01T00:00:00.000Z",
+    );
+    host41.atlas
+      .getDatabaseHandle()
+      .prepare("UPDATE atlas_nodes SET decay_policy = 'default' WHERE id = ?")
+      .run("gemini:takeout:gem_skew_v41");
+    assert.equal(host41.atlas.backfillNeverDecayNodes() >= 1, true);
+    assert.equal(host41.atlas.getNode("gemini:takeout:gem_skew_v41")?.decayPolicy, "never");
+
     host41.quarantineDomainPack("airtoken-quant", "verify-test");
     assert.equal(host41.domainPacks.listActivePacks().some((p) => p.packId === "airtoken-quant"), false);
     host41.restoreDomainPack("airtoken-quant");
@@ -2741,7 +2792,7 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
 }
 
 console.log(
-  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双轨隐式自省与睡眠重整、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->4 存储合龙、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包)",
+  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包)",
 );
 
 

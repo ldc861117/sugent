@@ -2,6 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { looksSecret } from "../agent/memory.js";
+import {
+  ensureTranscriptTurnsSchema,
+  streamMigrateWebTurnsJsonlToSqlite,
+} from "./chat-transcript-recall.js";
 import type { EntityKind, KGDelta, SkillGateStatus, SugentKnowledgeGraph } from "./knowledge-graph.js";
 
 export type GraphPlaneId =
@@ -135,6 +139,8 @@ export interface LegacyJsonMigrationSummary {
   skippedMissingCount: number;
   alreadyMigratedCount: number;
   importedLegacyKgNodes: number;
+  migratedTranscriptTurns?: number;
+  backfilledNeverDecayNodes?: number;
 }
 
 export class AtlasError extends Error {
@@ -809,8 +815,51 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
     this.loadFromDb();
   }
 
+  getDatabaseHandle(): DatabaseSync {
+    return this.db;
+  }
+
+  getDatabasePath(): string {
+    return this.dbPath;
+  }
+
   attachEmbeddingPort(port: AtlasEmbeddingPort | undefined): void {
     this.embeddingPort = port;
+  }
+
+  /**
+   * 幂等回填免衰减策略：修复早于 `P9.0c` 几分钟落盘的存量 `gemini:takeout:*` 节点
+   * 以及历史 `verified_fact` / `crystallized_wisdom` / 主理人确认节点的 `decay_policy = 'default'` 缺省值。
+   */
+  backfillNeverDecayNodes(): number {
+    const res = this.db
+      .prepare(
+        `UPDATE atlas_nodes
+         SET decay_policy = 'never'
+         WHERE decay_policy = 'default'
+           AND (
+             id LIKE 'gemini:takeout:%'
+             OR stratum IN ('verified_fact', 'crystallized_wisdom')
+             OR source_trust IN ('owner_confirmed', 'mutual_endorsed')
+           )`,
+      )
+      .run();
+    const changed = Number(res.changes ?? 0);
+    if (changed > 0 && this.nodes.size > 0) {
+      for (const node of this.nodes.values()) {
+        if (
+          (!node.decayPolicy || node.decayPolicy === "default") &&
+          (node.id.startsWith("gemini:takeout:") ||
+            node.stratum === "verified_fact" ||
+            node.stratum === "crystallized_wisdom" ||
+            node.sourceTrust === "owner_confirmed" ||
+            node.sourceTrust === "mutual_endorsed")
+        ) {
+          node.decayPolicy = "never";
+        }
+      }
+    }
+    return changed;
   }
 
   private ensureColumnExists(table: string, column: string, ddlSpec: string): void {
@@ -907,6 +956,8 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
     this.ensureColumnExists("atlas_edges", "pack_id", "TEXT NOT NULL DEFAULT 'core'");
     this.ensureColumnExists("atlas_edges", "properties_json", "TEXT NOT NULL DEFAULT '{}'");
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_atlas_nodes_pack_kind ON atlas_nodes(pack_id, kind);`);
+    this.backfillNeverDecayNodes();
+    ensureTranscriptTurnsSchema(this.db);
     const maxClockRow = this.db
       .prepare("SELECT COALESCE(MAX(lamport_clock), 0) AS max_clock FROM atlas_sync_changelog")
       .get() as { max_clock?: number } | undefined;
@@ -3171,6 +3222,8 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
       stagedImports.push({ spec, parsed });
     }
 
+    const backfilledNeverDecayNodes = this.backfillNeverDecayNodes();
+
     let importedLegacyKgNodes = 0;
     const kgOnceFlag = this.getKvRecord<{ importedAt: string }>("migration_ledger", "legacy_kg_v1");
     if (!kgOnceFlag && params.legacyKnowledgeGraph && params.legacyKnowledgeGraph.allNodes().length > 0) {
@@ -3179,12 +3232,50 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
       this.upsertKvRecord("migration_ledger", "legacy_kg_v1", { importedAt: nowIso }, nowIso, false);
     }
 
+    const migratedFiles: LegacyJsonMigrationSummary["migratedFiles"] = [];
+    let migratedTranscriptTurns = 0;
+    const webTurnsJsonlPath = path.join(stewardDir, "steward-web-turns.jsonl");
+    if (fs.existsSync(webTurnsJsonlPath)) {
+      const streamed = streamMigrateWebTurnsJsonlToSqlite({
+        db: this.db,
+        jsonlPath: webTurnsJsonlPath,
+      });
+      migratedTranscriptTurns = streamed.migratedTurns;
+      if (streamed.migratedFile) {
+        this.upsertKvRecord(
+          "migration_ledger",
+          "transcript_turns:default",
+          {
+            sourcePath: streamed.migratedFile.sourcePath,
+            backupPath: streamed.migratedFile.backupPath,
+            migratedAtIso: nowIso,
+            migratedAtMs: nowMs,
+            retainUntilMs: nowMs + retentionMs,
+          },
+          nowIso,
+          false,
+        );
+        migratedFiles.push({
+          sourcePath: streamed.migratedFile.sourcePath,
+          backupPath: streamed.migratedFile.backupPath,
+          namespace: "transcript_turns",
+          key: "default",
+        });
+      }
+    } else if (fs.existsSync(`${webTurnsJsonlPath}.migrated.bak`)) {
+      alreadyMigratedCount++;
+    } else {
+      skippedMissingCount++;
+    }
+
     if (stagedImports.length === 0 && duoKgPayloads.length === 0) {
       return {
-        migratedFiles: [],
+        migratedFiles,
         skippedMissingCount,
         alreadyMigratedCount,
         importedLegacyKgNodes,
+        migratedTranscriptTurns,
+        backfilledNeverDecayNodes,
       };
     }
 
@@ -3249,7 +3340,6 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
       throw err;
     }
 
-    const migratedFiles: LegacyJsonMigrationSummary["migratedFiles"] = [];
     for (const item of stagedImports) {
       const bakPath = `${item.spec.filePath}.migrated.bak`;
       try {
@@ -3290,6 +3380,8 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
       skippedMissingCount,
       alreadyMigratedCount,
       importedLegacyKgNodes,
+      migratedTranscriptTurns,
+      backfilledNeverDecayNodes,
     };
   }
 

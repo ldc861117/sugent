@@ -869,7 +869,8 @@ const GEMINI_MCP_TOOLS: readonly GeminiConnectedMcpToolDef[] = [
         },
         days_back: {
           type: "number",
-          description: "How many days of chat history to search when include_chat_history is true (default 30).",
+          description:
+            "Optional day window for chat history; omit to search full multi-year FTS5 history (including Google Takeout archives) when query has keywords.",
         },
         max_nodes: {
           type: "number",
@@ -1127,11 +1128,14 @@ export class GeminiConnectedMcpServer {
       const ledgerCtx = this.opts.ledger.queryContext(query, "owner_private");
       const ledgerSnap = this.opts.ledger.snapshotForCaller("owner_private");
       const includeChats = args.include_chat_history !== false;
-      const daysBack = Math.min(365, Math.max(1, Number(args.days_back ?? 30) || 30));
+      const explicitDaysBack =
+        args.days_back !== undefined && Number.isFinite(Number(args.days_back))
+          ? Math.min(36_500, Math.max(1, Number(args.days_back)))
+          : undefined;
       const chatHistory = includeChats
         ? this.opts.chatRecall.recallChatHistory({
             query,
-            daysBack,
+            ...(explicitDaysBack !== undefined ? { daysBack: explicitDaysBack } : {}),
             channel: "all",
             limit: 12,
             ownerOnly: true,

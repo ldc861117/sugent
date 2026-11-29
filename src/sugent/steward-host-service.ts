@@ -739,8 +739,10 @@ export class SugentStewardHostService {
     });
     this.chatRecall = opts.chatRecall ?? new ChatTranscriptRecallService({
       dataDir: opts.dataDir,
+      atlas: this.atlas,
       nowMs: () => Date.parse(this.nowIsoFn()) || Date.now(),
     });
+    this.chatRecall.attachAtlas(this.atlas);
     const wechatEnvoyCfg = resolveWeChatEnvoyConfig(opts.wechatEnvoyEnv ?? process.env);
     this.groupScribe = new GroupChatScribe({
       dataDir: opts.dataDir,
@@ -1114,6 +1116,7 @@ export class SugentStewardHostService {
     this.unsubscribeKgDelta();
     this.postTurnDigester.dispose();
     this.duoCrystallizer.dispose();
+    this.chatRecall.close();
     try {
       this.atlas.close();
     } catch {

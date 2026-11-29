@@ -7,6 +7,7 @@ import {
   DomainPackValidationError,
   EpistemicDigestionLoop,
   PolicyTighteningError,
+  STEWARD_LLM_TOOLS,
   StereoscopicAtlas,
   SugentKnowledgeGraph,
   SugentStewardHostService,
@@ -756,6 +757,145 @@ describe("Wave P9.1 — Unified Microkernel, 10->4 Atlas Convergence & Declarati
 
       expect(host.restoreDomainPack("airtoken-quant")).toBe(true);
       expect(host.domainPacks.listActivePacks().some((p) => p.packId === "airtoken-quant")).toBe(true);
+    } finally {
+      host.dispose();
+    }
+  });
+
+  it("P9.1a+c (Takeout 11.7w-turn hardening): streams steward-web-turns.jsonl into transcript_turns_fts (0 MB heap cache, 10->3), unlocks >2-year keyword recall + gemini_app enum, and backfills pre-P9.0c gemini:takeout:* decay_policy='never'", async () => {
+    const dataDir = makeTmpDir("sugent-p9-1-takeout-fts-");
+    const homeDir = makeTmpDir("sugent-p9-1-takeout-home-");
+    const stewardshipDir = path.join(dataDir, "sugent-stewardship");
+    const atlasDir = path.join(stewardshipDir, "atlas");
+    fs.mkdirSync(stewardshipDir, { recursive: true, mode: 0o700 });
+
+    // 1. Simulate pre-P9.0c GCE state: gemini:takeout:* node persisted with legacy decay_policy = 'default'
+    const preAtlas = new StereoscopicAtlas(atlasDir);
+    preAtlas.applyDelta(
+      {
+        nodes: [
+          {
+            id: "gemini:takeout:gem_early_import_1014z",
+            plane: "domain_work:default",
+            stratum: "digested_state",
+            kind: "project",
+            name: "2024 跨年量化风控笔记",
+            summary: "早于 P9.0c 几分钟导入的存量 Takeout 节点",
+            tags: ["gemini_app", "gemini_takeout"],
+            principalAcl: ["sugent_self", "owner:M"],
+            sourceTrust: "llm_inferred",
+            confidence: 0.75,
+          },
+        ],
+        writeAuthority: "external_ingested",
+      },
+      "2024-03-15T10:00:00.000Z",
+    );
+    // Force legacy column value 'default' exactly as 1f73f01 left it on disk
+    preAtlas
+      .getDatabaseHandle()
+      .prepare("UPDATE atlas_nodes SET decay_policy = 'default' WHERE id = ?")
+      .run("gemini:takeout:gem_early_import_1014z");
+    preAtlas.close();
+
+    // 2. Seed legacy steward-web-turns.jsonl with multi-year (2023 & 2024) Gemini Takeout turns + recent web_ui turns
+    const legacyWebTurnsJsonl = path.join(stewardshipDir, "steward-web-turns.jsonl");
+    const ts2023Ms = Date.parse("2023-06-18T09:00:00.000Z");
+    const ts2024Ms = Date.parse("2024-04-10T14:20:00.000Z");
+    const lines = [
+      JSON.stringify({
+        channel: "gemini_app",
+        peerId: "gem_2023_contract",
+        role: "user",
+        content: "2023年外贸设备采购合同里的连带责任免责上限怎么约定？",
+        createdAtMs: ts2023Ms,
+      }),
+      JSON.stringify({
+        channel: "gemini_app",
+        peerId: "gem_2023_contract",
+        role: "assistant",
+        content: "建议明确约定连带责任赔偿上限不超过当期已付货款总额的 100%，不承担间接停产损失。",
+        createdAtMs: ts2023Ms + 1_000,
+      }),
+      JSON.stringify({
+        channel: "gemini_app",
+        peerId: "gem_2024_camping",
+        role: "user",
+        content: "推荐一款高原防风双层涂硅露营帐篷",
+        createdAtMs: ts2024Ms,
+      }),
+      JSON.stringify({
+        channel: "gemini_app",
+        peerId: "gem_2024_camping",
+        role: "assistant",
+        content: "双硅铝杆自立帐篷总重 1.6kg，抗 8 级阵风。",
+        createdAtMs: ts2024Ms + 1_000,
+      }),
+    ];
+    fs.writeFileSync(legacyWebTurnsJsonl, `${lines.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
+
+    const nowIso = "2026-11-29T12:00:00.000Z";
+    const nowMs = Date.parse(nowIso);
+    const host = new SugentStewardHostService({
+      dataDir,
+      homeDir,
+      knowledgeGraph: new SugentKnowledgeGraph(":memory:"),
+      localBudgets: new LocalBudgetLedger(dataDir),
+      nowIso: () => nowIso,
+    });
+
+    try {
+      // A. steward-web-turns.jsonl was streamed into atlas.db transcript_turns + FTS5 and frozen to .migrated.bak (0o400)
+      expect(fs.existsSync(legacyWebTurnsJsonl)).toBe(false);
+      expect(fs.existsSync(`${legacyWebTurnsJsonl}.migrated.bak`)).toBe(true);
+      expect(fs.statSync(`${legacyWebTurnsJsonl}.migrated.bak`).mode & 0o777).toBe(0o400);
+      expect("webTurnsCache" in (host.chatRecall as unknown as Record<string, unknown>)).toBe(false);
+
+      // B. Pre-P9.0c gemini:takeout:* node was automatically backfilled to decayPolicy === 'never' (zero 900-day decay!)
+      const backfilledNode = host.atlas.getNode("gemini:takeout:gem_early_import_1014z");
+      expect(backfilledNode?.decayPolicy).toBe("never");
+      const recallBackfilled = host.atlas.recallStereoscopic("2024 跨年量化风控笔记", {
+        callerPrincipals: ["owner:M"],
+        nowIso,
+      });
+      expect(recallBackfilled.nodes.some((n) => n.id === "gemini:takeout:gem_early_import_1014z")).toBe(true);
+
+      // C. Multi-year (>1,250 days ago, 2023-06) keyword query WITHOUT daysBack hits FTS5 + paired assistant context!
+      const crossYearRecall = host.recallChatHistory({
+        query: "连带责任免责上限",
+        nowMs,
+      });
+      expect(crossYearRecall.ok).toBe(true);
+      expect(crossYearRecall.totalMatched).toBe(2);
+      expect(crossYearRecall.channelsCovered).toContain("gemini_app");
+      expect(crossYearRecall.items.map((i) => i.snippet).join("\n")).toContain("不超过当期已付货款总额的 100%");
+
+      // 2-char CJK query ("露营") across 2024 archive also hits FTS5 with channel='gemini_app'
+      const twoCharCjkRecall = host.recallChatHistory({
+        query: "露营",
+        channel: "gemini_app",
+        nowMs,
+      });
+      expect(twoCharCjkRecall.totalMatched).toBe(2);
+      expect(twoCharCjkRecall.items.map((i) => i.snippet).join("\n")).toContain("1.6kg");
+
+      // D. StewardLlmAgent recall_chat_history tool schema includes "gemini_app" in channel enum
+      const recallTool = STEWARD_LLM_TOOLS.find((t) => t.function.name === "recall_chat_history");
+      const channelEnum = (
+        recallTool?.function.parameters.properties as { channel?: { enum?: string[] } } | undefined
+      )?.channel?.enum;
+      expect(channelEnum).toContain("gemini_app");
+
+      // E. Recording new turns writes strictly to atlas.db without recreating steward-web-turns.jsonl
+      host.chatRecall.recordDirectStewardTurn({
+        channel: "gemini_app",
+        peerId: "gem_live_2026",
+        role: "user",
+        content: "2026 实时同步测试句子",
+        createdAtMs: nowMs - 5_000,
+      });
+      expect(fs.existsSync(legacyWebTurnsJsonl)).toBe(false);
+      expect(host.recallChatHistory({ query: "实时同步测试句子", channel: "gemini_app", nowMs }).totalMatched).toBe(1);
     } finally {
       host.dispose();
     }
