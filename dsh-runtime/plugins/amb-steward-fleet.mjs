@@ -39,13 +39,26 @@ export function apply(ctx) {
       action: {
         type: 'string',
         required: true,
-        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'dispatch_coding', 'complete_todo'],
-        description: 'Operation: overview, read_doc, panoramic_portrait, recall_memory, dispatch_coding, or complete_todo.',
+        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'dispatch_coding', 'complete_todo', 'director_synergy'],
+        description: 'Operation: overview, read_doc, panoramic_portrait, recall_memory, dispatch_coding, complete_todo, or director_synergy.',
       },
       projectQuery: {
         type: 'string',
         description: 'Project name/slug filter or target (e.g. Andy-web, self-a-web, sugent, airtoken).',
       },
+      additionalProjects: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional extra repo names/keys when dispatch_coding spans multiple coupled repositories.',
+      },
+      subAction: {
+        type: 'string',
+        description: 'Sub-action for director_synergy: status, respond_pause, approve_release, correct_proxy, or audit_closeout.',
+      },
+      pauseId: { type: 'string', description: 'Optional pauseId for director_synergy respond_pause.' },
+      releaseId: { type: 'string', description: 'Optional releaseId for director_synergy approve_release.' },
+      replyText: { type: 'string', description: 'Owner reply or proxy correction text for director_synergy.' },
+      topicKey: { type: 'string', description: 'Optional topicKey for director_synergy correct_proxy.' },
       query: {
         type: 'string',
         description: 'Search query for recall_memory across StereoscopicAtlas, 5D ledger, and Duo space.',

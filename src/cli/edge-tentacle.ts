@@ -145,22 +145,29 @@ export function parseEdgeTentacleCliConfig(
   };
 }
 
-function resolveWorkspacePathForCommand(cmd: EdgeQueuedCommand, projectsDirs: readonly string[]): string | undefined {
-  if (cmd.workspaceHint) {
-    for (const root of projectsDirs) {
-      const candidate = path.join(root, path.basename(cmd.workspaceHint));
-      if (fs.existsSync(candidate)) return candidate;
+function resolveHintPath(hint: string, projectsDirs: readonly string[]): string | undefined {
+  const clean = hint.trim();
+  if (!clean) return undefined;
+  const short = clean.split(/[/:]/).pop();
+  for (const root of projectsDirs) {
+    const byHint = path.join(root, path.basename(clean));
+    if (fs.existsSync(byHint)) return byHint;
+    if (short && fs.existsSync(root)) {
+      const match = fs.readdirSync(root).find((e) => e.toLowerCase() === short.toLowerCase());
+      if (match) return path.join(root, match);
     }
   }
+  return undefined;
+}
+
+function resolveWorkspacePathForCommand(cmd: EdgeQueuedCommand, projectsDirs: readonly string[]): string | undefined {
+  if (cmd.workspaceHint) {
+    const resolved = resolveHintPath(cmd.workspaceHint, projectsDirs);
+    if (resolved) return resolved;
+  }
   if (cmd.projectKey) {
-    const slug = cmd.projectKey.split(/[/:]/).pop();
-    if (slug) {
-      for (const root of projectsDirs) {
-        const entries = fs.existsSync(root) ? fs.readdirSync(root) : [];
-        const match = entries.find((e) => e.toLowerCase() === slug.toLowerCase());
-        if (match) return path.join(root, match);
-      }
-    }
+    const resolved = resolveHintPath(cmd.projectKey, projectsDirs);
+    if (resolved) return resolved;
   }
   return projectsDirs[0];
 }
@@ -241,27 +248,39 @@ export async function runEdgeTentacleMain(
         },
         dispatchAntigravity: async (cmd) => {
           const prompt = cmd.prompt || cmd.summary || cmd.title;
+          const isRemote = cmd.executionTarget === "antigravity_remote_sandbox";
+          const executionMode = cmd.delegationMode === "native_plan" ? "plan" : undefined;
           if (cmd.action === "dispatch_antigravity_resume" && cmd.conversationId) {
             const res = await dispatcher.resumeSession({
               conversationId: cmd.conversationId,
               content: prompt,
               title: cmd.title,
+              ...(isRemote ? { remoteAgent: true } : {}),
+              ...(cmd.remoteProject ? { remoteProject: cmd.remoteProject } : {}),
+              ...(executionMode ? { executionMode } : {}),
             });
             return {
               ok: res.ok,
               summary: res.ok ? `已唤醒会话 ${cmd.conversationId.slice(0, 8)}` : (res.message ?? res.errorCode ?? "resume_failed"),
-              conversationId: cmd.conversationId,
+              conversationId: res.conversationId ?? cmd.conversationId,
             };
           }
           const ws = resolveWorkspacePathForCommand(cmd, cfg.projectsDirs);
+          const additionalWorkspacePaths = (cmd.additionalWorkspaceHints ?? [])
+            .map((h) => resolveHintPath(h, cfg.projectsDirs))
+            .filter((p): p is string => Boolean(p) && p !== ws);
           const res = await dispatcher.startNewSession({
             prompt,
             title: cmd.title,
             ...(ws ? { workspacePath: ws } : {}),
+            ...(additionalWorkspacePaths.length > 0 ? { additionalWorkspacePaths } : {}),
+            ...(executionMode ? { executionMode } : {}),
+            ...(isRemote ? { remoteAgent: true } : {}),
+            ...(cmd.remoteProject ? { remoteProject: cmd.remoteProject } : {}),
           });
           return {
             ok: res.ok,
-            summary: res.ok ? `已在 ${cfg.nodeId} 启动新会话` : (res.message ?? res.errorCode ?? "start_failed"),
+            summary: res.ok ? `已在 ${isRemote ? "Antigravity Remote" : cfg.nodeId} 启动新会话` : (res.message ?? res.errorCode ?? "start_failed"),
             ...(res.conversationId ? { conversationId: res.conversationId } : {}),
           };
         },

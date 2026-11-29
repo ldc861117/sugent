@@ -179,9 +179,11 @@ export interface StewardLlmToolsPort<TWorkbench extends StewardWorkbenchLike = S
     title: string;
     prompt: string;
     projectQuery?: string;
+    projectQueries?: string[];
     conversationId?: string;
     workspaceHint?: string;
   }): Promise<{ ok: boolean; command?: EdgeQueuedCommand; nodes?: EdgeNodeStatus[]; errorCode?: string; message?: string }> | { ok: boolean; command?: EdgeQueuedCommand; nodes?: EdgeNodeStatus[]; errorCode?: string; message?: string };
+  executeDirectorSynergyOp?(subAction: string, args: Record<string, unknown>): Promise<Record<string, unknown>>;
   analyzeForwardedChat?(input: {
     rawForwardedText: string;
     ownerName?: string;
@@ -458,7 +460,12 @@ const LLM_TOOLS = [
       parameters: {
         type: "object",
         properties: {
-          action: { type: "string", enum: ["overview", "read_doc", "propose_inbox"] },
+          action: { type: "string", enum: ["overview", "read_doc", "propose_inbox", "director_synergy"] },
+          subAction: { type: "string", description: "action='director_synergy' 时的子动作：status / respond_pause / approve_release / correct_proxy / audit_closeout" },
+          replyText: { type: "string", description: "主理人拍板答复或代拍纠偏反馈" },
+          pauseId: { type: "string", description: "待拍板暂停卡 ID" },
+          releaseId: { type: "string", description: "待签批上线交卷卡 ID" },
+          topicKey: { type: "string", description: "代拍纠偏主题键" },
           projectQuery: { type: "string", description: "按项目名称或关键词筛选项目（如 airtoken、sugent、Andy-web、self-a-web）" },
           docPath: { type: "string", description: "action='read_doc' 时的治理文档相对路径，默认 ROADMAP.md，也可为 TASKS.md、STATUS.md、AGENTS.md 或 docs/plans/*.md" },
           title: { type: "string", description: "排期或派单草案标题" },
@@ -1141,6 +1148,14 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
     domain: CallerAccessDomain,
   ): Promise<Record<string, unknown>> {
     const act = String(args.action ?? "overview");
+    if (act === "director_synergy") {
+      if (domain !== "owner_private") {
+        return { ok: false, errorCode: "OWNER_ONLY_TOOL", reason: "总导演协同操作仅限主理人私域调用" };
+      }
+      const fn = this.opts.toolsPort.executeDirectorSynergyOp;
+      if (!fn) return { ok: false, errorCode: "DIRECTOR_SYNERGY_UNAVAILABLE" };
+      return fn(String(args.subAction ?? "status"), args);
+    }
     if (act === "read_doc") {
       if (domain !== "owner_private") {
         return { ok: false, errorCode: "OWNER_ONLY_TOOL", reason: "跨节点读取项目治理文档仅限主理人私域调用" };

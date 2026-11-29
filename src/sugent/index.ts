@@ -80,3 +80,4 @@ export * from "./memory-capability-eval.js";
 export * from "./memory-calibrated-judges.js";
 export * from "./duo-federation-contract.js";
 export * from "./panoramic-confidant.js";
+export * from "./director-synergy-orchestrator.js";

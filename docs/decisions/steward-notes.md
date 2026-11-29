@@ -131,3 +131,10 @@
    - 上游 `shell.css` 固定 `clamp(220px, ..., 36vw)` 双列网格，手机窄屏下左侧栏强制占走 220px 且无折叠入口。在 `<= 760px` 切换为单列 `100dvh` 视口并将 `.side` 升为侧滑抽屉，严格遵循侧栏/抽屉双态规范：仅在移动抽屉态动态挂载 `role="dialog"`、`aria-modal="true"` 与主内容区 `<main inert>`，桌面常驻态移除对话框语义；非对话视图（管家总览、星图、工坊、设置、需要你）自动渲染 `.mobile-top-bar`，消除手机进入子页面后无法切分页或返回对话的死胡同。
 2. **首帧本地防闪烁（FOUC）+ `/settings` 显式标志双向对齐**：
    - 将 `theme` 与 `appearance`（剥离屏幕相关的 `sideW`/`panelW` 像素列宽）接入 `config.json` 与 `/settings`，保留首帧同步读取 `localStorage` 与 `<meta name="color-scheme">` 防白闪；通过 `themeExplicit` / `appearanceExplicit` 区分“服务端未初始化默认 `system`”与“用户已显式设定”，桌面端已有非默认缓存时自动单次回填服务端，避免首次升级把用户已选主题冲回 `system`。
+
+## 2026-11-29 Wave P7：总导演研发闭环、多仓双向挂靠与 Antigravity Remote 云端沙盒协同
+
+1. **三方边界与四档派活（拒绝外层盲拆，兼容原生 `agy` 多仓与计划模式）**：
+   - Sugent 担任驻场甲方幕僚长，按复杂度在 `planAntigravityDelegation` 自动选定 `fast_fix` / `native_plan`（`--mode plan`） / `multi_repo_joint`（`--add-dir` 多仓联合） / `tasks_queue_teamwork`（`TASKS.md` `#slug + AC` 与 `[我]` 真人待办分离）。多仓联合会话严禁在看板生造拼盘项目，而是由 `scanLocalProjectsForEdge` 双向挂靠回各自单仓名下并附 `jointRepoPeers`，收尾时由 `auditMultiRepoCloseout` 逐仓防漏点验（任一仓有未提交改动或门禁失败即打回）。
+2. **经验动态代拍（纠偏即收紧）+ 两级上线门禁 + Antigravity Remote 解耦**：
+   - `DirectorSynergyOrchestrator` 结合 `EpistemicDigestionLoop` 对已结晶纯工程细节自动代拍并留痕，一旦被主理人纠正立即 `falsified` 并锁定回 `ask_owner`；完工区分常规内部小改直发与核心底座/公开展示必审签批；结合行程语义/35 分钟待办/双人护窗提前将任务切入官方 **Antigravity Remote 云端沙盒**（`agy --remote-agent`，零占用 GCE 实盘主机内存），并保护离线未推送本地脏改动现场。

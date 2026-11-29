@@ -233,6 +233,16 @@ export interface OpsStewardProjectItem {
   recentPlans?: OpsRepoPlanDocSummary[];
   gitSync?: OpsRepoGitSyncSummary;
   tasksSummary?: OpsRepoTasksSummary;
+  runningSessions?: Array<{
+    conversationId: string;
+    title: string;
+    stepCount: number;
+    activeSubagentCount: number;
+    subagentCount?: number;
+    lastModifiedMs?: number;
+    nodeId?: string;
+    jointRepoPeers?: string[];
+  }>;
 }
 
 export interface OpsPublicConciergeItem {

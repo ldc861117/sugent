@@ -49,6 +49,7 @@ export interface EdgeRunningSessionSummary {
   subagentCount?: number;
   lastModifiedMs?: number;
   nodeId?: string;
+  jointRepoPeers?: string[];
 }
 
 export interface EdgeProjectPulseItem extends OpsStewardProjectItem {
@@ -131,6 +132,16 @@ export interface EdgeNodeStatus {
   projectCount: number;
 }
 
+export type EdgeDelegationMode =
+  | "fast_fix"
+  | "native_plan"
+  | "multi_repo_joint"
+  | "tasks_queue_teamwork";
+
+export type EdgeExecutionTarget =
+  | "local_antigravity"
+  | "antigravity_remote_sandbox";
+
 export interface EdgeQueuedCommand extends OpsRemoteCommand {
   id: string;
   targetNodeId: string;
@@ -141,6 +152,10 @@ export interface EdgeQueuedCommand extends OpsRemoteCommand {
   conversationId?: string;
   projectKey?: string;
   workspaceHint?: string;
+  additionalWorkspaceHints?: string[];
+  delegationMode?: EdgeDelegationMode;
+  executionTarget?: EdgeExecutionTarget;
+  remoteProject?: string;
   docPath?: string;
   docContent?: string;
   status: EdgeCommandStatus;
@@ -177,6 +192,10 @@ export interface EdgeEnqueueCommandInput {
   conversationId?: string;
   projectKey?: string;
   workspaceHint?: string;
+  additionalWorkspaceHints?: string[];
+  delegationMode?: EdgeDelegationMode;
+  executionTarget?: EdgeExecutionTarget;
+  remoteProject?: string;
   docPath?: string;
   createdAtIso?: string;
 }
@@ -1446,15 +1465,37 @@ export function scanLocalProjectsForEdge(opts: ScanLocalProjectsForEdgeOptions):
     }
   }
 
+  const dirDisplayMap = new Map<string, string>();
+  for (const dir of candidateDirs) {
+    dirDisplayMap.set(dir, kanbanMeta?.registeredNames.get(dir) || path.basename(dir));
+  }
+  const sessionMountedDirs = (s: EdgeSessionPulseInput): string[] => {
+    const dirs: string[] = [];
+    const seen = new Set<string>();
+    const rawList = [s.workspaceRoot, ...(s.workspaceUris ?? [])].filter((x): x is string => Boolean(x));
+    for (const raw of rawList) {
+      if (/(?:^|\/)worktrees\/|\/subagents\//.test(raw.replace(/\\/g, "/"))) continue;
+      const norm = uriToNormalizedFsPath(raw);
+      if (!norm || seen.has(norm)) continue;
+      if (dirDisplayMap.has(norm) || fs.existsSync(norm)) {
+        seen.add(norm);
+        dirs.push(norm);
+      }
+    }
+    return dirs;
+  };
+
   const out: EdgeProjectPulseItem[] = [];
   for (const repoDir of candidateDirs) {
     const rawKey = deriveProjectKeyFromRepo(repoDir, opts.nodeId);
     const tier = opts.resolveTier ? opts.resolveTier(rawKey, repoDir) : defaultTier;
-    const displayName = kanbanMeta?.registeredNames.get(repoDir) || path.basename(repoDir);
+    const displayName = dirDisplayMap.get(repoDir) || path.basename(repoDir);
 
-    const matchingSessions = (opts.sessions ?? []).filter(
-      (s) => s.projectKey === rawKey || (s.workspaceRoot && path.resolve(s.workspaceRoot) === repoDir),
-    );
+    const matchingSessions = (opts.sessions ?? []).filter((s) => {
+      if (s.projectKey === rawKey) return true;
+      if (s.workspaceRoot && path.resolve(s.workspaceRoot) === repoDir) return true;
+      return sessionMountedDirs(s).includes(repoDir);
+    });
     const runningSessions = matchingSessions.filter((s) => s.isRunning);
     const latestSessionMs = matchingSessions.reduce((mx, s) => Math.max(mx, s.lastModifiedMs ?? 0), 0);
     const recentSteps72h = matchingSessions
@@ -1580,16 +1621,26 @@ export function scanLocalProjectsForEdge(opts: ScanLocalProjectsForEdgeOptions):
       continue;
     }
 
+    const jointPeersForSession = (s: EdgeSessionPulseInput): string[] =>
+      sessionMountedDirs(s)
+        .filter((d) => d !== repoDir)
+        .map((d) => redactLocalPaths(dirDisplayMap.get(d) || path.basename(d)))
+        .filter(Boolean);
+
     const landed = (parsedStatus?.landed ?? []).slice(0, 6).map(redactLocalPaths);
     const nextActions = (parsedStatus?.nextActions ?? []).slice(0, 6).map(redactLocalPaths);
     const blockers = (parsedStatus?.blockers ?? []).slice(0, 4).map(redactLocalPaths);
     const inflight = [
-      ...runningSessions.slice(0, 5).map((s) => ({
-        text: redactLocalPaths(s.title || s.conversationId.slice(0, 8)),
-        nodeId: opts.nodeId,
-        surface: "antigravity",
-        updatedAt: nowIso,
-      })),
+      ...runningSessions.slice(0, 5).map((s) => {
+        const peers = jointPeersForSession(s);
+        const rawTitle = redactLocalPaths(s.title || s.conversationId.slice(0, 8));
+        return {
+          text: peers.length > 0 ? `[联合联调: +${peers.join(",")}] ${rawTitle}` : rawTitle,
+          nodeId: opts.nodeId,
+          surface: "antigravity",
+          updatedAt: nowIso,
+        };
+      }),
       ...(parsedStatus?.inflight ?? []).slice(0, 5).map((it) => ({
         text: redactLocalPaths(it.text),
         nodeId: opts.nodeId,
@@ -1639,15 +1690,19 @@ export function scanLocalProjectsForEdge(opts: ScanLocalProjectsForEdgeOptions):
       ...(tasksSummary ? { tasksSummary } : {}),
       ...(runningSessions.length > 0
         ? {
-            runningSessions: runningSessions.slice(0, 6).map((s) => ({
-              conversationId: s.conversationId,
-              title: redactLocalPaths(s.title || s.conversationId.slice(0, 8)),
-              stepCount: s.stepCount,
-              activeSubagentCount: s.activeSubagentCount,
-              ...(s.subagentCount !== undefined ? { subagentCount: s.subagentCount } : {}),
-              ...(s.lastModifiedMs !== undefined ? { lastModifiedMs: s.lastModifiedMs } : {}),
-              nodeId: opts.nodeId,
-            })),
+            runningSessions: runningSessions.slice(0, 6).map((s) => {
+              const peers = jointPeersForSession(s);
+              return {
+                conversationId: s.conversationId,
+                title: redactLocalPaths(s.title || s.conversationId.slice(0, 8)),
+                stepCount: s.stepCount,
+                activeSubagentCount: s.activeSubagentCount,
+                ...(s.subagentCount !== undefined ? { subagentCount: s.subagentCount } : {}),
+                ...(s.lastModifiedMs !== undefined ? { lastModifiedMs: s.lastModifiedMs } : {}),
+                nodeId: opts.nodeId,
+                ...(peers.length > 0 ? { jointRepoPeers: peers } : {}),
+              };
+            }),
           }
         : {}),
     });
@@ -1923,6 +1978,10 @@ export class EdgeTentacleHub {
       ...(input.conversationId ? { conversationId: input.conversationId } : {}),
       ...(input.projectKey ? { projectKey: input.projectKey } : {}),
       ...(input.workspaceHint ? { workspaceHint: input.workspaceHint } : {}),
+      ...(input.additionalWorkspaceHints?.length ? { additionalWorkspaceHints: [...input.additionalWorkspaceHints] } : {}),
+      ...(input.delegationMode ? { delegationMode: input.delegationMode } : {}),
+      ...(input.executionTarget ? { executionTarget: input.executionTarget } : {}),
+      ...(input.remoteProject ? { remoteProject: input.remoteProject } : {}),
       ...(input.docPath ? { docPath: input.docPath } : {}),
       status: "pending",
       createdAtIso: nowIso,

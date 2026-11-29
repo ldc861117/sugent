@@ -24,8 +24,17 @@ import {
   LocalDiffCanonPublisher,
   PrivacyFilteredOpsProjectionSink,
   type AgentApiRunner,
+  type AgyCliRunner,
   type DispatchOutcome,
 } from "./antigravity-dispatcher.js";
+import {
+  DirectorSynergyOrchestrator,
+  auditMultiRepoCloseout,
+  decideExecutionEnvironment,
+  inspectMultiRepoPreflight,
+  planAntigravityDelegation,
+  type AntigravityDelegationMode,
+} from "./director-synergy-orchestrator.js";
 import { CausalLedger, resolveUnifiedCausalLedgerDir } from "./causal-ledger.js";
 import { resolveSugentGatewayConfig, selectModelForRole } from "./gateway.js";
 import {
@@ -225,6 +234,7 @@ export interface SugentStewardHostServiceOptions {
   fleetStatePath?: string;
   sidecarsDir?: string;
   agentApiRunner?: AgentApiRunner;
+  agyRunner?: AgyCliRunner;
   llmFetch?: typeof fetch;
   recordUsageUsd?: (usd: number) => void;
   nowIso?: () => string;
@@ -544,6 +554,7 @@ export class SugentStewardHostService {
   readonly gardenerStore: GardenerStateStore;
   readonly postTurnDigester: PostTurnDigester;
   readonly mindLoop: EpistemicDigestionLoop;
+  readonly directorSynergy: DirectorSynergyOrchestrator;
   private readonly airtokenOpsMethods: ReturnType<typeof buildAirTokenBridgeMethods>;
   private readonly homeDir: string;
   private lastBootNotice?: PostBootNotice;
@@ -615,6 +626,7 @@ export class SugentStewardHostService {
     });
     this.dispatcher = new AntigravityDispatcher({
       runner: opts.agentApiRunner,
+      ...(opts.agyRunner ? { agyRunner: opts.agyRunner } : {}),
       ...(opts.homeDir && !opts.agentApiRunner
         ? { binPath: path.join(homeDir, ".gemini", "antigravity", "bin", "agentapi") }
         : {}),
@@ -858,6 +870,7 @@ export class SugentStewardHostService {
         proposeOpsInbox: (input) => this.proposeOpsInbox(input),
         recallChatHistory: (input) => this.recallChatHistory(input),
         dispatchEdgeAntigravity: (input) => this.dispatchEdgeAntigravity(input),
+        executeDirectorSynergyOp: (sub, args) => this.executeDirectorSynergyOp(sub, args),
         analyzeForwardedChat: (input) => this.ingestForwardedWeixinChat(input),
         manageWeChatEnvoy: (input) => this.executeWeChatEnvoyToolAction(input),
         manageAirTokenOps: (input) => this.executeAirTokenOpsToolAction(input),
@@ -884,6 +897,11 @@ export class SugentStewardHostService {
     this.mindLoop = new EpistemicDigestionLoop({
       stewardDir,
       atlas: this.atlas,
+      nowIso: this.nowIsoFn,
+    });
+    this.directorSynergy = new DirectorSynergyOrchestrator({
+      dataDir: opts.dataDir,
+      mindLoop: this.mindLoop,
       nowIso: this.nowIsoFn,
     });
     this.postTurnDigester = new PostTurnDigester({
@@ -1190,6 +1208,20 @@ export class SugentStewardHostService {
         duoAnchors: this.getOwnerDuoAnchors(),
         nowIso: this.nowIsoFn(),
       });
+      const trimmedTurn = input.text.trim();
+      const synSnap = this.directorSynergy.getStatusSnapshot();
+      if (
+        Object.keys(synSnap.proxyTrails).length > 0 &&
+        /(?:代拍错了|选错了.*先问我|以后这种.*问我|不该替我选|以后先请示)/i.test(trimmedTurn)
+      ) {
+        this.directorSynergy.recordOwnerProxyCorrection({ ownerFeedback: trimmedTurn, nowIso: this.nowIsoFn() });
+      }
+      if (
+        synSnap.pendingReleases.length > 0 &&
+        /^(?:发吧|同意上线|批准上线|确认上线|推主线|上线吧)[！!。\s]*$/i.test(trimmedTurn)
+      ) {
+        this.directorSynergy.approvePendingRelease({ approve: true, nowIso: this.nowIsoFn() });
+      }
     }
     const llmOut = await this.llmAgent.runTurn({
       text: input.text,
@@ -2662,46 +2694,119 @@ export class SugentStewardHostService {
     return this.chatRecall.recallChatHistory(input);
   }
 
+  private resolveProjectsForDispatch(input: { projectQuery?: string; projectQueries?: readonly string[]; title: string; prompt: string }) {
+    const all = this.getMergedOpsFleetSnapshot()?.projects ?? [];
+    const queries = [...(input.projectQueries ?? []), ...(input.projectQuery ? [input.projectQuery] : [])]
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    const matched = new Map<string, (typeof all)[number]>();
+    for (const q of queries) {
+      const hit = all.find((p) => `${p.displayName ?? ""} ${p.projectKey}`.toLowerCase().includes(q));
+      if (hit) matched.set(hit.projectKey, hit);
+    }
+    if (matched.size <= 1) {
+      const hay = `${input.title} ${input.prompt}`.toLowerCase();
+      for (const p of all) {
+        const short = p.projectKey.split(/[/:]/).pop()?.toLowerCase() ?? "";
+        const disp = (p.displayName ?? "").toLowerCase();
+        if ((short.length >= 3 && hay.includes(short)) || (disp.length >= 3 && hay.includes(disp))) {
+          matched.set(p.projectKey, p);
+        }
+      }
+    }
+    return Array.from(matched.values());
+  }
+
   dispatchEdgeAntigravity(input: {
     targetNodeId?: string;
     mode?: "new" | "resume";
     title: string;
     prompt: string;
     projectQuery?: string;
+    projectQueries?: string[];
+    explicitDelegationMode?: AntigravityDelegationMode;
+    cloudUnmountedProjectKeys?: string[];
     conversationId?: string;
     workspaceHint?: string;
-  }): { ok: boolean; command: EdgeQueuedCommand; nodes: EdgeNodeStatus[]; message: string } {
-    const fleet = this.getMergedOpsFleetSnapshot();
-    const q = String(input.projectQuery ?? "").trim().toLowerCase();
-    const matchedProj = q
-      ? fleet?.projects.find((p) => `${p.displayName ?? ""} ${p.projectKey}`.toLowerCase().includes(q))
-      : undefined;
+  }): {
+    ok: boolean;
+    deferred?: boolean;
+    command: EdgeQueuedCommand;
+    nodes: EdgeNodeStatus[];
+    message: string;
+    delegationPlan?: ReturnType<typeof planAntigravityDelegation>;
+    envDecision?: ReturnType<typeof decideExecutionEnvironment>;
+    preflight?: ReturnType<typeof inspectMultiRepoPreflight>;
+  } {
+    const matchedProjects = this.resolveProjectsForDispatch(input);
+    const primaryProj = matchedProjects[0];
+    const nodes = this.edgeHub.listNodes();
+    const localNodeOnline = nodes.length === 0 ? true : nodes.some((n) => n.online);
+    const snap = this.ledger.snapshotForCaller("owner_private");
+    const delegationPlan = planAntigravityDelegation({
+      title: input.title,
+      requestText: input.prompt,
+      matchedProjects,
+      activeGoals: snap.goals,
+      guardrails: snap.guardrails,
+      calibratedLessons: this.mindLoop.getCalibratedLessons(4),
+      ...(input.explicitDelegationMode ? { explicitMode: input.explicitDelegationMode } : {}),
+    });
+    const preflight = inspectMultiRepoPreflight(matchedProjects, input.conversationId);
+    const envDecision = decideExecutionEnvironment({
+      requestText: `${input.title}\n${input.prompt}`,
+      delegationMode: delegationPlan.mode,
+      localNodeOnline,
+      matchedProjects,
+      openCommitments: snap.commitments,
+      duoProtectedWindows: this.getOwnerDuoAnchors()
+        .flatMap((a) => [a.title, a.detail, ...(a.protectedWindowKeywords ?? [])])
+        .filter(Boolean),
+      recentOwnerTurns: this.recentStewardTurns.filter((t) => t.role === "user").map((t) => t.content),
+      nowIso: this.nowIsoFn(),
+      ...(input.cloudUnmountedProjectKeys ? { cloudUnmountedProjectKeys: input.cloudUnmountedProjectKeys } : {}),
+    });
     const targetNodeId =
-      input.targetNodeId?.trim() ||
-      matchedProj?.nodeId ||
-      matchedProj?.nodes?.[0] ||
-      this.edgeHub.listNodes().find((n) => n.online)?.nodeId ||
-      "local-mac";
+      input.targetNodeId?.trim() || primaryProj?.nodeId || primaryProj?.nodes?.[0] || nodes.find((n) => n.online)?.nodeId || "local-mac";
     const action = input.mode === "resume" && input.conversationId ? "dispatch_antigravity_resume" : "dispatch_antigravity_new";
+    if (envDecision.target === "defer_until_local_online" || envDecision.target === "defer_dirty_local_protection") {
+      return {
+        ok: false,
+        deferred: true,
+        command: { id: "deferred-hold", targetNodeId, action, title: input.title, status: "pending", createdAtIso: this.nowIsoFn() },
+        nodes,
+        delegationPlan,
+        envDecision,
+        preflight,
+        message: envDecision.reasonText,
+      };
+    }
     const command = this.edgeHub.enqueueCommand({
       targetNodeId,
       action,
       title: input.title,
-      prompt: input.prompt,
+      prompt: delegationPlan.clientBriefPrompt,
       summary: input.prompt.slice(0, 200),
-      ...(matchedProj?.projectKey ? { projectKey: matchedProj.projectKey } : (input.projectQuery ? { projectKey: input.projectQuery } : {})),
+      delegationMode: delegationPlan.mode,
+      executionTarget: envDecision.target === "antigravity_remote_sandbox" ? "antigravity_remote_sandbox" : "local_antigravity",
+      ...(envDecision.remoteProject ? { remoteProject: envDecision.remoteProject } : {}),
+      ...(delegationPlan.additionalWorkspaceHints.length ? { additionalWorkspaceHints: delegationPlan.additionalWorkspaceHints } : {}),
+      ...(primaryProj?.projectKey ? { projectKey: primaryProj.projectKey } : (input.projectQuery ? { projectKey: input.projectQuery } : {})),
       ...(input.conversationId ? { conversationId: input.conversationId } : {}),
-      ...(input.workspaceHint ? { workspaceHint: input.workspaceHint } : (matchedProj?.displayName ? { workspaceHint: matchedProj.displayName } : {})),
+      ...(input.workspaceHint ? { workspaceHint: input.workspaceHint } : (primaryProj?.displayName ? { workspaceHint: primaryProj.displayName } : {})),
     });
-    const nodes = this.edgeHub.listNodes();
     const targetOnline = nodes.some((n) => n.nodeId === targetNodeId && n.online);
+    const modeLabel = envDecision.target === "antigravity_remote_sandbox" ? "Antigravity Remote 云端沙盒" : `触手节点 ${targetNodeId}`;
     return {
       ok: true,
       command,
       nodes,
-      message: targetOnline
-        ? `已将编码任务「${command.title}」派发至在线触手节点 ${targetNodeId}（指令号 ${command.id}），完工后将通过微信推送回执。`
-        : `已将编码任务「${command.title}」挂入节点 ${targetNodeId} 队列（指令号 ${command.id}）；该节点当前离线，唤醒联网后将自动拉取执行。`,
+      delegationPlan,
+      envDecision,
+      preflight,
+      message: targetOnline || envDecision.target === "antigravity_remote_sandbox"
+        ? `已按「${delegationPlan.mode}」模式派发「${command.title}」至 ${modeLabel}（指令号 ${command.id}）。`
+        : `已将编码任务「${command.title}」挂入节点 ${targetNodeId} 队列（指令号 ${command.id}）；该节点离线，联网后自动拉取。`,
     };
   }
 
@@ -3842,6 +3947,9 @@ export class SugentStewardHostService {
         panoramicRecallText: this.recallOwnerPanoramicForDsh(q),
       };
     }
+    if (op === "director_synergy" && String(args.subAction ?? "status") === "status") {
+      return { ok: true, ...this.directorSynergy.getStatusSnapshot() };
+    }
     if (params.isObserveRule) {
       return { ok: false, errorCode: "OBSERVE_RULE_READ_ONLY", error: "只读观察规则禁止执行写操作" };
     }
@@ -3880,14 +3988,86 @@ export class SugentStewardHostService {
           ...(dissent.alternativeProposal ? { alternativeProposal: dissent.alternativeProposal } : {}),
         };
       }
-      return this.dispatchEdgeAntigravity({
+      const extraProjs = Array.isArray(args.additionalProjects)
+        ? args.additionalProjects.map((x) => String(x ?? "").trim()).filter(Boolean)
+        : [];
+      const projList = [
+        ...(typeof args.projectQuery === "string" && args.projectQuery.trim() ? [args.projectQuery.trim()] : []),
+        ...extraProjs,
+      ];
+      return this.dispatchDirectorCoding({
         title,
         prompt,
-        ...(typeof args.projectQuery === "string" && args.projectQuery.trim() ? { projectQuery: args.projectQuery.trim() } : {}),
+        ...(projList.length > 0 ? { projectQuery: projList[0], projectQueries: projList } : {}),
         ...(typeof args.targetNodeId === "string" && args.targetNodeId.trim() ? { targetNodeId: args.targetNodeId.trim() } : {}),
       });
     }
+    if (op === "director_synergy") {
+      return this.executeDirectorSynergyOp(String(args.subAction ?? "status"), args);
+    }
     return { ok: false, errorCode: `UNKNOWN_OP:${op}` };
+  }
+
+  async dispatchDirectorCoding(input: Parameters<SugentStewardHostService["dispatchEdgeAntigravity"]>[0]) {
+    const res = this.dispatchEdgeAntigravity(input);
+    if (
+      res.ok &&
+      res.envDecision?.target === "antigravity_remote_sandbox" &&
+      !res.nodes.some((n) => n.nodeId === res.command.targetNodeId && n.online)
+    ) {
+      const remoteLaunch = await this.dispatcher.startNewSession({
+        prompt: res.delegationPlan?.clientBriefPrompt ?? input.prompt,
+        title: input.title,
+        remoteAgent: true,
+        ...(res.envDecision.remoteProject ? { remoteProject: res.envDecision.remoteProject } : {}),
+        executionMode: res.delegationPlan?.agyMode ?? "accept-edits",
+      });
+      return { ...res, remoteLaunch };
+    }
+    return res;
+  }
+
+  async executeDirectorSynergyOp(subAction: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (subAction === "status") {
+      return { ok: true, ...this.directorSynergy.getStatusSnapshot() };
+    }
+    if (subAction === "respond_pause") {
+      const res = this.directorSynergy.respondToOwnerPause({
+        ...(typeof args.pauseId === "string" ? { pauseId: args.pauseId } : {}),
+        ownerReply: String(args.replyText ?? ""),
+        nowIso: this.nowIsoFn(),
+      });
+      if (!res.ok || !res.pause || !res.relayPrompt) return { ...res };
+      const dispatched = this.dispatchEdgeAntigravity({
+        mode: "resume",
+        conversationId: res.pause.conversationId,
+        projectQuery: res.pause.projectKey,
+        title: `拍板续传: ${res.pause.projectDisplayName}`,
+        prompt: res.relayPrompt,
+      });
+      return { ...res, dispatched };
+    }
+    if (subAction === "correct_proxy") {
+      return this.directorSynergy.recordOwnerProxyCorrection({
+        ...(typeof args.conversationId === "string" ? { conversationId: args.conversationId } : {}),
+        ...(typeof args.topicKey === "string" ? { topicKey: args.topicKey } : {}),
+        ownerFeedback: String(args.replyText ?? "这类分叉以后先请示我"),
+        nowIso: this.nowIsoFn(),
+      });
+    }
+    if (subAction === "approve_release") {
+      return this.directorSynergy.approvePendingRelease({
+        ...(typeof args.releaseId === "string" ? { releaseId: args.releaseId } : {}),
+        approve: args.approve !== false,
+        ...(typeof args.replyText === "string" ? { feedback: args.replyText } : {}),
+        nowIso: this.nowIsoFn(),
+      });
+    }
+    if (subAction === "audit_closeout") {
+      const repos = Array.isArray(args.repos) ? args.repos : [];
+      return { ok: true, ...auditMultiRepoCloseout(repos as Parameters<typeof auditMultiRepoCloseout>[0]) };
+    }
+    return { ok: false, errorCode: `UNKNOWN_DIRECTOR_SUBACTION:${subAction}` };
   }
 
   buildHolisticOwnerPortraitSnapshot(): HolisticOwnerPortrait {

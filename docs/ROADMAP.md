@@ -165,14 +165,14 @@ Sugent 按「外环私人幕僚（[`docs/PHILOSOPHY.md`](./PHILOSOPHY.md)）× �
 
 ---
 
-### Wave P7（第 18 周 · 规划与本机对齐中）：总导演研发闭环与 Antigravity 原生编排协同
+### Wave P7（第 18 周 · ✅ 全量合龙）：总导演研发闭环与 Antigravity 原生编排协同
 
-**战役目标**：让主理人在不牺牲交付质量的前提下脱离频繁直开 Antigravity 桌面窗口，确立「Sugent 驻场甲方幕僚长 × Antigravity 原生强编排（`Plan` / `Orchestrator` / `Teamwork` / `Swarm`）× `agy-fleet-config` 工单治理」协同架构，打通多仓防漏、中途经验代拍/传话、完工分级上线与行程预判云端无缝施工。前置研讨与接力清单见 [`2026-11-28 Wave P7 本地交接纪要`](./plans/2026-11-28-p7-director-mode-and-antigravity-synergy-handoff.md)。
+**战役目标**：让主理人在不牺牲交付质量的前提下脱离频繁直开 Antigravity 桌面窗口，确立「Sugent 驻场甲方幕僚长 × Antigravity 原生强编排（`Plan` / `Orchestrator` / `Teamwork` / `Swarm` / `Remote`）× `agy-fleet-config` 工单治理」协同架构，打通多仓防漏、中途经验代拍/传话、完工分级上线与行程预判 Antigravity Remote 云端无缝施工。前置研讨见 [`2026-11-28 Wave P7 本地交接纪要`](./plans/2026-11-28-p7-director-mode-and-antigravity-synergy-handoff.md)，正式实施方案见 [`2026-11-29 Wave P7 实施方案`](./plans/2026-11-29-p7-director-mode-and-antigravity-synergy.md)。
 
-- [ ] **P7.1 [AI] 本机综合 `agy-fleet-config` 与会话 `2f654472` 定稿协同契约**：对齐 `TASKS.md`（`#slug + AC`）、哨兵/边车及 Antigravity 原生 `Plan / Orchestrator / Teamwork / Swarm` 分工边界，明确单仓快修、标准工单与多仓联合编排的触发策略并完成主理人终审确认。
-- [ ] **P7.2 [AI] 多仓库联合会话双向挂靠与收尾防漏点验**：升级边缘扫描与脉冲聚合，识别 `workspace_uris` 全量涉事仓库并双向映射回独立单项目名下（不生造拼盘项目），在完工时逐仓清点未提交/未推送改动防半截遗漏。
-- [ ] **P7.3 [AI] 施工中途「举手传话 + 经验动态代拍板」与完工分级上线**：打通后台 `ask_question` / 规划待批的大白话转呈与续传，基于历史拍板经验池动态拿捏代拍分寸（被纠偏自动收紧）；实现常规小改自检直发、核心底座与公开展示变更必审的完工交卷闭环。
-- [ ] **P7.4 [AI] 行程预判与云端常驻施工环境无缝接力**：结合主理人日程与外出/合盖前兆，在电脑已休眠或即将离线时自动将研发任务分流至云端备用施工环境跑完闭环。
+- [x] **P7.1 [AI] 本机综合 `agy-fleet-config` 与会话 `2f654472` 定稿协同契约**：对齐 `TASKS.md`（`#slug + AC`）、哨兵/边车及 Antigravity 原生 `Plan / Orchestrator / Teamwork / Swarm` 分工边界，落地四档委托模式路由与 `agy` CLI（`--mode plan` / `--add-dir` / `--remote-agent`）安全调度。
+- [x] **P7.2 [AI] 多仓库联合会话双向挂靠与收尾防漏点验**：升级 `scanLocalProjectsForEdge` 识别 `workspace_uris` 全量涉事仓库并双向映射回独立单项目名下（附 `jointRepoPeers`，不生造拼盘项目），落地 `inspectMultiRepoPreflight` 冲突巡检与 `auditMultiRepoCloseout` 逐仓防漏点验打回。
+- [x] **P7.3 [AI] 施工中途「举手传话 + 经验动态代拍板」与完工分级上线**：解析 `transcript.jsonl` 未回复 `ask_question` 与待批 `implementation_plan.md`，依托 `EpistemicDigestionLoop` 动态代拍并支持纠偏即时收紧回 `ask_owner`；落地常规小改自检直发、核心底座与公开展示变更必审交卷闭环。
+- [x] **P7.4 [AI] 行程预判与 Antigravity Remote 云端沙盒无缝接力**：结合主理人外出/合盖语义、35 分钟内待办与双人护窗，在电脑离线或即将离开时自动路由 `agy --remote-agent`（零占用 GCE 实盘内存），同时保护离线未推送本地改动现场。
 
 ---
 
