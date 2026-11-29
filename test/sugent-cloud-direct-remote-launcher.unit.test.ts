@@ -242,7 +242,7 @@ with open(os.path.join(os.environ["SUGENT_AGY_LOG_DIR"], "cli-test.log"), "w") a
     f.write("Server: Created conversation 66666666-7777-4888-8999-aaaaaaaaaaaa (backend=BACKEND_TYPE_REMOTE_AICODE)\\n")
     f.write("Sending user message to conversation 66666666-7777-4888-8999-aaaaaaaaaaaa (items=1)\\n")
 time.sleep(0.2)
-sys.stdout.write("> fix bug\\r\\nPONG_PTY_OK\\r\\n>\\r\\nResume with --remote-agent\\r\\nagy --remote-agent --conversation=66666666-7777-4888-8999-aaaaaaaaaaaa\\r\\n")
+sys.stdout.write("> fix bug\\r\\nPONG_PTY_OK\\r\\n>\\r\\nResume with --remote-agent\\r\\nagy --remote-agent --conversation=66666666-7777-4888-8999-aaaaaaaaaaaa\\r\\n\\x1b[>4m\\x1b[<1u")
 sys.stdout.flush()
 `,
       { mode: 0o755 },

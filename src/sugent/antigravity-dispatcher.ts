@@ -292,7 +292,7 @@ const AGY_PTY_DRIVER_PY = String.raw`import fcntl, glob, json, os, pty, re, sele
 agy_bin, agy_args = sys.argv[1], sys.argv[2:]
 cli_dir = os.environ.get("SUGENT_AGY_LOG_DIR") or os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "log")
 before_logs = set(glob.glob(os.path.join(cli_dir, "cli-*.log")))
-ansi_re = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+ansi_re = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 uuid_re = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 resume_re = re.compile(r"--conversation=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
 pid, fd = pty.fork()
@@ -308,7 +308,7 @@ step_next = step_done = saw_work = False
 exit_sent, confirm_sent, auth_fail_since = 0.0, False, 0.0
 exit_code = None
 def strip_ansi(b):
-    return ansi_re.sub(" ", b.decode("utf-8", "replace"))
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", ansi_re.sub(" ", b.decode("utf-8", "replace")))
 def drain_fd():
     try:
         while True:
