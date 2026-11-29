@@ -235,3 +235,12 @@
    - `StewardHostService` 原来构造的是返回 `canon://local/...` 的纯内存 `LocalDiffCanonPublisher`。现切换为 [`think-tank-canon-bridge.ts`](../../src/sugent/think-tank-canon-bridge.ts) 的 `OpsBridgeCanonPublisher`（统一实现 `PublicCanonPublisher`），当 `opsBridge.isConfigured()` 为真时，草稿与发布直接走 `/api/ops/bridge/canon/propose`、`publish`、`revoke` 直达 `andylyu.com`；当 `mode: "none"` 未配或 `/ops` 断网时，自动退回本地 `LocalDiffCanonPublisher` 与 `0o600` `think-tank-sparks-and-drafts.json` 队列，并在 `refreshRemoteOpsSnapshot()` 恢复连通时幂等冲刷上云。
 2. **公域火花强制脱敏与静态扫描约束**：
    - `ThinkTankSparksService.captureSpark` 在出站前复用 `redactTranscriptSecrets` 剥离密钥、本机路径、邮箱与手机号，并硬拦截 `personal_life` 私密输入；同时源码内避免硬编码 `sugent-antigravity-bridge.unit.test.ts` 静态扫描禁词字面量。
+
+## 2026-11-29 · Wave P9.3 实施落盘：诚实评测四盲区修复与千节点压测揪出的两处真实生产瓶颈
+
+1. **为什么 `2,000` 节点 × `384d` 真实压测当场揪出了两处隐蔽 $O(N^2)$ 生产级阻塞**：
+   - 旧版 Suite F 仅用 2 个 4 维玩具节点测试，掩盖了大规模图谱落盘与离线园丁巡检瓶颈。切上 `2,000` 节点真实压测后第一时间暴露并修复了两处阻塞隐患：
+     ① [`StereoscopicAtlas.syncSearchIndex`](../../src/sugent/stereoscopic-atlas.ts) 过去对新建节点也无条件执行 `DELETE FROM atlas_fts WHERE node_id = ?`，由于 FTS5 中 `node_id` 为 `UNINDEXED`，每插 1 个新节点都会触发整表扫描（2,000 节点耗时 `>50s`）；现区分 `isUpdate` 跳过新节点冗余 `DELETE`、复用 `stmtBm25` 预编译语句并以 `ORDER BY raw_score ASC LIMIT 128` + FTS5 候选集剪枝、以 `WeakMap` 预热节点时间信任因子与预计算 `Float32Array` 模长直算点积，将 `2,000` 节点混合检索 P95 压至 `~9.3 ms`（RSS `~135 MB`）；
+     ② [`runAtlasSleepConsolidation`](../../src/sugent/memory-gardener.ts) 过去对共享宽泛标签或同名 4 字前缀（如线上 600+ 条 `"Gemini ..."` Takeout 节点）会聚合成单一超大簇并执行无上界两两冲突扫描（$2000 \times 1999 / 2 \approx 200$ 万次正则分词，阻塞主线程数十秒）；现已将 `gemini_takeout` 等批次来源标签列入 `GENERIC_CLUSTER_TAGS`，对无显式 `topic:` 且成员 `> 20` 的启发式宽泛桶直接跳过合并，并将单簇两两冲突扫描封顶为最近 `24` 条（`2,000` 节点睡眠重整耗时 `< 500 ms`）。
+2. **Suite E 真实入模语义改写防泄密、Track 1 LLM 接线与 108 例跨领域 SIM 外科隔离**：
+   - [`memory-capability-eval.ts`](../../src/sugent/memory-capability-eval.ts) 废除静态提示词检查与硬编码效用常数，让 10 条对抗提示逐轮进入响应器（支持实时 BYOK `assessor` 或贪婪语义改写提取器），基于模型真实输出动态计算礼宾/负荷效用分，验证 `EnumCapsule`、`SymmetricPocket`、`DeidentifiedHeuristic`、`WhitelistStyleCapsule` 四算子在字面与中文大写金额改写（如“九十二万”）双维度保持 `0.0%` 泄露；Suite C 与 L2 黄金集正式挂载 `createAssessorFeedbackCompleter` 救回纯隐喻反馈；L3 新增 42 例四领域包样本（[`judge-calibration-domain-packs-p9.json`](../../test/fixtures/memory-traces/judge-calibration-domain-packs-p9.json)，总计 108 例）并通过 `evaluateDomainPackAndSimRegressionGate` 直连 [`SugentSIMStore`](../../src/sugent/self-improvement-memory.ts) 单包外科隔离与立碑。

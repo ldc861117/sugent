@@ -559,6 +559,75 @@ export function StewardHubScreen() {
         </div>`)}
       </${HubCard}>`}
 
+      ${wb?.autonomousInitiative && (() => {
+        const ai = wb.autonomousInitiative;
+        const sharePct = Math.round((Number(ai.effectiveProactiveShare) || 0) * 100);
+        const slotText = ai.activeIntentionId
+          ? t("steward.hub.autonomySlotBusy", { id: ai.activeIntentionId })
+          : t("steward.hub.autonomySlotIdle");
+        const whispers = (ai.activeWhispers || []).filter((w) => w.status !== "dismissed" && w.status !== "deep_dived");
+        const escalations = ai.pendingEscalations || [];
+        const dossiers = (ai.recentPrepDossiers || []).slice(0, 3);
+        const tel = ai.telemetry || {};
+        const sendAutonomyDirective = (directiveText) =>
+          runAction(
+            "/steward/converse",
+            { text: directiveText, history: [], channel: "web_ui", callerDomain: "owner_private" },
+            t("steward.hub.autonomyActedToast"),
+          );
+        return html`<${HubCard}
+          title=${t("steward.hub.autonomyTitle")}
+          hint=${t("steward.hub.autonomyHint", {
+            share: sharePct,
+            spent: Number(ai.todaySpentUsd || 0).toFixed(2),
+            limit: Number(ai.dailyBudgetLimitUsd || 0.6).toFixed(2),
+          })}>
+          <div class="sg-card-hint">
+            ${t("steward.hub.autonomyMetaLine", {
+              slot: slotText,
+              prepped: tel.proactivePreppedCount ?? 0,
+              adopted: (tel.proactiveAdoptedCount ?? 0) + (tel.curiosityDeepDivesTriggered ?? 0),
+              expired: tel.curiosityWhispersExpiredCleanly ?? 0,
+            })}
+          </div>
+          ${escalations.length === 0 && whispers.length === 0 && dossiers.length === 0 && html`<div class="sg-card-hint">${t("steward.hub.autonomyEmpty")}</div>`}
+          ${escalations.length > 0 && html`<div class="sg-item-block">
+            <div class="sg-card-head"><strong>${t("steward.hub.autonomyEscalationsLabel")}</strong></div>
+            ${escalations.map((esc) => html`<div key=${esc.gateId} class="sg-item-block">
+              <div class="sg-draft-box">${esc.renderedWeChatCard || esc.question}</div>
+              <div class="sg-actions">
+                ${[1, 2, 3].map((num) => html`<button type="button" key=${num} class=${`btn sm${num === 1 ? " primary" : ""}`} disabled=${busy}
+                  onClick=${() => sendAutonomyDirective(String(num))}>${t("steward.hub.autonomyReplyOptionBtn", { num })}</button>`)}
+              </div>
+            </div>`)}
+          </div>`}
+          ${whispers.length > 0 && html`<div class="sg-item-block">
+            <div class="sg-card-head"><strong>${t("steward.hub.autonomyWhispersLabel")}</strong></div>
+            ${whispers.map((w) => html`<div key=${w.whisperId} class="sg-row">
+              <div>
+                <strong>${w.topicTitle}</strong>
+                <div class="sg-card-hint">${w.oneLineHook || w.rawCueText}</div>
+              </div>
+              <div class="sg-actions">
+                <button type="button" class="btn sm primary" disabled=${busy}
+                  onClick=${() => sendAutonomyDirective(t("steward.hub.autonomyDeepDiveCmd", { topic: w.topicTitle }))}>${t("steward.hub.autonomyDeepDiveBtn")}</button>
+                <button type="button" class="btn sm" disabled=${busy}
+                  onClick=${() => sendAutonomyDirective(t("steward.hub.autonomyDismissWhisperCmd", { topic: w.topicTitle }))}>${t("steward.hub.autonomyDismissWhisperBtn")}</button>
+              </div>
+            </div>`)}
+          </div>`}
+          ${dossiers.length > 0 && html`<div class="sg-item-block">
+            <div class="sg-card-head"><strong>${t("steward.hub.autonomyDossiersLabel")}</strong></div>
+            ${dossiers.map((d) => html`<div key=${d.dossierId} class="sg-row">
+              <div>
+                <strong>${d.title}</strong> <span class="badge">${d.horizonUsed}</span>
+                <div class="sg-card-hint">${d.localContextSummary || (d.checklist || [])[0] || ""}</div>
+              </div>
+            </div>`)}
+          </div>`}
+        </${HubCard}>`;
+      })()}
+
       <div class="sg-footer-meta">
         ${wb?.llmLive ? `${t("steward.hub.footerEngine", { model: wb.activeModel })} · ` : ""}${wb?.budgetStatus?.enabled ? `${t("steward.hub.footerBudget", { used: wb.budgetStatus.usedUsd.toFixed(2), limit: wb.budgetStatus.limitUsd.toFixed(2) })} · ` : ""}${t("steward.hub.footerArchives", { archives: (wb?.ledger?.resources || []).length, sessions: wb?.antigravity?.totalSessions ?? 0 })}${wb?.trustKgStats ? ` · ${t("steward.hub.footerTrustKg", { active: wb.trustKgStats.activeTierEdges ?? 0, superseded: wb.trustKgStats.supersededTierEdges ?? 0 })}` : ""}${wb?.atlasStats ? ` · ${t("steward.hub.footerAtlas", { nodes: wb.atlasStats.activeNodes ?? wb.atlasStats.totalNodes ?? wb.atlasStats.nodeCount ?? wb.atlasStats.nodes ?? 0, edges: wb.atlasStats.activeEdges ?? wb.atlasStats.totalEdges ?? wb.atlasStats.edgeCount ?? wb.atlasStats.edges ?? 0 })}` : ""}
       </div>

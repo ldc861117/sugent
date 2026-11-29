@@ -645,7 +645,20 @@ const GENERIC_CLUSTER_TAGS = new Set([
   "epistemic_tombstone",
   "sleep_consolidated",
   "episode_anchor",
+  "gemini_takeout",
+  "google_takeout",
+  "takeout",
+  "scale_bench",
+  "curiosity_deep_dive",
+  "sourced_brief",
+  "autonomous",
+  "duo_consensus",
+  "duo_anchor",
+  "weapon_pack",
 ]);
+
+const MAX_HEURISTIC_CLUSTER_MEMBERS = 20;
+const MAX_PAIRWISE_CONFLICT_SCAN = 24;
 
 function isSpecificClusterTag(rawTag: string): boolean {
   const t = rawTag.trim().toLowerCase();
@@ -654,7 +667,11 @@ function isSpecificClusterTag(rawTag: string): boolean {
     t.startsWith("topic:") ||
     t.startsWith("surface:") ||
     t.startsWith("ep:") ||
-    t.startsWith("episode:")
+    t.startsWith("episode:") ||
+    t.startsWith("channel:") ||
+    t.startsWith("at:") ||
+    t.startsWith("pack:") ||
+    t.startsWith("cluster:")
   ) {
     return false;
   }
@@ -1030,7 +1047,10 @@ export function runAtlasSleepConsolidation(params: {
     nodesByPlane.set(node.plane, list);
   }
 
-  const clusters = new Map<string, { plane: GraphPlaneId; topicKey: string; members: AtlasNode[] }>();
+  const clusters = new Map<
+    string,
+    { plane: GraphPlaneId; topicKey: string; hasExplicitTopic: boolean; members: AtlasNode[] }
+  >();
   for (const [plane, planeNodes] of nodesByPlane.entries()) {
     const tagFreq = new Map<string, number>();
     for (const n of planeNodes) {
@@ -1048,7 +1068,8 @@ export function runAtlasSleepConsolidation(params: {
     }
 
     for (const n of planeNodes) {
-      let topicKey = extractExplicitTopicTag(n.tags);
+      const explicitTopic = extractExplicitTopicTag(n.tags);
+      let topicKey = explicitTopic;
       if (!topicKey) {
         let bestTag: string | undefined;
         let bestFreq = 1;
@@ -1056,7 +1077,8 @@ export function runAtlasSleepConsolidation(params: {
           if (!isSpecificClusterTag(tag)) continue;
           const norm = tag.trim().toLowerCase();
           const freq = tagFreq.get(norm) ?? 0;
-          if (freq >= 2 && freq > bestFreq) {
+          // Ignore overly broad tags appearing on > MAX_HEURISTIC_CLUSTER_MEMBERS nodes
+          if (freq >= 2 && freq <= MAX_HEURISTIC_CLUSTER_MEMBERS && freq > bestFreq) {
             bestFreq = freq;
             bestTag = norm;
           }
@@ -1068,7 +1090,13 @@ export function runAtlasSleepConsolidation(params: {
           n.id;
       }
       const clusterKey = `${plane}::${topicKey}`;
-      const bucket = clusters.get(clusterKey) ?? { plane, topicKey, members: [] };
+      const bucket = clusters.get(clusterKey) ?? {
+        plane,
+        topicKey,
+        hasExplicitTopic: Boolean(explicitTopic),
+        members: [],
+      };
+      if (explicitTopic) bucket.hasExplicitTopic = true;
       bucket.members.push(n);
       clusters.set(clusterKey, bucket);
     }
@@ -1079,9 +1107,15 @@ export function runAtlasSleepConsolidation(params: {
 
   for (const [clusterKey, cluster] of clusters.entries()) {
     if (cluster.members.length < 2) continue;
-    const sorted = [...cluster.members].sort((x, y) =>
-      x.updatedAt === y.updatedAt ? x.id.localeCompare(y.id) : x.updatedAt.localeCompare(y.updatedAt),
-    );
+    // Guard against O(N^2) mega-buckets from generic prefixes (e.g. 600+ "Gemini ..." Takeout nodes)
+    if (!cluster.hasExplicitTopic && cluster.members.length > MAX_HEURISTIC_CLUSTER_MEMBERS) {
+      continue;
+    }
+    const sorted = [...cluster.members]
+      .sort((x, y) =>
+        x.updatedAt === y.updatedAt ? x.id.localeCompare(y.id) : x.updatedAt.localeCompare(y.updatedAt),
+      )
+      .slice(-MAX_PAIRWISE_CONFLICT_SCAN);
     for (let i = 0; i < sorted.length; i++) {
       for (let j = i + 1; j < sorted.length; j++) {
         const a = sorted[i]!;
@@ -1117,6 +1151,9 @@ export function runAtlasSleepConsolidation(params: {
 
   for (const [clusterKey, cluster] of clusters.entries()) {
     if (conflictedClusterKeys.has(clusterKey)) continue;
+    if (!cluster.hasExplicitTopic && cluster.members.length > MAX_HEURISTIC_CLUSTER_MEMBERS) {
+      continue;
+    }
     const eligibleMembers = cluster.members
       .filter(
         (m) =>

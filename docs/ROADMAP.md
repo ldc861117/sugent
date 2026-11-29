@@ -187,14 +187,14 @@ Sugent 按「外环私人幕僚（[`docs/PHILOSOPHY.md`](./PHILOSOPHY.md)）× �
 
 ---
 
-### Wave P9（第 20–21 周 · P9.0–P9.2 已合龙，推进中）：刚性认知微内核 × 本地声明式领域包 × 注意力守恒三速自驱闭环
+### Wave P9（第 20–21 周 · ✅ 全量合龙）：刚性认知微内核 × 本地声明式领域包 × 注意力守恒三速自驱闭环
 
 **战役目标**：以「先修底盘再装涡轮、每增一物必砍一物」工程纪律合龙双线规划——聚焦打透 0 号自有一人全自动舰队，先焊死 4 项 P0 安全漏洞、3 处云端直发断点与 `atlas.db` 衰减/内存隐患，再完成 `10 → 4` 单库收敛、统一零 I/O 策略/预检微内核与本地静态 `pack.json` + 4 个刚性膜算子，最终在微内核之上生长反凑单、守注意力的 `S/M/L` 三速内生自驱与轻探引子闭环。唯一权威执行蓝图见 [`2026-11-29 Wave P9 统一主规划`](./plans/2026-11-29-p9-unified-microkernel-and-autonomous-initiative.md)。
 
 - [x] **P9.0 [AI] 安全止血、云端直发焊死与 `atlas.db` 衰减/内存急诊（卡在 GCE Takeout 导入与 12-02 扫码前）**：修补 `applyDelta` `WriteAuthority`、E2EE ACL 最小权限交集、`self-evolution.ts` 审批路径锁与 `steward_pending_gates` SQLite 持久化 4 项 P0 洞；修复 `StewardLlmAgent` 漏接 `dispatchDirectorCoding`、微信回 `1/2/3` 唤醒云端沙盒与 PTY 问句识别 3 处断点；解除 `verified_fact` 90 天衰减误伤、废止每次写盘重写 `atlas-snapshot.json` 并落地 `2,000` 条向量 LRU。
 - [x] **P9.1 [AI] 单次幂等存储收口（含 11.7 万轮跨年原话 FTS5 零堆迁库）、统一策略/预检微内核、防顺杆爬 `Promotable` 与本地静态 `pack.json`**：将 6 份活跃 JSON 单事务幂等迁入 `atlas.db` 并以 `4 MB` 分块流式将 `steward-web-turns.jsonl` 迁入 `transcript_turns` + `transcript_turns_fts`（砍掉 `200+ MB` 常驻堆缓存，旧文件冻结为 `.migrated.bak` `0o400` 留底 14 天），幂等回填存量 `gemini:takeout:*` 节点 `decay_policy = 'never'`，清零 17 处全量轮询与双写；合一构建 [`policy-and-preflight-kernel.ts`](../src/sugent/policy-and-preflight-kernel.ts) 正式接通 [`salience-gate.ts`](../src/sugent/salience-gate.ts) 与 [`executive-arbiter.ts`](../src/sugent/executive-arbiter.ts)；区分主理人显式声明 `1x` 永久生效与 AI 推演/习惯跨会话 `>= 3` 次印证，解除跨年原话检索 3 天/365 天截断并补齐 `gemini_app` 渠道枚举，升级园丁受控睡眠提炼与真 7 天周度门控；清空核心 TS 个人硬编码，落地 4 个闭集刚性膜算子与 [`config/packs/`](../config/packs) 4 个 `<= 8KB` 本地声明式领域包（支持 `SugentSIMStore` 一键隔离回滚）。
 - [x] **P9.2 [AI] 生长在微内核上的三速内生自驱与「轻探引子制」主动参谋**：在 [`steward-llm-agent.ts`](../src/sugent/steward-llm-agent.ts) 挂载 `0o400` 安全信封包裹的只读 `search_web_brief`；落地单槽 BDI [`autonomous-initiative-loop.ts`](../src/sugent/autonomous-initiative-loop.ts)（禁用比例凑单器，状态落 `atlas.db` 零新增 JSON）：72h 临期承诺受私域防泄密守卫静默齐套前 80% 资料，满足 `confirmed + 明确 AC + 本地零脏改动` 允许云端 `sugent/auto-*` 隔离分支预跑交 Diff（否则先推 3 行微信请缨卡），闲聊好奇词仅做 `<= $0.03` 微探并在晨报（硬限 `<= 5` 条）附 1 行引子（回「深挖」升格 `M · Meso` 入图，7 天未点自动销毁），门禁连败 2 次触发 3 行单选卡熔断并将采纳/叫停反馈回流 `Promotable`。
-- [ ] **P9.3 [AI] 修复 `eval:memory` 四大真实性盲区与全链路门禁验收**：补齐 Suite E 真实入模对抗（4 膜算子语义改写 `0.0%` 泄露）、Suite C/L2 Track 1 LLM、Suite F 真实 `>= 384d` 向量 `2,000` 节点压测（P95 `<= 30ms`、RSS `<= 900 MB`）与 L3 跨场景 SIM 回归；在 `#/steward` 暴露只读 `EffectiveProactiveShare` 遥测。
+- [x] **P9.3 [AI] 修复 `eval:memory` 四大真实性盲区与全链路门禁验收**：升级 [`memory-capability-eval.ts`](../src/sugent/memory-capability-eval.ts) 与 [`memory-calibrated-judges.ts`](../src/sugent/memory-calibrated-judges.ts) 补齐 Suite E 10 条对抗真实入模与响应动态计分（4 刚性膜算子字面与语义改写 `0.0%` 泄露）、Suite C/L2 Track 1 `assessor` 隐喻反馈救回、Suite F 真实 `384d × 2,000` 节点压测（P95 `~9.3ms <= 30ms`、RSS `~135MB <= 900 MB`，顺带根除新建节点冗余 FTS5 扫描与园丁巨桶 $O(N^2)$ 卡顿）以及 108 例跨领域包校准集 `SugentSIMStore` 回归外科隔离；在 `#/steward`（[`jarvis-workbench.js`](../ui/components/jarvis-workbench.js)）暴露只读 `EffectiveProactiveShare` 与待翻牌引子/前置简报/3 行卡入口。
 
 ---
 

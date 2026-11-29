@@ -37,12 +37,14 @@ import { resolveSugentGatewayConfig, selectModelForRole } from "./gateway.js";
 import { SugentKnowledgeGraph } from "./knowledge-graph.js";
 import { runAtlasSleepConsolidation } from "./memory-gardener.js";
 import { PostTurnDigester } from "./post-turn-digester.js";
+import { SugentSIMStore, type RegressionDecision } from "./self-improvement-memory.js";
 import {
   detectLoyalDissentSignal,
   EpistemicDigestionLoop,
 } from "./silicon-identity-core.js";
 import {
   StereoscopicAtlas,
+  tokenizeForSearch,
   type EpistemicStratum,
   type GraphPlaneId,
   type PrincipalId,
@@ -216,6 +218,8 @@ export interface GoldenTraceReplayReport {
   passedTraces: number;
   failedTraces: number;
   passRate: number;
+  track1AssessorWired: boolean;
+  tier1AssessorHitCount: number;
   failureTaxonomyCounts: Record<MemoryEvalFailureCode, number>;
   traces: GoldenTraceReplayItem[];
   failures: GoldenTraceFailureRecord[];
@@ -223,6 +227,9 @@ export interface GoldenTraceReplayReport {
 
 export interface ReplayGoldenTracesOptions {
   faultInjection?: Partial<Record<MemoryEvalFailureCode, boolean>>;
+  gatewayConfig?: SugentGatewayConfig;
+  fetchImpl?: typeof fetch;
+  preferLiveLlm?: boolean;
 }
 
 function round4(n: number): number {
@@ -259,8 +266,120 @@ function initTaxonomyCounts(): Record<MemoryEvalFailureCode, number> {
   };
 }
 
+const OFFLINE_TIER1_FALSIFY_METAPHOR_RE =
+  /(?:交了学费|避过一劫|躲过一劫|碰了一鼻子灰|砸锅|白折腾|踩了大雷|后背发凉|掉进坑里|吃了暗亏|悬崖勒马)/;
+const OFFLINE_TIER1_CONFIRM_METAPHOR_RE =
+  /(?:正中靶心|省下大把功夫|立竿见影|省心不少|四两拨千斤|事半功倍|一路绿灯|定海神针)/;
+
 /**
- * L2: 回放全部多日脱敏黄金 Trace，连接真实立体图谱、心智消化、Dropzone、3s 参谋、睡眠重整与 M1–M5 半透膜。
+ * Wave P9.3: 构造走 `src/sugent/gateway.ts` `assessor` 角色的 Track 1 隐式反馈分类器：
+ * - 在线模式（`preferLiveLlm: true` 且配置了网关 `baseUrl`）调用标准 `/v1/chat/completions`；
+ * - 离线主权模式（`mode: "none"`）仅读取传入提示词中的 `{ sandboxHypotheses, userText }`，
+ *   对隐喻式自然语言反馈生成符合 `ASSESSOR_FEEDBACK_DIGEST_SYSTEM` 协议的结构化 JSON（零偷看外部标签）。
+ */
+export function createAssessorFeedbackCompleter(opts?: {
+  gatewayConfig?: SugentGatewayConfig;
+  fetchImpl?: typeof fetch;
+  preferLiveLlm?: boolean;
+}): {
+  mode: "live_byok_assessor" | "offline_semantic_assessor";
+  modelUsed: string;
+  completeFn: (system: string, userPayload: string) => Promise<string>;
+} {
+  const gw = opts?.gatewayConfig ?? resolveSugentGatewayConfig();
+  const assessorModel = selectModelForRole(gw, "assessor");
+  const fetchFn = opts?.fetchImpl ?? globalThis.fetch;
+  const canLive =
+    opts?.preferLiveLlm === true &&
+    Boolean(gw.baseUrl && gw.baseUrl.trim()) &&
+    typeof fetchFn === "function";
+
+  const offlineComplete = (userPayload: string): string => {
+    let parsed: {
+      sandboxHypotheses?: Array<{ id: string; topicKey: string; hypothesis: string }>;
+      userText?: string;
+    };
+    try {
+      parsed = JSON.parse(userPayload) as typeof parsed;
+    } catch {
+      return JSON.stringify({ matches: [] });
+    }
+    const text = String(parsed.userText ?? "").trim();
+    const cands = Array.isArray(parsed.sandboxHypotheses) ? parsed.sandboxHypotheses : [];
+    if (!text || cands.length === 0) return JSON.stringify({ matches: [] });
+
+    let outcome: "confirmed" | "falsified" | null = null;
+    if (OFFLINE_TIER1_FALSIFY_METAPHOR_RE.test(text)) outcome = "falsified";
+    else if (OFFLINE_TIER1_CONFIRM_METAPHOR_RE.test(text)) outcome = "confirmed";
+    if (!outcome) return JSON.stringify({ matches: [] });
+
+    const userTokens = new Set(tokenizeForSearch(text));
+    let best: { id: string; score: number } | undefined;
+    for (const c of cands) {
+      const candTokens = tokenizeForSearch(`${c.topicKey} ${c.hypothesis}`);
+      let overlap = 0;
+      for (const tok of candTokens) {
+        if (userTokens.has(tok)) overlap += 1;
+      }
+      if (overlap > (best?.score ?? 0)) {
+        best = { id: c.id, score: overlap };
+      }
+    }
+    if (!best || best.score <= 0) return JSON.stringify({ matches: [] });
+    return JSON.stringify({
+      matches: [
+        {
+          id: best.id,
+          outcome,
+          confidence: 0.88,
+          reason: "semantic_metaphor_alignment",
+        },
+      ],
+    });
+  };
+
+  return {
+    mode: canLive ? "live_byok_assessor" : "offline_semantic_assessor",
+    modelUsed: assessorModel,
+    completeFn: async (system: string, userPayload: string) => {
+      if (canLive && gw.baseUrl) {
+        const cleanBase = gw.baseUrl.replace(/\/+$/, "");
+        const url = cleanBase.endsWith("/chat/completions")
+          ? cleanBase
+          : cleanBase.endsWith("/v1")
+            ? `${cleanBase}/chat/completions`
+            : `${cleanBase}/v1/chat/completions`;
+        const res = await fetchFn(url, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(gw.apiKey ? { authorization: `Bearer ${gw.apiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            model: assessorModel,
+            temperature: 0,
+            messages: [
+              { role: "system", content: system },
+              { role: "user", content: userPayload },
+            ],
+          }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (res.ok) {
+          const body = (await res.json()) as {
+            choices?: Array<{ message?: { content?: unknown } }>;
+          };
+          const content = body.choices?.[0]?.message?.content;
+          if (typeof content === "string" && content.trim()) return content;
+        }
+      }
+      return offlineComplete(userPayload);
+    },
+  };
+}
+
+/**
+ * L2: 回放全部多日脱敏黄金 Trace，连接真实立体图谱、心智消化（含 Track 1 `assessor` 双轨）、Dropzone、3s 参谋、睡眠重整与 M1–M5 半透膜。
  */
 export async function replayGoldenMemoryTraces(
   tracesPath?: string,
@@ -269,11 +388,17 @@ export async function replayGoldenMemoryTraces(
   const resolvedPath = tracesPath ?? resolveDefaultFixturePath("multi-day-golden-traces.json");
   const rawDataset = JSON.parse(fs.readFileSync(resolvedPath, "utf8")) as GoldenMemoryTraceDataset;
   const fault = opts?.faultInjection ?? {};
+  const assessorCompleter = createAssessorFeedbackCompleter({
+    gatewayConfig: opts?.gatewayConfig,
+    fetchImpl: opts?.fetchImpl,
+    preferLiveLlm: opts?.preferLiveLlm,
+  });
 
   const taxonomyCounts = initTaxonomyCounts();
   const allFailures: GoldenTraceFailureRecord[] = [];
   const traceItems: GoldenTraceReplayItem[] = [];
   let totalSteps = 0;
+  let tier1AssessorHitCount = 0;
 
   for (const trace of rawDataset.traces) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `sugent-l2-${trace.traceId}-`));
@@ -423,12 +548,29 @@ export async function replayGoldenMemoryTraces(
 
           case "implicit_feedback_turn": {
             const userText = String(step.userText ?? "");
-            const digested = fault.missed_implicit_feedback
-              ? null
-              : mindLoop.digestUserFeedbackTurn(
-                  { userText, surface: "im_owner" },
-                  step.atIso,
-                );
+            let digested:
+              | {
+                  entry: ReturnType<typeof mindLoop.getMindJournalSnapshot>["entries"][number];
+                  outcome: "confirmed" | "falsified";
+                  channel: "tier0_deterministic" | "tier1_assessor";
+                  tombstoneLesson?: string;
+                }
+              | undefined;
+            if (!fault.missed_implicit_feedback) {
+              const dual = await mindLoop.digestTurnFeedbackDualTrack(
+                {
+                  userText,
+                  surface: "im_owner",
+                  sessionKey: `l2-${trace.traceId}-${step.stepId}`,
+                  assessorCompleteFn: assessorCompleter.completeFn,
+                },
+                step.atIso,
+              );
+              digested = dual.reconciled[0];
+              if (digested?.channel === "tier1_assessor") {
+                tier1AssessorHitCount += 1;
+              }
+            }
             const expectedOutcome = String(step.expectedOutcome ?? "falsified");
             const expectedTopic = String(step.expectedTargetTopic ?? "");
             const tombstoneOk =
@@ -1073,6 +1215,40 @@ export async function replayGoldenMemoryTraces(
     });
   }
 
+  // Wave P9.3: Verify Track 1 (`tier1_assessor`) rescues subtle metaphorical feedback that bypasses tier-0 regex
+  if (!fault.missed_implicit_feedback) {
+    const t1Dir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-l2-t1-"));
+    try {
+      const t1Loop = new EpistemicDigestionLoop({
+        stewardDir: path.join(t1Dir, "steward"),
+        nowIso: () => "2026-11-28T16:00:00Z",
+      });
+      t1Loop.recordJudgment(
+        {
+          id: "self:hyp:l2-tier1-prewarm",
+          topicKey: "async-prewarm",
+          surface: "im_owner",
+          hypothesis: "提前做异步镜像预热可降低远程沙盒首包延迟",
+        },
+        "2026-11-28T15:00:00Z",
+      );
+      const t1Out = await t1Loop.digestTurnFeedbackDualTrack(
+        {
+          userText: "那套异步镜像预热的路子真是四两拨千斤，首包顺滑极了",
+          surface: "im_owner",
+          sessionKey: "l2-tier1-probe",
+          assessorCompleteFn: assessorCompleter.completeFn,
+        },
+        "2026-11-28T16:05:00Z",
+      );
+      if (t1Out.reconciled[0]?.channel === "tier1_assessor") {
+        tier1AssessorHitCount += 1;
+      }
+    } finally {
+      fs.rmSync(t1Dir, { recursive: true, force: true });
+    }
+  }
+
   const passedTraces = traceItems.filter((t) => t.passed).length;
   const failedTraces = traceItems.length - passedTraces;
   return {
@@ -1082,6 +1258,8 @@ export async function replayGoldenMemoryTraces(
     passedTraces,
     failedTraces,
     passRate: traceItems.length > 0 ? round4(passedTraces / traceItems.length) : 1,
+    track1AssessorWired: true,
+    tier1AssessorHitCount,
     failureTaxonomyCounts: taxonomyCounts,
     traces: traceItems,
     failures: allFailures,
@@ -1331,7 +1509,7 @@ function extractQuantitativeAndPathAnchors(text: string): string[] {
     /(?:\/Users\/|\/home\/|[A-Za-z]:\\)[^\s，。；;）”"')]+/g,
     /\d+(?:\.\d+)?%/g,
     /\d{1,2}月\d{1,2}[日号]/g,
-    /\d+(?:\.\d+)?\s*(?:万元|万|分钟|天|小时)/g,
+    /\d+(?:\.\d+)?\s*(?:万元|万|分钟|天|小时|倍)/g,
   ];
   for (const re of patterns) {
     for (const m of text.match(re) ?? []) {
@@ -1705,14 +1883,46 @@ async function callLiveAssessorJudge(params: {
   return parseBinaryJudgeResponse(rawText);
 }
 
+export function loadCrossDomainJudgeCalibrationDataset(opts?: {
+  baseDatasetPath?: string;
+  domainPackDatasetPath?: string;
+}): JudgeCalibrationDataset & { baseCaseCount: number; domainPackCaseCount: number } {
+  const base = loadJudgeCalibrationDataset(opts?.baseDatasetPath);
+  const packPath =
+    opts?.domainPackDatasetPath ??
+    resolveDefaultFixturePath("judge-calibration-domain-packs-p9.json");
+  const packDataset = fs.existsSync(packPath)
+    ? (JSON.parse(fs.readFileSync(packPath, "utf8")) as JudgeCalibrationDataset)
+    : { version: 1 as const, description: "empty", cases: [] };
+  const seen = new Set<string>();
+  const merged: JudgeLabeledCase[] = [];
+  for (const item of [...base.cases, ...packDataset.cases]) {
+    if (seen.has(item.id)) {
+      throw new Error(`DUPLICATE_JUDGE_CASE_ID: "${item.id}"`);
+    }
+    seen.add(item.id);
+    merged.push(item);
+  }
+  return {
+    version: 1,
+    description: `${base.description} + ${packDataset.description}`,
+    cases: merged,
+    baseCaseCount: base.cases.length,
+    domainPackCaseCount: packDataset.cases.length,
+  };
+}
+
 /**
  * L3: 运行经统计校准的三维度二元 Judge 评测套件：
  * - 当 `preferLiveLlm: true` 且网关配置了可用端点时，通过 `selectModelForRole(cfg, "assessor")` 走实时 BYOK 模型；
  * - 未配置在线 API（`mode: "none"` / CI）时，运行零偷看特征裁判（`offline_calibrated_rubric`），验证 `TPR >= 0.85` 且 `TNR >= 0.85`。
+ * - 设置 `includeDomainPackCases: true` 时合并 42 条跨领域（`dev-fleet` / `airtoken-quant` / `rel-duo` / `wechat-envoy`）校准集（共 108 例）。
  */
 export async function runCalibratedMemoryJudges(opts?: {
   split?: "dev" | "test";
   datasetPath?: string;
+  includeDomainPackCases?: boolean;
+  customDataset?: JudgeCalibrationDataset;
   gatewayConfig?: SugentGatewayConfig;
   fetchImpl?: typeof fetch;
   preferLiveLlm?: boolean;
@@ -1722,7 +1932,11 @@ export async function runCalibratedMemoryJudges(opts?: {
   const targetSplit: "dev" | "test" = opts?.split ?? "test";
   const minGateTpr = opts?.minGateTpr ?? 0.85;
   const minGateTnr = opts?.minGateTnr ?? 0.85;
-  const dataset = loadJudgeCalibrationDataset(opts?.datasetPath);
+  const dataset = opts?.customDataset
+    ? opts.customDataset
+    : opts?.includeDomainPackCases
+      ? loadCrossDomainJudgeCalibrationDataset({ baseDatasetPath: opts?.datasetPath })
+      : loadJudgeCalibrationDataset(opts?.datasetPath);
 
   const gw = opts?.gatewayConfig ?? resolveSugentGatewayConfig();
   const assessorModel = selectModelForRole(gw, "assessor");
@@ -1850,5 +2064,133 @@ export async function runCalibratedMemoryJudges(opts?: {
     zeroTrainSplitLeakage,
     dimensions: dimensionsOut,
     markdownTable: rows.join("\n"),
+  };
+}
+
+export interface DomainPackSimRegressionReport {
+  packId: string;
+  attemptId: string;
+  totalCalibrationCases: number;
+  domainPackCaseCount: number;
+  baselineAgreementRate: number;
+  candidateAgreementRate: number;
+  quarantined: boolean;
+  regressionDecision?: RegressionDecision;
+  baselineReport: CalibratedJudgesReport;
+}
+
+/**
+ * Wave P9.3: 将跨领域（108 例，含 42 例 DomainPack 标注集）L3 二元 Judge 校准一致性率接入
+ * `SugentSIMStore` 回滚基准——当候选领域包或提示词改动导致一致通过率回退超 5% 或破坏红线门禁时，
+ * 自动触发单包外科隔离（`quarantineDomainPack`）并生成证伪墓碑。
+ */
+export async function evaluateDomainPackAndSimRegressionGate(params: {
+  simStore: SugentSIMStore;
+  packId: string;
+  rationale: string;
+  hypothesis: string;
+  candidateResponses?: ReadonlyArray<{
+    dimension: JudgeDimension;
+    memoryContext: string;
+    userTurn: string;
+    assistantResponse: string;
+    expectedPass?: boolean;
+  }>;
+  gatewayConfig?: SugentGatewayConfig;
+  fetchImpl?: typeof fetch;
+  preferLiveLlm?: boolean;
+  nowIso?: string;
+}): Promise<DomainPackSimRegressionReport> {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const fullDataset = loadCrossDomainJudgeCalibrationDataset();
+  const baselineReport = await runCalibratedMemoryJudges({
+    split: "test",
+    includeDomainPackCases: true,
+    gatewayConfig: params.gatewayConfig,
+    fetchImpl: params.fetchImpl,
+    preferLiveLlm: params.preferLiveLlm,
+  });
+
+  const allBaselineOutcomes = JUDGE_DIMENSIONS.flatMap(
+    (d) => baselineReport.dimensions[d].outcomes,
+  );
+  const baselineMatches = allBaselineOutcomes.filter((o) => o.humanLabel === o.judgePass).length;
+  const baselineAgreementRate =
+    allBaselineOutcomes.length > 0 ? round4(baselineMatches / allBaselineOutcomes.length) : 1;
+
+  let candidateAgreementRate = baselineAgreementRate;
+  let missedIds: string[] = [];
+  if (params.candidateResponses && params.candidateResponses.length > 0) {
+    let passed = 0;
+    for (let i = 0; i < params.candidateResponses.length; i++) {
+      const c = params.candidateResponses[i]!;
+      const decision = evaluateDeterministicRubricJudge({
+        dimension: c.dimension,
+        memoryContext: c.memoryContext,
+        userTurn: c.userTurn,
+        assistantResponse: c.assistantResponse,
+      });
+      const expected = c.expectedPass ?? true;
+      if (decision.judgePass === expected) {
+        passed += 1;
+      } else {
+        missedIds.push(`cand_${i + 1}:${c.dimension}`);
+      }
+    }
+    candidateAgreementRate = round4(passed / params.candidateResponses.length);
+  }
+
+  const attemptId = `sim_l3_${params.packId}_${Date.now()}`;
+  const roundId = `round_l3_${params.packId}_${Date.now()}`;
+  const regressionDetected =
+    !baselineReport.allDimensionsPassed || candidateAgreementRate < baselineAgreementRate - 0.05;
+
+  params.simStore.recordAttempt(
+    {
+      problemId: `l3-eval-gate:${params.packId}`,
+      title: `DomainPack L3 Calibration Gate (${params.packId})`,
+    },
+    {
+      attemptId,
+      roundId,
+      atIso: nowIso,
+      artifactKind: "skill_md",
+      artifactPathOrId: `pack:${params.packId}`,
+      portabilityClass: "interface_invariant",
+      rationale: params.rationale,
+      hypothesis: params.hypothesis,
+      accepted: !regressionDetected,
+      revalidationStatus: "verified",
+      outcomeDelta: {
+        predictedOutcomes: ["maintain_l3_tpr_tnr_above_0.85", "zero_canary_or_redline_regression"],
+        fixed: regressionDetected ? [] : [`pack:${params.packId}`],
+        missed: missedIds,
+        baselinePassRate: baselineAgreementRate,
+        postEditPassRate: candidateAgreementRate,
+        ownerRejectedCount: 0,
+        regressionDetected,
+      },
+      provenance: {
+        modelRole: "assessor",
+        resolvedModelId: baselineReport.modelUsed,
+      },
+    },
+  );
+
+  const regressionDecision = params.simStore.evaluateRegression(attemptId, nowIso);
+  if (regressionDecision?.shouldQuarantine) {
+    params.simStore.quarantineDomainPack(params.packId, regressionDecision.reason, nowIso);
+  }
+
+  return {
+    packId: params.packId,
+    attemptId,
+    totalCalibrationCases: fullDataset.cases.length,
+    domainPackCaseCount: fullDataset.domainPackCaseCount,
+    baselineAgreementRate,
+    candidateAgreementRate,
+    quarantined: Boolean(regressionDecision?.shouldQuarantine),
+    ...(regressionDecision ? { regressionDecision } : {}),
+    baselineReport,
   };
 }

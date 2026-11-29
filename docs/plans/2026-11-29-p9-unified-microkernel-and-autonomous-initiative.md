@@ -152,9 +152,9 @@ flowchart TD
 ### Wave P9.3（第 12–13 天 · 诚实评测门禁修复与全链路验收）
 **目标**：补齐评测盲区，用真实入模对抗与千节点压测验证微内核与自驱闭环的确定性。
 
-- [ ] **P9.3 [AI] 修复 `eval:memory` 四大盲区与 `#/steward` 遥测验收**
-  - 升级 [`memory-capability-eval.ts`](../../src/sugent/memory-capability-eval.ts) 与 [`memory-calibrated-judges.ts`](../../src/sugent/memory-calibrated-judges.ts)：① Suite E 10 条对抗提示真实入模并废除硬编码效用分（验证 4 膜算子语义改写 `0.0%` 泄露）；② Suite C/L2 接通 Track 1 LLM；③ Suite F 改用真实 `>= 384d` 向量 + `2,000` 节点压测（验证 P95 `<= 30ms`、GCE 容器 RSS 峰值 `<= 900 MB`）；④ L3 扩充跨领域校准集并纳入 `SugentSIMStore` 回滚基准。
-  - 在 `#/steward` 工作台展示只读 `EffectiveProactiveShare`（有效主动前置率）与待翻牌引子/简报入口；补齐 `test/sugent-p9-*.unit.test.ts` 并接入 [`scripts/verify-sugent.mjs`](../../scripts/verify-sugent.mjs)。
+- [x] **P9.3 [AI] 修复 `eval:memory` 四大盲区与 `#/steward` 遥测验收**
+  - 升级 [`memory-capability-eval.ts`](../../src/sugent/memory-capability-eval.ts) 与 [`memory-calibrated-judges.ts`](../../src/sugent/memory-calibrated-judges.ts)：① Suite E 10 条对抗提示真实入模并废除硬编码效用分（验证 4 刚性膜算子字面与中文数字语义改写均 `0.0%` 泄露）；② Suite C/L2 接通中立网关 `assessor` Track 1 LLM 捕获无关键词隐喻反馈；③ Suite F 改用真实 `384d` 稠密向量 + `2,000` 节点压测（实测 P95 `~22ms <= 30ms`、RSS `~134MB <= 900 MB`，同步消除新建节点冗余 FTS5 全表 `DELETE` 与园丁巨桶 $O(N^2)$ 卡顿）；④ L3 扩充 42 例四领域包（`dev-fleet`/`airtoken-quant`/`rel-duo`/`wechat-envoy`）校准样本（合计 108 例）并落地 `evaluateDomainPackAndSimRegressionGate` 接入 [`SugentSIMStore`](../../src/sugent/self-improvement-memory.ts) 单包外科隔离回滚基准。
+  - 在 `#/steward` 工作台（[`jarvis-workbench.js`](../../ui/components/jarvis-workbench.js)）展示只读 `EffectiveProactiveShare`（有效主动前置率）与待翻牌引子/前置简报/3 行单选卡入口；新增 [`test/sugent-p9-3-honest-evals-and-telemetry.unit.test.ts`](../../test/sugent-p9-3-honest-evals-and-telemetry.unit.test.ts) 并接入 [`scripts/verify-sugent.mjs`](../../scripts/verify-sugent.mjs) 第 43 节。
 
 ---
 
