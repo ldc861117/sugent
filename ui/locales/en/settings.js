@@ -157,7 +157,7 @@ export default {
     },
     theme: {
       name: "Theme",
-      sub: "Light, dark, or match your system",
+      sub: "Light, dark (synced across devices), or match this device's system",
       keys: "theme appearance dark light night mode",
     },
     textSize: {

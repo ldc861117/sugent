@@ -2,7 +2,8 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
   <title>Sugent Companion</title>
   <script>
     (function () {
@@ -11,6 +12,8 @@
       var mq = function (q) { return window.matchMedia(q).matches; };
       var m = "system";
       try { m = localStorage.getItem("amb-theme") || "system"; } catch (_) {}
+      var cs = document.querySelector('meta[name="color-scheme"]');
+      if (cs) cs.content = m === "light" || m === "dark" ? m : "light dark";
       var dark = m === "dark" || (m !== "light" && mq("(prefers-color-scheme: dark)"));
       root.setAttribute("data-theme", dark ? "dark" : "light");
       var norm = function (s) { s = String(s || "").toLowerCase(); return s.indexOf("zh") === 0 ? "zh-CN" : s.indexOf("en") === 0 ? "en" : ""; };

@@ -4,6 +4,51 @@ import { normalizeLine, type ModelflareLine } from "./modelflare.js";
 import { normalizeGuide, type GuideState } from "./guide.js";
 import { normalizeLangPref, type LangPref } from "./i18n/index.js";
 
+export type ThemePref = "system" | "light" | "dark";
+
+export interface AppearanceConfig {
+  text: "sm" | "md" | "lg" | "xl";
+  font: "system" | "serif" | "custom";
+  fontName: string;
+  codeFont: string;
+  width: "normal" | "wide" | "full";
+  codeWrap: boolean;
+  motion: "system" | "on" | "off";
+  glass: "system" | "on" | "off";
+}
+
+export const DEFAULT_APPEARANCE: Readonly<AppearanceConfig> = Object.freeze({
+  text: "md",
+  font: "system",
+  fontName: "",
+  codeFont: "",
+  width: "normal",
+  codeWrap: false,
+  motion: "system",
+  glass: "system",
+});
+
+export function parseThemePref(v: unknown): ThemePref | null {
+  return v === "system" || v === "light" || v === "dark" ? v : null;
+}
+
+const cleanFont = (v: unknown) =>
+  typeof v === "string" ? v.replace(/["'\\;{}<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 120) : "";
+
+export function normalizeAppearance(raw: unknown, base: AppearanceConfig = DEFAULT_APPEARANCE): AppearanceConfig {
+  const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  return {
+    text: r.text === "sm" || r.text === "md" || r.text === "lg" || r.text === "xl" ? r.text : base.text,
+    font: r.font === "system" || r.font === "serif" || r.font === "custom" ? r.font : base.font,
+    fontName: r.fontName !== undefined ? cleanFont(r.fontName) : base.fontName,
+    codeFont: r.codeFont !== undefined ? cleanFont(r.codeFont) : base.codeFont,
+    width: r.width === "normal" || r.width === "wide" || r.width === "full" ? r.width : base.width,
+    codeWrap: typeof r.codeWrap === "boolean" ? r.codeWrap : base.codeWrap,
+    motion: r.motion === "system" || r.motion === "on" || r.motion === "off" ? r.motion : base.motion,
+    glass: r.glass === "system" || r.glass === "on" || r.glass === "off" ? r.glass : base.glass,
+  };
+}
+
 /**
  * 配置：<dataDir>/config.json + 环境变量（环境变量优先）。
  * 机器人/渠道凭据存在 SQLite 中，由 UI 或 `npm run init` 写入。
@@ -24,6 +69,12 @@ export interface AppConfig {
     guide: GuideState;
     /** 界面语言：system 跟随系统，或 zh-CN / en；托盘菜单和机器人发出的系统消息也用它（src/i18n） */
     lang: LangPref;
+    /** 跨端界面主题：system 跟随当前设备系统，或显式锁定 light / dark */
+    theme: ThemePref;
+    themeExplicit: boolean;
+    /** 跨端外观偏好（字号、字体、宽度、代码换行、动效、毛玻璃） */
+    appearance: AppearanceConfig;
+    appearanceExplicit: boolean;
   };
   /**
    * Modelflare 线路；密钥本身只存在内置 magpie 的隔离配置里。
@@ -85,6 +136,10 @@ export function loadConfig(overrides: { dataDir?: string; env?: NodeJS.ProcessEn
       pwshHintDismissed: file.ui?.pwshHintDismissed === true,
       guide: normalizeGuide(file.ui?.guide),
       lang: normalizeLangPref(file.ui?.lang),
+      theme: parseThemePref(env.AMB_UI_THEME) ?? parseThemePref(file.ui?.theme) ?? "system",
+      themeExplicit: parseThemePref(env.AMB_UI_THEME) !== null || parseThemePref(file.ui?.theme) !== null,
+      appearance: normalizeAppearance(file.ui?.appearance),
+      appearanceExplicit: Boolean(file.ui?.appearance && typeof file.ui.appearance === "object"),
     },
     modelflare: {
       line: normalizeLine(file.modelflare?.line),

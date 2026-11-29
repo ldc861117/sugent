@@ -2,7 +2,8 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
   <title>Sugent</title>
   <link rel="icon" href="/amb/static/assets/favicon-32.png" sizes="32x32" type="image/png" />
   <link rel="icon" href="/amb/static/assets/favicon-64.png" sizes="64x64" type="image/png" />
@@ -15,6 +16,8 @@
       var mq = function (q) { return window.matchMedia(q).matches; };
       var m = "system";
       try { m = localStorage.getItem("amb-theme") || "system"; } catch (_) {}
+      var cs = document.querySelector('meta[name="color-scheme"]');
+      if (cs) cs.content = m === "light" || m === "dark" ? m : "light dark";
       var dark = m === "dark" || (m !== "light" && mq("(prefers-color-scheme: dark)"));
       root.setAttribute("data-theme", dark ? "dark" : "light");
       // 语言：本机缓存的偏好（服务端配置为准，启动后 App 再校正），没有时按浏览器首选语言；不支持的语言用英文

@@ -125,3 +125,9 @@
 ### 2026-11-28 Wave P7 前置架构纠偏：Sugent 驻场甲方幕僚长 × Antigravity 原生强编排协同
 - **严禁外层盲拆抢总工活（杜绝双头指挥）**：Antigravity 原生具备 `Plan`、`Orchestrator / Teamwork`（哨兵记录、定时进度、编排器拉起）与 `Swarm` 多智能体并行协同，且在紧耦合跨仓改动时原生支持多仓库联合挂载看着真实代码联调。Sugent 绝不在不掌握细粒度代码的情况下凭摘要硬拆“A 改这块、B 改那块”，而是站在「驻场甲方幕僚长」位置：选对委托模式、注入全局意图/红线与黑盒 `AC`、凭借历史品味经验池替主理人过滤琐碎分叉并对核心底座/公开展示变更守门，同时结合行程预判合盖前兆提前分流云端常驻环境。详细本地接力清单见 `docs/plans/2026-11-28-p7-director-mode-and-antigravity-synergy-handoff.md`。
 
+## 2026-11-29 · 移动端抽屉式自适应布局、无障碍模态锁焦与跨端主题同步
+
+1. **双态侧栏无障碍切换与全视图移动顶栏兜底**：
+   - 上游 `shell.css` 固定 `clamp(220px, ..., 36vw)` 双列网格，手机窄屏下左侧栏强制占走 220px 且无折叠入口。在 `<= 760px` 切换为单列 `100dvh` 视口并将 `.side` 升为侧滑抽屉，严格遵循侧栏/抽屉双态规范：仅在移动抽屉态动态挂载 `role="dialog"`、`aria-modal="true"` 与主内容区 `<main inert>`，桌面常驻态移除对话框语义；非对话视图（管家总览、星图、工坊、设置、需要你）自动渲染 `.mobile-top-bar`，消除手机进入子页面后无法切分页或返回对话的死胡同。
+2. **首帧本地防闪烁（FOUC）+ `/settings` 显式标志双向对齐**：
+   - 将 `theme` 与 `appearance`（剥离屏幕相关的 `sideW`/`panelW` 像素列宽）接入 `config.json` 与 `/settings`，保留首帧同步读取 `localStorage` 与 `<meta name="color-scheme">` 防白闪；通过 `themeExplicit` / `appearanceExplicit` 区分“服务端未初始化默认 `system`”与“用户已显式设定”，桌面端已有非默认缓存时自动单次回填服务端，避免首次升级把用户已选主题冲回 `system`。

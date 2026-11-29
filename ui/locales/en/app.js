@@ -38,6 +38,8 @@ export default {
   serviceDown: "Can't reach the local service: {error}",
   resizeSide: "Resize sidebar",
   resizePanel: "Resize info panel",
+  openNav: "Open navigation",
+  closeNav: "Close navigation",
   botMissing: "Bot not found",
   backToChat: "Back to chat",
 };

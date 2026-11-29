@@ -209,7 +209,7 @@ function ErrorNotice({ text, onRetry, onFixKey }) {
     ${onRetry && html`<button type="button" class="btn" onClick=${onRetry}>${t("common.retry")}</button>`}`}>${auth ? t("chat.error.authInvalid") : text}<//>`;
 }
 
-export function ChatScreen({ bot, models, modelsError, reloadModels, defaultModel, infoOpen, onToggleInfo, onWorking, onOpenSettings, onOpenBotSettings, onBotUpdated, pending = 0, serverBusy = false }) {
+export function ChatScreen({ bot, models, modelsError, reloadModels, defaultModel, infoOpen, onToggleInfo, mobileNavOpen = false, onOpenNav, navBtnRef, onWorking, onOpenSettings, onOpenBotSettings, onBotUpdated, pending = 0, serverBusy = false }) {
   const [items, setItems] = useState(null);
   const [convModel, setConvModel] = useState("");
   const [text, setText] = useState("");
@@ -780,6 +780,8 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   const permMap = perms();
   return html`<section class=${`chat${scrolled ? " scrolled" : ""}`} data-screen="chat" aria-label=${t("chat.aria", { name: bot.name })}>
     <header class="chat-head">
+      ${onOpenNav && html`<button type="button" ref=${navBtnRef} class="icon-btn mobile-nav-btn" title=${t("app.openNav")} aria-label=${t("app.openNav")}
+        aria-expanded=${mobileNavOpen} aria-controls="sugent-side-drawer" onClick=${onOpenNav}><${Icon} name="menu" size="md" /></button>`}
       <button type="button" class="head-bot bot-hover" data-guide="info" aria-pressed=${infoOpen} title=${t("chat.infoPanel")} onClick=${onToggleInfo}>
         <${BotAvatar} bot=${bot} useActivePack=${bot.id === "default"} size=${22} state=${face} cue=${cue} />
         <span class="name">${bot.name}</span>

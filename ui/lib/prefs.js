@@ -3,6 +3,7 @@
 // 和主题（lib/theme.js）一样存在 localStorage：每个浏览器 / 桌面窗口各一份，不进服务端配置。
 // 外观类的偏好解析成 <html> 上的 data-* 属性（取值见 design/tokens/semantic.css「用户偏好」），CSS 只认这些属性；
 // 首帧前 index.html 先按同样的规则套一遍，避免闪——改这里的解析规则时两处一起改。
+import { api } from "./api.js";
 import { createStore } from "./store.js";
 
 const KEY = "amb-prefs";
@@ -99,19 +100,49 @@ function apply(p) {
 
 export const prefs = createStore(read());
 
-export function setPrefs(patch) {
-  const next = sanitize({ ...prefs.get(), ...patch });
+const pickAppearance = (p) => Object.fromEntries(APPEARANCE_KEYS.map((k) => [k, p[k]]));
+let syncTimer = null;
+function scheduleAppearanceSync(p) {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => {
+    api("/settings", { method: "PUT", body: { appearance: pickAppearance(p) } }).catch(() => {});
+  }, 150);
+}
+
+export function setPrefs(patch, opts = {}) {
+  const cur = prefs.get();
+  const next = sanitize({ ...cur, ...patch });
   write(next);
   prefs.set(next);
   apply(next);
+  if (opts.sync !== false && APPEARANCE_KEYS.some((k) => next[k] !== cur[k])) {
+    scheduleAppearanceSync(next);
+  }
 }
 
-export function resetAppearance() {
-  setPrefs(Object.fromEntries(APPEARANCE_KEYS.map((k) => [k, PREF_DEFAULTS[k]])));
+export function resetAppearance(opts = {}) {
+  setPrefs(Object.fromEntries(APPEARANCE_KEYS.map((k) => [k, PREF_DEFAULTS[k]])), opts);
 }
 
 /** 和默认外观是否不同（设置页的"恢复默认"据此可用） */
 export const appearanceChanged = (p) => APPEARANCE_KEYS.some((k) => p[k] !== PREF_DEFAULTS[k]);
+
+let backfilledAppearance = false;
+export function adoptServerAppearance(serverAppearance, opts = {}) {
+  if (!serverAppearance || typeof serverAppearance !== "object") return;
+  if (opts.explicit) {
+    const incoming = pickAppearance(sanitize(serverAppearance));
+    const cur = prefs.get();
+    if (APPEARANCE_KEYS.some((k) => incoming[k] !== cur[k])) {
+      setPrefs(incoming, { sync: false });
+    }
+    return;
+  }
+  if (!backfilledAppearance && appearanceChanged(prefs.get())) {
+    backfilledAppearance = true;
+    scheduleAppearanceSync(prefs.get());
+  }
+}
 
 mqMotion.addEventListener?.("change", () => apply(prefs.get()));
 mqGlass.addEventListener?.("change", () => apply(prefs.get()));

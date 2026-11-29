@@ -53,9 +53,13 @@
   --ib-bg-hover: var(--pill);
   --ib-bg-on: var(--pill-hover);
   --ib-bg-press: var(--pill-press);
+  position: relative;
   width: var(--ib-size); height: var(--ib-size); border-radius: var(--ib-r); flex: none;
   display: inline-flex; align-items: center; justify-content: center;
   color: var(--ib-fg); transition: background var(--t-fast), color var(--t-fast), transform var(--t-fast);
+}
+@media (pointer: coarse) {
+  .icon-btn::after { content: ""; position: absolute; inset: calc(-1 * var(--space-1-5)); }
 }
 .icon-btn:hover:not(:disabled) { background: var(--ib-bg-hover); color: var(--ib-fg-hover); }
 .icon-btn.on:not(:disabled), .icon-btn[aria-expanded="true"]:not(:disabled) { background: var(--ib-bg-on); color: var(--ib-fg-hover); }   /* 打开时悬停也保持打开的样子 */

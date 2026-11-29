@@ -19,9 +19,9 @@ import { Onboarding } from "./screens/onboarding.js";
 import { CoachMark } from "./components/guide.js";
 import { api } from "./lib/api.js";
 import { loadGuide, setFocus } from "./lib/guide.js";
-import { setThemeMode } from "./lib/theme.js";
+import { adoptServerTheme, setThemeMode } from "./lib/theme.js";
 import { failed, toast, useStore } from "./lib/store.js";
-import { prefs, setPrefs } from "./lib/prefs.js";
+import { adoptServerAppearance, prefs, setPrefs } from "./lib/prefs.js";
 import { usePresence } from "./design/motion.js";
 import { t, useLang, adoptServerLang, changeLang, getLangPref, LANG_NAMES } from "./lib/i18n.js";
 
@@ -139,10 +139,13 @@ function App() {
   const [mf, mfErr, reloadMf] = useLoader(() => api("/modelflare"));
   const [status, , reloadStatus] = useLoader(() => api("/status"));
   const [settings, , reloadSettings, setSettings] = useLoader(() => api("/settings"));
-  // 语言偏好以服务端配置为准（可能在另一个窗口 / 浏览器里改过）；本机缓存只管首帧
+  // 语言与主题/外观偏好以服务端配置为准（可能在另一个窗口 / 设备浏览器里改过）；本机缓存只管首帧防闪烁
   useEffect(() => {
-    if (settings) adoptServerLang(settings.lang);
-  }, [settings && settings.lang]);
+    if (!settings) return;
+    adoptServerLang(settings.lang);
+    adoptServerTheme(settings.theme, { explicit: !!settings.themeExplicit });
+    adoptServerAppearance(settings.appearance, { explicit: !!settings.appearanceExplicit });
+  }, [settings]);
   const connected = !!(mf && (mf.mode === "external" || mf.connected));
   const studio = useAvatarStudio(connected);
   const [botsData, botsErr, reloadBots] = useLoader(() => (connected ? api("/bots") : Promise.resolve(null)), [connected]);
@@ -159,9 +162,37 @@ function App() {
   const [needs, setNeeds] = useState({ n: 0, bots: {} });
   const [localWorking, setLocalWorking] = useState({});
   const [infoOpen, setInfoOpen] = useState(false);
+  const [isMobileNav, setIsMobileNav] = useState(() => window.matchMedia?.("(max-width: 760px)").matches ?? false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [palette, setPalette] = useState(false);
   const [settingsQ, setSettingsQ] = useState("");
   const [lastBot, setLastBot] = useState(readLastBot);
+  const mainRef = useRef(null);
+  const navBtnRef = useRef(null);
+
+  const closeMobileNav = useCallback((restoreFocus = false) => {
+    setMobileNavOpen((wasOpen) => {
+      if (wasOpen && restoreFocus) {
+        requestAnimationFrame(() => navBtnRef.current?.focus({ preventScroll: true }));
+      }
+      return false;
+    });
+  }, []);
+
+  useEffect(() => {
+    const mq = window.matchMedia?.("(max-width: 760px)");
+    if (!mq) return undefined;
+    const on = () => {
+      setIsMobileNav(mq.matches);
+      if (!mq.matches) setMobileNavOpen(false);
+    };
+    mq.addEventListener?.("change", on);
+    return () => mq.removeEventListener?.("change", on);
+  }, []);
+
+  useEffect(() => {
+    if (mainRef.current) mainRef.current.inert = Boolean(isMobileNav && mobileNavOpen);
+  }, [isMobileNav, mobileNavOpen]);
 
   useEffect(() => {
     const on = () => setRoute(parseHash());
@@ -277,23 +308,29 @@ function App() {
   }, [pollSide, pollWorking]);
 
   const openSettings = (tab = route.view === "settings" ? route.tab : "general", row = "") => {
+    setMobileNavOpen(false);
     reloadStatus();
     go(`/settings/${tab}${row ? "/" + row : ""}`);
   };
   const openChat = (id) => {
+    setMobileNavOpen(false);
     if (id) setLastBot(id);
     go(`/chat/${encodeURIComponent(id || (bot && bot.id) || "")}`);
   };
-  const newBot = () => go("/new");
+  const newBot = () => {
+    setMobileNavOpen(false);
+    go("/new");
+  };
   // 清单里点一项：回到对话页，引导卡片指着要点的地方
   const startGuide = (id) => {
+    setMobileNavOpen(false);
     setFocus(id);
     if (route.view !== "chat") openChat();
   };
-  const openNeeds = () => go("/needs");
-  const openSteward = () => go("/steward");
-  const openAtlas = () => go("/atlas");
-  const openStudio = () => go("/studio");
+  const openNeeds = () => { setMobileNavOpen(false); go("/needs"); };
+  const openSteward = () => { setMobileNavOpen(false); go("/steward"); };
+  const openAtlas = () => { setMobileNavOpen(false); go("/atlas"); };
+  const openStudio = () => { setMobileNavOpen(false); go("/studio"); };
   useEffect(() => {
     window.__openSugentJarvisWorkbench = () => go("/steward");
     let lastHandoff = { sig: "", at: 0 };
@@ -366,6 +403,11 @@ function App() {
         e.preventDefault();
         newBot();
       } else if (e.key === "Escape" && !e.defaultPrevented) {
+        if (mobileNavOpen) {
+          e.preventDefault();
+          closeMobileNav(true);
+          return;
+        }
         const t = e.target;
         const typing = t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT");
         if (route.view === "bot-settings" && !typing) openChat(route.botId);
@@ -378,7 +420,7 @@ function App() {
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [connected, route, infoOpen, bot && bot.id]);
+  }, [connected, route, infoOpen, mobileNavOpen, closeMobileNav, bot && bot.id]);
 
   // keys：搜索用的关键词（不显示），两种语言的词典各有一份
   const setLang = (l) => changeLang(l).then(() => toast(t("common.saved"))).catch(failed);
@@ -428,17 +470,41 @@ function App() {
   const auraBot = view === "chat" ? bot : view === "bot-settings" ? routedBot : null;
   const useStudioHue = view === "steward" || view === "atlas" || view === "studio" || (auraBot && auraBot.id === "default");
   const auraHue = (useStudioHue && studio?.activePack?.auraHue) || (auraBot && AURA_HUE[charOf(auraBot)]) || 84;
-  return html`<div class=${`app${panelBot ? " with-panel" : ""}`} ref=${appRef} style=${{ "--aura-hue": String(auraHue) }}>
+  const mobileTitle = view === "steward"
+    ? t("steward.nav.hub")
+    : view === "atlas"
+      ? t("steward.nav.atlas")
+      : view === "studio"
+        ? t("steward.nav.studio")
+        : view === "settings"
+          ? t((TABS.find(([id]) => id === route.tab) || TABS[0])[1])
+          : view === "needs"
+            ? t("needs.title")
+            : view === "new"
+              ? t("sidebar.newBot")
+              : routedBot ? routedBot.name : t("steward.nav.brand");
+  return html`<div class=${`app${panelBot ? " with-panel" : ""}${mobileNavOpen ? " mobile-nav-open" : ""}`} ref=${appRef} style=${{ "--aura-hue": String(auraHue) }}>
+    ${isMobileNav && mobileNavOpen && html`<div class="side-scrim" onClick=${() => closeMobileNav(true)}></div>`}
     ${view === "settings"
       ? html`<${SettingsSide} tab=${route.tab} query=${settingsQ} onQuery=${setSettingsQ} onTab=${(t) => openSettings(t)} onBack=${() => openChat()}
+          drawerMode=${isMobileNav} drawerOpen=${mobileNavOpen} onCloseDrawer=${() => closeMobileNav(true)}
           username=${status && status.username} account=${managed ? account : null} />`
       : html`<${Sidebar} bots=${bots} botsError=${botsErr} reloadBots=${reloadBots} selectedId=${bot && bot.id} view=${view === "chat" && bots && !bots.length ? "new" : view}
+          drawerMode=${isMobileNav} drawerOpen=${mobileNavOpen} onCloseDrawer=${() => closeMobileNav(true)}
           previews=${previews} pending=${pending} working=${working} needs=${needs} username=${status && status.username} account=${managed ? account : null}
-          onNew=${newBot} onSelect=${openChat} onNeeds=${openNeeds} onSteward=${openSteward} onAtlas=${openAtlas} onStudio=${openStudio} onDeleted=${onDeleted} onOpenSettings=${(tab) => openSettings(tab)} onBotSettings=${openBotSettings} onGuide=${startGuide} />`}
+          onNew=${newBot} onSelect=${openChat} onNeeds=${openNeeds} onSteward=${openSteward} onAtlas=${openAtlas} onStudio=${openStudio} onDeleted=${onDeleted} onOpenSettings=${(tab) => openSettings(tab)} onBotSettings=${(id, s) => { setMobileNavOpen(false); openBotSettings(id, s); }} onGuide=${startGuide} />`}
     <${Splitter} class="split-side" size="--side-w" label=${t("app.resizeSide")} value=${sideW} room=${room("--panel-track")} onCommit=${(v) => setPrefs({ sideW: v })} />
-    <main class="main">
+    <main class="main" ref=${mainRef}>
+      ${(view !== "chat" || !bot) && html`<header class="mobile-top-bar">
+        <button type="button" ref=${navBtnRef} class="icon-btn mobile-nav-btn" title=${t("app.openNav")} aria-label=${t("app.openNav")}
+          aria-expanded=${mobileNavOpen} aria-controls="sugent-side-drawer" onClick=${() => setMobileNavOpen(true)}><${Icon} name="menu" size="md" /></button>
+        <span class="mobile-top-title">${mobileTitle}</span>
+        <span class="grow"></span>
+        ${bots && bots.length > 0 && html`<button type="button" class="text" onClick=${() => openChat()}>${t("app.backToChat")}</button>`}
+      </header>`}
       ${view === "chat" && bot && html`<${ChatScreen} key=${bot.id} bot=${bot} models=${models} modelsError=${modelsError} reloadModels=${reloadModels}
         defaultModel=${settings && settings.defaultModel} infoOpen=${infoOpen} onToggleInfo=${() => setInfoOpen((v) => !v)}
+        mobileNavOpen=${mobileNavOpen} onOpenNav=${() => setMobileNavOpen(true)} navBtnRef=${navBtnRef}
         onWorking=${onWorking} pending=${pending[bot.id] || 0} serverBusy=${!!agentWorking[bot.id]} onOpenSettings=${openSettings} onOpenBotSettings=${openBotSettings} onBotUpdated=${onBotUpdated} />`}
       ${view === "steward" && html`<${StewardHubScreen} />`}
       ${view === "atlas" && html`<${MemoryAtlasScreen} />`}
