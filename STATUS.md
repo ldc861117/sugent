@@ -3,17 +3,18 @@ status_version: 1
 project: sugent
 review_state: pending_review
 updated_by: agent@remote-devbox
-updated_at: "2026-11-29T17:23:00+08:00"
+updated_at: "2026-11-29T17:25:00+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
 
 ## 阶段目标
 
-Wave P8 合龙与云端自驱闭环（Wave P9）跨项目对齐
+Wave P8 合龙与双线 Review/Plan 跨项目规划对齐
 
 ## 最近完成
 
+- 完成全仓认知能力三路源码 MRI 盘点、2025–2026 前沿管理模式对标与 5 人专家 Subagent 两轮辩论，落盘 Review（[`research/2026-11-29-cognitive-panorama-and-multi-ontology-review.md`](./research/2026-11-29-cognitive-panorama-and-multi-ontology-review.md)）与 Plan（[`docs/plans/2026-11-29-cognitive-audit-and-flexible-multi-ontology-debate.md`](./docs/plans/2026-11-29-cognitive-audit-and-flexible-multi-ontology-debate.md)）：5:0 否决重型全局多本体，定标「刚性认知与策略微内核 + 纯声明式 `DomainPack`」并定位 4 项 P0 安全补洞项。
 - 完成云端自治与主动沟通实盘审计报告 [`research/2026-11-29-cloud-autonomy-and-proactive-loop-review.md`](./research/2026-11-29-cloud-autonomy-and-proactive-loop-review.md) 及 [`Wave P9 规划方案`](./docs/plans/2026-11-29-p9-autonomous-initiative-and-capability-loop.md)（`P9.0–P9.4`：BDI × 主动推理 × `S/M/L` 三速 `>50%` 主动工作闭环、`CapabilityPreflightGate` 能力预检、联网搜索直挂与跨项目比对锚点）。
 - 完成 `Wave P8.3` 大体积 Takeout 归档极速导入补丁：新增 `readZipActivityEntriesFromFile`（`pread` 直跳图片附件仅读 `MyActivity.*`）与 `recordDirectStewardTurnsBatch` + 单事务 `atlas.applyDelta`，消除容器 OOM 与 `O(N^2)` 阻塞。
 - 完成并上线 [`Wave P8`](./docs/plans/2026-11-29-gemini-app-mcp-and-takeout-synergy.md) 及 GCE `sugent-gce-hub` 零常驻内存 `agy --remote-agent` 授权与持久化落地。
@@ -24,8 +25,8 @@ Wave P8 合龙与云端自驱闭环（Wave P9）跨项目对齐
 
 ## 下一步
 
-1. [我] 拉取 `main` 将本次云端自治 Review 与 `Wave P9` 规划同另一项目规划做本地横向比对对齐
-2. [AI] 待跨项目规划对齐拍板后，实施 `Wave P9.0–P9.4`（先焊死微信云端直发/拍板续跑 3 处断点，再落地 `search_web_brief`、`CapabilityPreflightGate` 与 `>50%` 主动工作流）
+1. [我] 拉取 `main` 将双线 Review/Plan（云端自治闭环 + 认知微内核/声明式 `DomainPack`）同另外项目规划做本地横向比对，拍板合并后的 `Wave P9` 路线与推进节奏
+2. [AI] 待跨项目规划对齐拍板后，按定版节奏实施 `Wave P9`（补齐 P0 安全漏洞与微信云端直发断点，推进能力预检/主动工作流与存储/领域包收敛）
 3. [我] 云端新镜像构建就绪后，一键将 GCE `/tmp/takeout.zip` 导入云端主脑
 4. [我·2026-12-02] 养号满期当天拿备用手机扫一次二维码确认登录助理微信号（关联 P3.7）
 

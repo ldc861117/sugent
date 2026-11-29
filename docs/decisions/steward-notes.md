@@ -173,3 +173,16 @@
 2. **立项前 `CapabilityPreflightGate`、前后台联网搜索对齐与云端三处直发断点**：
    - 源码审计（[2026-11-29 云端自治全景审计](../../research/2026-11-29-cloud-autonomy-and-proactive-loop-review.md)）定位了微信 `StewardLlmAgent` 漏接 `dispatchDirectorCoding`、`respond_pause` 未直唤云端 `remoteAgent` 及 TUI 礼貌发问提取 3 处接线断点；同时明确宿主虽已有 `SearchService`（免 Key `Exa MCP → Bing → DDG` + 可选 `Tavily/Exa/博查/智谱/SearXNG`）与 DSH `web_search` + `web_fetch`，但立项前必须过 0 Token 能力预检（核查搜索后端冷却态、飞书/Notion 授权、仓库 Tier `0` 隐私与本地脏改动、`agy` 发射器与自主日预算），能降级则降级、缺关键授权则转结构化解锁请示。完整规划见 [2026-11-29 Wave P9 方案](../plans/2026-11-29-p9-autonomous-initiative-and-capability-loop.md)。
 
+## 2026-11-29 · 认知能力全量 MRI 审计与「柔性多本体体系」五人专家委员会决议
+
+1. **为什么 5:0 否决重型/全局“柔性多本体体系”，定标「刚性认知与策略微内核 + 纯声明式领域包（Core Kernel + Declarative Domain Packs）」**：
+   - 三路源码审计（[`research/2026-11-29-cognitive-panorama-and-multi-ontology-review.md`](../../research/2026-11-29-cognitive-panorama-and-multi-ontology-review.md)）暴露当前核心瓶颈是“上层业务枚举与个人硬编码焊死（`panoramic-confidant.ts` / `cognitive-membrane.ts` / `director-synergy-orchestrator.ts` / `duo-steward-crystallizer.ts`），底层 `atlas_nodes` 缺 `properties_json` 只能往 `tags[]` 塞字符串”，叠加 10 处分散存储、17 处全量 KG→Atlas 轮询、4 套平行权限、4 套假说状态机与 6 套分词器。
+   - 结合 2025–2026 前沿实证（arXiv:2604.11364 路由误判反降 12.5%、arXiv:2604.23090 自动本体生成冗余失效、Anthropic `SKILL.md` Progressive Disclosure 范式），五方专家达成三域划界共识：**记忆** = 单一 `atlas.db`（L0 四持久化基元取消 `verified_fact` 90 天衰减 + `properties_json`）+ `≤ 8KB` 纯声明式 `DomainPack`（禁物理拆库、禁 LLM 查前硬路由）；**认知** = 100% 刚性单一状态机（永久禁止多本体化）；**行为与治理** = 刚性无 I/O `Unified Policy Kernel (PDP)` + 4 个闭集刚性膜算子（`EnumCapsule` / `SymmetricPocket` / `DeidentifiedHeuristic` / `WhitelistStyleCapsule`）+ 单调收紧门禁 + `SKILL.md` 尾部按需披露；**永久冻结 L2 自动 Schema 演化**（防 Ontology Poisoning 与弱 BYOK 模型漂移）。
+   - 对内对外统一禁称“多本体”，严守“语义可柔性，边界永刚性；前台零本体，后台 Domain Packs；先做净减法，再开轻扩展”（完整规划见 [`docs/plans/2026-11-29-cognitive-audit-and-flexible-multi-ontology-debate.md`](../plans/2026-11-29-cognitive-audit-and-flexible-multi-ontology-debate.md)）。
+2. **源码审计新揪出的 4 项 P0 阻断安全漏洞与评测盲区（上线 `DomainPack` 前必须优先修补）**：
+   - `stereoscopic-atlas.ts` `applyDelta` 缺 `WriteAuthority` 写入主权校验，且 `security-envelope.ts` 需拦截 `ontology`/`schema`/`membranePolicy` 控制键；
+   - `e2ee-sync.ts` `mergeAtlasNodeRecords` 对 `principalAcl` 取 LWW 胜者存在多端提权风险（须改最小权限交集）且 `inferPlaneFromLegacyId` 漏判 `guard:` 致认知阶漂移；
+   - `self-evolution.ts` `assessSelfEditPath` 源码态未将 `cognitive-membrane.ts`、`security-envelope.ts`、`concierge-guardrails.ts`、`stereoscopic-atlas.ts`、`e2ee-sync.ts`、`executive-arbiter.ts` 纳入 `APPROVAL_REQUIRED_PATHS`；
+   - `concierge-dispatcher.ts` 撤回窗与 `StewardLlmAgent` 二次确认驻留易失内存（须落盘 SQLite）；同时 `eval:memory` 须补齐 Suite E 真实入模对抗、Suite F 真 ≥384d 向量及 L3 ≥40 例跨领域校准样本。
+
+
