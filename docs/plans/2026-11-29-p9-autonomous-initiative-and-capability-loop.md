@@ -1,9 +1,9 @@
 # Wave P9 规划方案：云端内生自驱闭环、能力前置自检与三速主动工作流（P9.0–P9.4）
 
 > 创建时间：2026-11-29
-> 状态：架构规划定稿（待跨项目比对对齐后实施）
+> 状态：已合并升级为统一主规划 [`2026-11-29-p9-unified-microkernel-and-autonomous-initiative.md`](./2026-11-29-p9-unified-microkernel-and-autonomous-initiative.md)（本文保留为线 A 原始架构草案备查；实施以统一主规划为准）
 > 前置实盘审计报告：[`research/2026-11-29-cloud-autonomy-and-proactive-loop-review.md`](../../research/2026-11-29-cloud-autonomy-and-proactive-loop-review.md)
-> 目标指标：7 日滑动窗口内「主动发起有效工作占比（`ProactiveWorkRatio`）」稳定 `> 50%`（目标区间 `55%–70%`），同时非紧急即时打扰率保持低位，遇能力缺口或决策分叉 100% 主动结构化沟通。
+> 目标指标：以只读质量遥测「有效主动前置率（`EffectiveProactiveShare`）」替代硬性数量配额（详见统一主规划反 Goodhart 公理），遇能力缺口或决策分叉 100% 主动结构化沟通。
 
 ---
 

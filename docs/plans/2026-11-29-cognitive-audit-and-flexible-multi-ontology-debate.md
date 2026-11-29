@@ -1,7 +1,7 @@
 # Sugent 刚性认知微内核与声明式领域包（Domain Packs）架构规划方案（Wave P9 Plan）
 
 - **规划日期**：2026-11-29
-- **状态**：五人专家 Subagent 委员会两轮评审 5:0 定标完成，待主理人结合跨项目规划拍板 Wave P9 推进节奏（选项 A / B / C）
+- **状态**：已与云端自治方案经两轮 Grill-Me 对齐合龙为统一主规划 [`2026-11-29-p9-unified-microkernel-and-autonomous-initiative.md`](./2026-11-29-p9-unified-microkernel-and-autonomous-initiative.md)（本文保留为线 B 专家评审草案备查；实施以统一主规划为准）
 - **前置源码审计与辩论依据（Review）**：[`research/2026-11-29-cognitive-panorama-and-multi-ontology-review.md`](../../research/2026-11-29-cognitive-panorama-and-multi-ontology-review.md)
 - **核心结论**：**5:0 否决重型/全局“柔性多本体体系”**（禁 OWL/RDF、禁物理多库、禁 LLM 查前硬路由、禁 L2 自动 Schema 演化、禁本体统管认知与行为执行）；**5:0 有条件赞成定标为「刚性认知与策略微内核 + 纯声明式领域包（Core Kernel + Declarative Domain Packs）」**。
 

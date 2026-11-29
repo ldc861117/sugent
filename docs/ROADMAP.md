@@ -187,6 +187,17 @@ Sugent 按「外环私人幕僚（[`docs/PHILOSOPHY.md`](./PHILOSOPHY.md)）× �
 
 ---
 
+### Wave P9（第 20–21 周 · 规划已定标）：刚性认知微内核 × 本地声明式领域包 × 注意力守恒三速自驱闭环
+
+**战役目标**：以「先修底盘再装涡轮、每增一物必砍一物」工程纪律合龙双线规划——聚焦打透 0 号自有一人全自动舰队，先焊死 4 项 P0 安全漏洞、3 处云端直发断点与 `atlas.db` 衰减/内存隐患，再完成 `10 → 4` 单库收敛、统一零 I/O 策略/预检微内核与本地静态 `pack.json` + 4 个刚性膜算子，最终在微内核之上生长反凑单、守注意力的 `S/M/L` 三速内生自驱与轻探引子闭环。唯一权威执行蓝图见 [`2026-11-29 Wave P9 统一主规划`](./plans/2026-11-29-p9-unified-microkernel-and-autonomous-initiative.md)。
+
+- [ ] **P9.0 [AI] 安全止血、云端直发焊死与 `atlas.db` 衰减/内存急诊（卡在 GCE Takeout 导入与 12-02 扫码前）**：修补 `applyDelta` `WriteAuthority`、E2EE ACL 最小权限交集、`self-evolution.ts` 审批路径锁与 `steward_pending_gates` SQLite 持久化 4 项 P0 洞；修复 `StewardLlmAgent` 漏接 `dispatchDirectorCoding`、微信回 `1/2/3` 唤醒云端沙盒与 PTY 问句识别 3 处断点；解除 `verified_fact` 90 天衰减误伤、废止每次写盘重写 `atlas-snapshot.json` 并落地 `2,000` 条向量 LRU。
+- [ ] **P9.1 [AI] `10 → 4` 单次幂等存储收口、统一策略/预检微内核、防顺杆爬 `Promotable` 与本地静态 `pack.json`**：将 5 份活跃 JSON 单事务幂等迁入 `atlas.db`（旧 JSON 冻结为 `.migrated.bak` 留底 14 天）并清零 17 处全量轮询；合一构建 `policy-and-preflight-kernel.ts` 正式接通 [`salience-gate.ts`](../src/sugent/salience-gate.ts) 与 [`executive-arbiter.ts`](../src/sugent/executive-arbiter.ts)；区分主理人显式声明 `1x` 永久生效与 AI 推演/习惯跨会话 `>= 3` 次印证，升级园丁受控睡眠提炼；清空核心 TS 个人硬编码，落地 4 个闭集刚性膜算子与 `dev-fleet` / `airtoken-quant` / `rel-duo` / `wechat-envoy` 本地声明式领域包。
+- [ ] **P9.2 [AI] 生长在微内核上的三速内生自驱与「轻探引子制」主动参谋**：在 `StewardLlmAgent` 挂载安全信封包裹的 `search_web_brief`；落地单槽 BDI `autonomous-initiative-loop.ts`（禁用比例凑单器）：已 `confirmed` 待办静默齐套前 80% 资料，满足 `confirmed + 明确 AC + 本地零脏改动` 允许云端隔离分支预跑交 Diff（否则先推 3 行请缨卡），闲聊好奇词仅做 `<= $0.03` 微探并在晨报（硬限 `<= 5` 条）附 1 行引子（7 天未点「深挖」自动销毁）。
+- [ ] **P9.3 [AI] 修复 `eval:memory` 四大真实性盲区与全链路门禁验收**：补齐 Suite E 真实入模对抗（4 膜算子语义改写 `0.0%` 泄露）、Suite C/L2 Track 1 LLM、Suite F 真实 `>= 384d` 向量 `2,000` 节点压测（P95 `<= 30ms`、RSS `<= 900 MB`）与 L3 跨场景 SIM 回归；在 `#/steward` 暴露只读 `EffectiveProactiveShare` 遥测。
+
+---
+
 ## 三、长期架构纪律（Permanent Guardrails）
 
 1. **不做低毛利算力二道贩子**：永久保留 `mode: "none"` 免登录离线主权模式与零门槛 BYOK 接入，商业化只向「跨端加密连续性、外出移动中继与高确定性垂直领域武器包」要溢价。

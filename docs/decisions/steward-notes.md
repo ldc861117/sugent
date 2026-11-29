@@ -183,4 +183,19 @@
    - `stereoscopic-atlas.ts` `applyDelta` 缺 `WriteAuthority` 写入主权校验，且 `security-envelope.ts` 需拦截 `ontology`/`schema`/`membranePolicy` 控制键；
    - `e2ee-sync.ts` `mergeAtlasNodeRecords` 对 `principalAcl` 取 LWW 胜者存在多端提权风险（须改最小权限交集）且 `inferPlaneFromLegacyId` 漏判 `guard:` 致认知阶漂移；
    - `self-evolution.ts` `assessSelfEditPath` 源码态未将 `cognitive-membrane.ts`、`security-envelope.ts`、`concierge-guardrails.ts`、`stereoscopic-atlas.ts`、`e2ee-sync.ts`、`executive-arbiter.ts` 纳入 `APPROVAL_REQUIRED_PATHS`；
-   - `concierge-dispatcher.ts` 撤回窗与 `StewardLlmAgent` 二次确认驻留易失内存（须落盘 SQLite）；同时 `eval:memory` 须补齐 Suite E 真实入模对抗、Suite F 真 ≥384d 向量及 L3 ≥40 例跨领域校准样本。
+    - `concierge-dispatcher.ts` 撤回窗与 `StewardLlmAgent` 二次确认驻留易失内存（须落盘 SQLite）；同时 `eval:memory` 须补齐 Suite E 真实入模对抗、Suite F 真 ≥384d 向量及 L3 ≥40 例跨领域校准样本。
+
+## 2026-11-29 · Wave P9 双线合龙（Grill-Me 哲学与方法论八项拍板决议）
+
+经对云端自治草案（`f1f87c6`）与认知微内核/领域包草案（`df8a605`）两轮深度交叉质询对齐，定版唯一主规划 [`docs/plans/2026-11-29-p9-unified-microkernel-and-autonomous-initiative.md`](../plans/2026-11-29-p9-unified-microkernel-and-autonomous-initiative.md)，核心取舍如下：
+
+1. **反 Goodhart 凑单陷阱与「轻探引子制（Whisper-Before-Deep-Dive）」**：
+   - 废除按数量比例硬凑 `>55%` 任务的 `ProactivePacingController`（避免制造无人阅读的简报坟场与未验证外网摘要污染主图谱），改以只读遥测 `EffectiveProactiveShare`（仅统计被采纳/点深挖或过客观 `AC` 的有效主动产出）衡量质量。
+   - 闲聊好奇词在空闲脉冲最多跑 `<= $0.03` 的 `S · Micro` 快探，暂存 `atlas.db` 7 天 TTL 短期池并在晨报（整份硬限 `<= 5` 条）末尾附 1 行引子；仅当主理人回「深挖」才调 DSH 跑 `M · Meso` 完整报告入图，7 天未理自动销毁。
+2. **认知消化「防顺杆爬」二分法**：
+   - 修复 `silicon-identity-core.ts` 私聊默认 `ownerEndorsed: true`（1 次秒升 `S3`）与零分回退误绑：主理人亲口声明的事实/底价/红线 `1` 次即刻永久生效且 `decay_policy = "never"`（解除 `verified_fact = 90` 天衰减误伤）；AI 推演侧写、品味假设与主动代拍习惯严禁私聊顺杆爬秒转正，必须经单一 `Promotable` 状态机跨 `>= 3` 次独立会话正向印证或点校准卡确认，且园丁睡眠重整改调 `steward` 模型真提炼（离线降级确定性归并）。
+3. **聚焦 0 号自有一人舰队 × 本地静态 `pack.json` + 4 个刚性膜算子**：
+   - 近 30 天第一战场锁死打透主理人自身全自动舰队，砍掉商业商店与外部 Ed25519 分发壳；同时清空 5 个核心 TS 文件中的个人姓名/项目硬编码，保留本地声明式 `config/packs/*.json` + 4 个闭集刚性膜算子（`EnumCapsule` / `SymmetricPocket` / `DeidentifiedHeuristic` / `WhitelistStyleCapsule`，强制过 PDP 单调收紧门禁）收编 `dev-fleet`、`airtoken-quant`、`rel-duo`、`wechat-envoy` 四大场景。
+4. **跨仓挑单唯一主权、云端改代码 `confirmed + AC` 红线与 GCE 迁移时序**：
+   - Sugent 云端主脑独占跨仓动机挑单权；`L · Macro` 云端沙盒改代码仅限 `STATUS.md` 已 `confirmed` + 带明确 `AC` + 本地零脏改动的 `[AI]` 工单自动拉隔离分支预跑交 Diff，其余一律先推微信 3 行请缨卡。
+   - **时序硬锁**：必须先完成 `P9.0`（补 4 个 P0 安全洞 + 焊死 `A1–A3` 云端直发断点 + 解除 90 天衰减 + 废止每次写盘重写 `atlas-snapshot.json` + 向量 LRU），**然后再执行 GCE `/tmp/takeout.zip` 导入**；`P9.1` 的 `10 → 4` 存储收敛采用启动单次事务幂等迁入 `atlas.db` + 旧 JSON 原子重命名为 `.migrated.bak` 留底 14 天，一步切断 17 处全量轮询与双写放大。
