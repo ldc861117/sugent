@@ -138,3 +138,5 @@
    - Sugent 担任驻场甲方幕僚长，按复杂度在 `planAntigravityDelegation` 自动选定 `fast_fix` / `native_plan`（`--mode plan`） / `multi_repo_joint`（`--add-dir` 多仓联合） / `tasks_queue_teamwork`（`TASKS.md` `#slug + AC` 与 `[我]` 真人待办分离）。多仓联合会话严禁在看板生造拼盘项目，而是由 `scanLocalProjectsForEdge` 双向挂靠回各自单仓名下并附 `jointRepoPeers`，收尾时由 `auditMultiRepoCloseout` 逐仓防漏点验（任一仓有未提交改动或门禁失败即打回）。
 2. **经验动态代拍（纠偏即收紧）+ 两级上线门禁 + Antigravity Remote 解耦**：
    - `DirectorSynergyOrchestrator` 结合 `EpistemicDigestionLoop` 对已结晶纯工程细节自动代拍并留痕，一旦被主理人纠正立即 `falsified` 并锁定回 `ask_owner`；完工区分常规内部小改直发与核心底座/公开展示必审签批；结合行程语义/35 分钟待办/双人护窗提前将任务切入官方 **Antigravity Remote 云端沙盒**（`agy --remote-agent`，零占用 GCE 实盘主机内存），并保护离线未推送本地脏改动现场。
+3. **自发会话伴随感知与「仅需决策时沟通」（`P7.5`）**：
+   - `scanLocalProjectsForEdge` 同步携带 `recentSessions`（含桌面 `viewedInWindow`、停顿提问与完工摘要）；`processAmbientProjectSessions` 严格遵守“正常完工静默入账 `ingestDomainWorkNode` 零打扰、窗口已看过不重推、停顿未看超 60 秒或远端 `edge/session-stop` 直报且需拍板时才推微信”，并在主人回 `1/2/3` 时直接将决策拍回主人原本手开的 Antigravity 会话。

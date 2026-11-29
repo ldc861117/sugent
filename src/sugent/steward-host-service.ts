@@ -1222,6 +1222,24 @@ export class SugentStewardHostService {
       ) {
         this.directorSynergy.approvePendingRelease({ approve: true, nowIso: this.nowIsoFn() });
       }
+      const hasPendingVibe = this.vibePipeline
+        .listPipelines()
+        .some((p) => p.stage === "awaiting_plan_approval" || p.stage === "awaiting_restart_approval");
+      if (
+        !hasPendingVibe &&
+        synSnap.pendingPauses.length > 0 &&
+        /^(?:[1-3]|\/pse\s+[\s\S]+|(?:选|就按|采用)\s*[1-3].*)$/i.test(trimmedTurn)
+      ) {
+        const cleanReply = trimmedTurn.replace(/^\/pse\s+/i, "").trim();
+        const resolved = await this.executeDirectorSynergyOp("respond_pause", { replyText: cleanReply });
+        if (resolved.ok) {
+          const pauseObj = resolved.pause as { ownerReply?: string; projectDisplayName?: string } | undefined;
+          const replyMsg = `已把你的决策「${pauseObj?.ownerReply ?? cleanReply}」发回「${pauseObj?.projectDisplayName ?? "当前项目"}」原会话继续推进。`;
+          this.recentStewardTurns.push({ role: "user", content: input.text });
+          this.recentStewardTurns.push({ role: "assistant", content: replyMsg });
+          return { ok: true, intent: "director_pause_reply", reply: replyMsg, workbench: this.getWorkbench(callerDomain) };
+        }
+      }
     }
     const llmOut = await this.llmAgent.runTurn({
       text: input.text,
@@ -2634,6 +2652,7 @@ export class SugentStewardHostService {
       const mergedNodes = baseRm?.nodes?.length ? baseRm.nodes : (ep.roadmapSummary?.nodes ?? prev.roadmapSummary?.nodes);
       const mergedRoadmap = baseRm ? { ...baseRm, ...(mergedNodes?.length ? { nodes: mergedNodes } : {}) } : undefined;
       const mergedPlans = ep.recentPlans?.length ? ep.recentPlans : prev.recentPlans;
+      const mergedRecentSessions = ep.recentSessions?.length ? ep.recentSessions : prev.recentSessions;
       const mergedGitSync = epNodeOnline ? (ep.gitSync ?? prev.gitSync) : (prev.gitSync ?? ep.gitSync);
       const mergedTasks = ep.tasksSummary ?? prev.tasksSummary;
       byKey.set(ep.projectKey, {
@@ -2653,6 +2672,7 @@ export class SugentStewardHostService {
         statusCard: chosenCard,
         ...(mergedRoadmap ? { roadmapSummary: mergedRoadmap } : {}),
         ...(mergedPlans?.length ? { recentPlans: mergedPlans } : {}),
+        ...(mergedRecentSessions?.length ? { recentSessions: mergedRecentSessions } : {}),
         ...(mergedGitSync ? { gitSync: mergedGitSync } : {}),
         ...(mergedTasks ? { tasksSummary: mergedTasks } : {}),
         executiveSummary: preferPrevCard ? (prev.executiveSummary ?? ep.executiveSummary) : (ep.executiveSummary ?? prev.executiveSummary),
@@ -2686,8 +2706,100 @@ export class SugentStewardHostService {
     };
   }
 
-  ingestEdgeNodePulse(input: EdgeIngestPulseInput) {
-    return this.edgeHub.ingestNodePulse(input);
+  private processAmbientSessionsAndNotify(
+    nodeId: string,
+    projects: ReadonlyArray<{ projectKey: string; displayName?: string; recentSessions?: OpsStewardProjectItem["recentSessions"] }>,
+    opts?: { atIso?: string; unviewedGraceMs?: number },
+  ) {
+    const snap = this.ledger.snapshotForCaller("owner_private");
+    const out = this.directorSynergy.processAmbientProjectSessions({
+      nodeId,
+      projects,
+      guardrails: snap.guardrails,
+      nowIso: opts?.atIso ?? this.nowIsoFn(),
+      ...(opts?.unviewedGraceMs !== undefined ? { unviewedGraceMs: opts.unviewedGraceMs } : {}),
+    });
+    for (const item of out.silentlyAssimilated) {
+      this.ingestDomainWorkNode({
+        id: `agy:sess:${item.conversationId}`,
+        projectKey: item.projectKey,
+        kind: "episode",
+        stratum: "digested_state",
+        name: `会话进展: ${item.title.slice(0, 48)}`,
+        summary: item.summary,
+        tags: ["antigravity_session", "silent_assimilation"],
+      });
+    }
+    for (const proxy of out.autoProxyResumes) {
+      this.edgeHub.enqueueCommand({
+        targetNodeId: nodeId,
+        action: "dispatch_antigravity_resume",
+        title: `经验代拍续传: ${proxy.title.slice(0, 40)}`,
+        prompt: proxy.autoReplyText,
+        conversationId: proxy.conversationId,
+        projectKey: proxy.projectKey,
+        ...(proxy.workspaceHint ? { workspaceHint: proxy.workspaceHint } : {}),
+      });
+    }
+    return {
+      ownerDecisionNotifications: out.ownerDecisionCards.map((c) => c.cardText),
+      autoProxyCount: out.autoProxyResumes.length,
+      silentlyAssimilatedCount: out.silentlyAssimilated.length,
+    };
+  }
+
+  ingestEdgeNodePulse(input: EdgeIngestPulseInput & { unviewedGraceMs?: number }) {
+    const res = this.edgeHub.ingestNodePulse(input);
+    const ambient = this.processAmbientSessionsAndNotify(input.nodeId, input.projects, {
+      atIso: input.atIso,
+      unviewedGraceMs: input.unviewedGraceMs,
+    });
+    return { ...res, ...ambient };
+  }
+
+  ingestDirectSessionStop(input: {
+    nodeId: string;
+    conversationId: string;
+    projectKey: string;
+    projectDisplayName?: string;
+    title?: string;
+    stepCount?: number;
+    runState?: "paused_needs_decision" | "idle_completed" | "error_blocked";
+    summary?: string;
+    pendingQuestion?: { question: string; options: string[] };
+    viewedInWindow?: boolean;
+    unviewedGraceMs?: number;
+    atIso?: string;
+  }) {
+    const nowIso = input.atIso ?? this.nowIsoFn();
+    const isRemote = /^(?:remote|cloud)/i.test(input.nodeId);
+    const graceMs = input.unviewedGraceMs ?? (isRemote ? 0 : 60_000);
+    const lastMs = Date.parse(nowIso) || Date.now();
+    const ambient = this.processAmbientSessionsAndNotify(
+      input.nodeId,
+      [
+        {
+          projectKey: input.projectKey,
+          displayName: input.projectDisplayName || input.projectKey,
+          recentSessions: [
+            {
+              conversationId: input.conversationId,
+              title: input.title || input.conversationId.slice(0, 8),
+              runState: input.runState ?? "idle_completed",
+              stepCount: input.stepCount ?? 1,
+              activeSubagentCount: 0,
+              lastModifiedMs: lastMs - (graceMs > 0 ? 0 : 1_000),
+              viewedInWindow: Boolean(input.viewedInWindow),
+              nodeId: input.nodeId,
+              ...(input.summary ? { latestSummarySnippet: input.summary } : {}),
+              ...(input.pendingQuestion ? { pendingQuestion: input.pendingQuestion } : {}),
+            },
+          ],
+        },
+      ],
+      { atIso: nowIso, unviewedGraceMs: graceMs },
+    );
+    return { ok: true, ...ambient };
   }
 
   recallChatHistory(input: RecallChatHistoryInput = {}): ChatHistoryRecallResult {
@@ -4038,14 +4150,18 @@ export class SugentStewardHostService {
         nowIso: this.nowIsoFn(),
       });
       if (!res.ok || !res.pause || !res.relayPrompt) return { ...res };
-      const dispatched = this.dispatchEdgeAntigravity({
-        mode: "resume",
-        conversationId: res.pause.conversationId,
-        projectQuery: res.pause.projectKey,
+      const fleetProj = this.getMergedOpsFleetSnapshot()?.projects.find((p) => p.projectKey === res.pause!.projectKey);
+      const targetNodeId = fleetProj?.nodeId || this.edgeHub.listNodes().find((n) => n.online)?.nodeId || "local-mac";
+      const command = this.edgeHub.enqueueCommand({
+        targetNodeId,
+        action: "dispatch_antigravity_resume",
         title: `拍板续传: ${res.pause.projectDisplayName}`,
         prompt: res.relayPrompt,
+        conversationId: res.pause.conversationId,
+        projectKey: res.pause.projectKey,
+        workspaceHint: res.pause.projectDisplayName,
       });
-      return { ...res, dispatched };
+      return { ...res, dispatched: { ok: true, command } };
     }
     if (subAction === "correct_proxy") {
       return this.directorSynergy.recordOwnerProxyCorrection({

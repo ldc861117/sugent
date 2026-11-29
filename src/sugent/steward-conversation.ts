@@ -54,6 +54,7 @@ export type StewardConversationIntent =
   | "airtoken_ops"
   | "holistic_portrait"
   | "earnest_pushback"
+  | "director_pause_reply"
   | "dropzone"
   | "llm_agent";
 

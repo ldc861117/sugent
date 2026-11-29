@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { App } from "../src/app.js";
+import { loadConfig } from "../src/config.js";
 import {
   AntigravityDispatcher,
   ArtifactComprehensionPipeline,
@@ -310,5 +312,107 @@ describe("Wave P7: Director-Mode Synergy, Multi-Repo Guard, Dynamic Proxy & Remo
     const obsDeny = await svc.executeDshStewardFleetOp({ op: "director_synergy", isObserveRule: true, args: { subAction: "approve_release" } });
     expect(obsDeny.ok).toBe(false);
     svc.dispose();
+  });
+
+  it("P7.5 senses self-initiated sessions, assimilates idle completions silently, and alerts owner ONLY when unviewed >60s & needs decision", async () => {
+    const tmp = makeTmp();
+    const homeDir = path.join(tmp, "home");
+    const repoDir = path.join(homeDir, "Projects", "self-proj");
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "STATUS.md"), "---\nstatus_version: 1\nproject: self-proj\nreview_state: pending_review\n---\n## 阶段目标\n伴随感知\n");
+
+    const convIdle = "conv-self-idle-1";
+    const convAsk = "conv-self-ask-2";
+    for (const [cid, qText] of [[convIdle, ""], [convAsk, "是否切入方案 B 重构分页组件？"]] as const) {
+      const brainDir = path.join(homeDir, ".gemini", "antigravity", "brain", cid);
+      const logsDir = path.join(brainDir, ".system_generated", "logs");
+      fs.mkdirSync(logsDir, { recursive: true });
+      if (qText) {
+        fs.writeFileSync(path.join(logsDir, "transcript.jsonl"), [
+          JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "自己开的活" }),
+          JSON.stringify({ step_index: 4, type: "PLANNER_RESPONSE", status: "DONE", content: "等待选择", tool_calls: [{ name: "ask_question", args: { questions: [{ question: qText, options: ["用方案 A", "用方案 B"] }] } }] }),
+        ].join("\n"));
+      } else {
+        fs.writeFileSync(path.join(brainDir, "walkthrough.md"), "## 完工\n已完成接口对齐与全量单测。");
+      }
+    }
+
+    const nowMs = Date.parse("2026-11-29T10:30:00+08:00");
+    const scanned = scanLocalProjectsForEdge({
+      projectsRootDirs: [path.join(homeDir, "Projects")],
+      homeDir,
+      nodeId: "local-mac",
+      nowIso: new Date(nowMs).toISOString(),
+      sessions: [
+        { projectKey: "local:local-mac:self-proj", workspaceRoot: repoDir, conversationId: convIdle, title: "自己跑完的任务", isRunning: false, stepCount: 6, activeSubagentCount: 0, lastModifiedMs: nowMs - 120_000, lastUserViewMs: nowMs - 130_000 },
+        { projectKey: "local:local-mac:self-proj", workspaceRoot: repoDir, conversationId: convAsk, title: "自己开到一半卡住", isRunning: false, stepCount: 4, activeSubagentCount: 0, lastModifiedMs: nowMs - 120_000, lastUserViewMs: nowMs - 200_000 },
+      ],
+    });
+    expect(scanned[0]?.recentSessions).toHaveLength(2);
+    expect(scanned[0]?.recentSessions?.find((s) => s.conversationId === convIdle)?.runState).toBe("idle_completed");
+    expect(scanned[0]?.recentSessions?.find((s) => s.conversationId === convAsk)?.runState).toBe("paused_needs_decision");
+
+    const dataDir = path.join(tmp, "app-data");
+    const cfg = loadConfig({
+      dataDir,
+      env: { AMB_MAGPIE_BASE_URL: "http://127.0.0.1:43199/v1", AMB_UI_HOST: "127.0.0.1", AMB_UI_PORT: "0", AMB_UI_TOKEN: "adm-tok-123456", AMB_AGENT: "off", AMB_WEIXIN_API_BASE: "http://127.0.0.1:9" },
+    });
+    const app = new App(cfg, { printQrToTerminal: false, fileLog: false, stewardHomeDir: homeDir, opsEnv: { SUGENT_EDGE_TOKEN: "edge-tok-p75" } });
+    await app.start();
+    try {
+      const pushed: string[] = [];
+      app.pushToOwner = async (txt: string) => { pushed.push(txt); return true; };
+
+      // 1. Pulse with idle_completed + viewed paused session -> ZERO pushes!
+      const p1 = await app.web!.inject("/amb/api/steward/edge/pulse", {
+        method: "POST",
+        headers: { "x-amb-token": "", authorization: "Bearer edge-tok-p75", "content-type": "application/json" },
+        body: JSON.stringify({
+          nodeId: "local-mac",
+          atIso: new Date(nowMs).toISOString(),
+          projects: [{
+            ...scanned[0],
+            recentSessions: [
+              scanned[0]!.recentSessions!.find((s) => s.conversationId === convIdle)!,
+              { ...scanned[0]!.recentSessions!.find((s) => s.conversationId === convAsk)!, viewedInWindow: true },
+            ],
+          }],
+        }),
+      });
+      expect(p1.status).toBe(200);
+      expect(JSON.parse(p1.text).silentlyAssimilatedCount).toBe(1);
+      expect(pushed).toHaveLength(0);
+
+      // 2. Remote Cloud Sandbox session-stop with paused_needs_decision -> immediate decision push!
+      const stopRes = await app.web!.inject("/amb/api/steward/edge/session-stop", {
+        method: "POST",
+        headers: { "x-amb-token": "", authorization: "Bearer edge-tok-p75", "content-type": "application/json" },
+        body: JSON.stringify({
+          nodeId: "remote-sandbox",
+          conversationId: "conv-remote-ask-9",
+          projectKey: scanned[0]!.projectKey,
+          projectDisplayName: "self-proj",
+          title: "云端沙盒重构",
+          stepCount: 7,
+          runState: "paused_needs_decision",
+          pendingQuestion: { question: "是否保留旧版 API 兼容路由？", options: ["保留兼容", "直接移除"] },
+          atIso: new Date(nowMs).toISOString(),
+        }),
+      });
+      expect(stopRes.status).toBe(200);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(pushed).toHaveLength(1);
+      expect(pushed[0]).toContain("保留旧版 API 兼容路由");
+
+      // 3. Owner replies "1" in WeChat/Web -> routes back into conv-remote-ask-9!
+      const replyOut = await app.stewardService.converse({ text: "1", callerDomain: "owner_private", channel: "weixin" });
+      expect(replyOut.ok).toBe(true);
+      expect(replyOut.intent).toBe("director_pause_reply");
+      expect(replyOut.reply).toContain("保留兼容");
+      const cmds = app.stewardService.edgeHub.listCommands({ limit: 5 });
+      expect(cmds.some((c) => c.action === "dispatch_antigravity_resume" && c.conversationId === "conv-remote-ask-9")).toBe(true);
+    } finally {
+      await app.stop();
+    }
   });
 });

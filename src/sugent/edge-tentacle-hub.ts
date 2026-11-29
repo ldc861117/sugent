@@ -3,6 +3,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { inspectSessionPauseAndSummary } from "./antigravity-artifacts.js";
+import type { AntigravitySurface } from "./antigravity-bridge.js";
 import type {
   OpsInboxItem,
   OpsRemoteCommand,
@@ -32,13 +34,17 @@ export interface EdgeSessionPulseInput {
   workspaceRoot?: string;
   workspaceUris?: readonly string[];
   surface?: string;
+  sessionRole?: string;
   conversationId: string;
   title: string;
   isRunning: boolean;
+  hasError?: boolean;
   stepCount: number;
+  lastUserInputStepIndex?: number;
   activeSubagentCount: number;
   subagentCount?: number;
   lastModifiedMs?: number;
+  lastUserViewMs?: number;
 }
 
 export interface EdgeRunningSessionSummary {
@@ -52,8 +58,27 @@ export interface EdgeRunningSessionSummary {
   jointRepoPeers?: string[];
 }
 
+export interface EdgeRecentSessionSummary {
+  conversationId: string;
+  title: string;
+  runState: "running" | "paused_needs_decision" | "idle_completed" | "error_blocked";
+  pauseKind?: "ask_question" | "plan_approval" | "error";
+  stepCount: number;
+  activeSubagentCount: number;
+  lastModifiedMs?: number;
+  lastUserViewMs?: number;
+  viewedInWindow: boolean;
+  nodeId?: string;
+  jointRepoPeers?: string[];
+  taskProgressText?: string;
+  latestSummarySnippet?: string;
+  pendingQuestion?: { question: string; options: string[] };
+  previewScreenshots?: string[];
+}
+
 export interface EdgeProjectPulseItem extends OpsStewardProjectItem {
   runningSessions?: EdgeRunningSessionSummary[];
+  recentSessions?: EdgeRecentSessionSummary[];
 }
 
 export interface ParsedRepoStatus {
@@ -1647,6 +1672,36 @@ export function scanLocalProjectsForEdge(opts: ScanLocalProjectsForEdgeOptions):
       })),
     ];
 
+    const recentSessionItems: EdgeRecentSessionSummary[] = matchingSessions
+      .filter((s) => s.sessionRole !== "subagent" && s.sessionRole !== "readonly-sidecar" && (s.isRunning || !s.lastModifiedMs || s.lastModifiedMs >= nowMs - 48 * 3_600_000))
+      .sort((a, b) => Number(b.isRunning) - Number(a.isRunning) || (b.lastModifiedMs ?? 0) - (a.lastModifiedMs ?? 0))
+      .slice(0, 5)
+      .map((s) => {
+        const peers = jointPeersForSession(s);
+        const viewedInWindow = Boolean(s.lastUserViewMs !== undefined && s.lastModifiedMs !== undefined && s.lastUserViewMs >= s.lastModifiedMs);
+        const surface: AntigravitySurface = s.surface === "cli" || s.surface === "ide" ? s.surface : "app";
+        const inspected = opts.homeDir
+          ? inspectSessionPauseAndSummary(opts.homeDir, { conversationId: s.conversationId, surface, isRunning: s.isRunning, stepCount: s.stepCount, lastUserInputStepIndex: s.lastUserInputStepIndex, hasError: s.hasError })
+          : { runState: (s.isRunning ? "running" : s.hasError ? "error_blocked" : "idle_completed") as EdgeRecentSessionSummary["runState"], ...(s.hasError ? { pauseKind: "error" as const } : {}) };
+        return {
+          conversationId: s.conversationId,
+          title: redactLocalPaths(s.title || s.conversationId.slice(0, 8)),
+          runState: inspected.runState,
+          ...(inspected.pauseKind ? { pauseKind: inspected.pauseKind } : {}),
+          stepCount: s.stepCount,
+          activeSubagentCount: s.activeSubagentCount,
+          ...(s.lastModifiedMs !== undefined ? { lastModifiedMs: s.lastModifiedMs } : {}),
+          ...(s.lastUserViewMs !== undefined ? { lastUserViewMs: s.lastUserViewMs } : {}),
+          viewedInWindow,
+          nodeId: opts.nodeId,
+          ...(peers.length > 0 ? { jointRepoPeers: peers } : {}),
+          ...(inspected.taskProgressText ? { taskProgressText: redactLocalPaths(inspected.taskProgressText) } : {}),
+          ...(inspected.latestSummarySnippet ? { latestSummarySnippet: redactLocalPaths(inspected.latestSummarySnippet) } : {}),
+          ...(inspected.pendingQuestion ? { pendingQuestion: { question: redactLocalPaths(inspected.pendingQuestion.question), options: inspected.pendingQuestion.options.map(redactLocalPaths) } } : {}),
+          ...(inspected.previewScreenshots?.length ? { previewScreenshots: inspected.previewScreenshots.map(redactLocalPaths) } : {}),
+        };
+      });
+
     const summaryParts = [sanitizedGoal, landed[0], nextActions[0]].filter(Boolean);
     out.push({
       projectKey: rawKey,
@@ -1705,6 +1760,7 @@ export function scanLocalProjectsForEdge(opts: ScanLocalProjectsForEdgeOptions):
             }),
           }
         : {}),
+      ...(recentSessionItems.length > 0 ? { recentSessions: recentSessionItems } : {}),
     });
   }
 
@@ -1908,6 +1964,12 @@ export class EdgeTentacleHub {
           ...(existing.runningSessions ?? []),
           ...(normProj.runningSessions ?? []),
         ].slice(0, 8);
+        const mergedRecentSessions = [
+          ...(existing.recentSessions ?? []),
+          ...(normProj.recentSessions ?? []),
+        ]
+          .sort((a, b) => (b.lastModifiedMs ?? 0) - (a.lastModifiedMs ?? 0))
+          .slice(0, 8);
         const baseRm = useIncomingCard ? normProj.roadmapSummary ?? existing.roadmapSummary : existing.roadmapSummary ?? normProj.roadmapSummary;
         const mergedNodes = baseRm?.nodes?.length ? baseRm.nodes : (normProj.roadmapSummary?.nodes ?? existing.roadmapSummary?.nodes);
         const mergedRoadmap = baseRm ? { ...baseRm, ...(mergedNodes?.length ? { nodes: mergedNodes } : {}) } : undefined;
@@ -1935,6 +1997,7 @@ export class EdgeTentacleHub {
                 ? "active_executing"
                 : (useIncomingBase ? normProj.boardStatus : existing.boardStatus),
           ...(mergedSessions.length > 0 ? { runningSessions: mergedSessions } : {}),
+          ...(mergedRecentSessions.length > 0 ? { recentSessions: mergedRecentSessions } : {}),
           _cardMs: Math.max(existing._cardMs, cardMs),
           _pulseMs: Math.max(existing._pulseMs, pulseMs),
         });

@@ -2241,6 +2241,29 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
     const svc36 = new SugentStewardHostService({ dataDir: s36Dir, homeDir: s36Dir, knowledgeGraph: new SugentKnowledgeGraph(path.join(s36Dir, "kg")), localBudgets: new LocalBudgetLedger(s36Dir) });
     const synRes = await svc36.executeDshStewardFleetOp({ op: "director_synergy", args: { subAction: "status" } });
     assert.equal(synRes.ok, true);
+    const pulseIdle = svc36.ingestEdgeNodePulse({
+      nodeId: "local-mac",
+      atIso: "2026-11-29T10:30:00+08:00",
+      projects: [{
+        projectKey: "repo:org/sugent",
+        displayName: "sugent",
+        recentSessions: [{ conversationId: "c-idle", title: "自发完工", runState: "idle_completed", stepCount: 3, activeSubagentCount: 0, viewedInWindow: false, latestSummarySnippet: "已修完" }],
+      }],
+    });
+    assert.equal(pulseIdle.ownerDecisionNotifications.length, 0);
+    assert.equal(pulseIdle.silentlyAssimilatedCount, 1);
+    const stopPause = svc36.ingestDirectSessionStop({
+      nodeId: "remote-sandbox",
+      conversationId: "c-ask",
+      projectKey: "repo:org/sugent",
+      title: "远端停顿",
+      stepCount: 4,
+      runState: "paused_needs_decision",
+      pendingQuestion: { question: "是否保留旧接口？", options: ["保留", "移除"] },
+    });
+    assert.equal(stopPause.ownerDecisionNotifications.length, 1);
+    const takeOver = await svc36.converse({ text: "1", callerDomain: "owner_private", channel: "weixin" });
+    assert.equal(takeOver.intent, "director_pause_reply");
     svc36.dispose();
   } finally {
     fs.rmSync(s36Dir, { recursive: true, force: true });

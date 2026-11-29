@@ -243,6 +243,23 @@ export interface OpsStewardProjectItem {
     nodeId?: string;
     jointRepoPeers?: string[];
   }>;
+  recentSessions?: Array<{
+    conversationId: string;
+    title: string;
+    runState: "running" | "paused_needs_decision" | "idle_completed" | "error_blocked";
+    pauseKind?: "ask_question" | "plan_approval" | "error";
+    stepCount: number;
+    activeSubagentCount: number;
+    lastModifiedMs?: number;
+    lastUserViewMs?: number;
+    viewedInWindow: boolean;
+    nodeId?: string;
+    jointRepoPeers?: string[];
+    taskProgressText?: string;
+    latestSummarySnippet?: string;
+    pendingQuestion?: { question: string; options: string[] };
+    previewScreenshots?: string[];
+  }>;
 }
 
 export interface OpsPublicConciergeItem {

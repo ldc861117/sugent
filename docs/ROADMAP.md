@@ -173,6 +173,7 @@ Sugent 按「外环私人幕僚（[`docs/PHILOSOPHY.md`](./PHILOSOPHY.md)）× �
 - [x] **P7.2 [AI] 多仓库联合会话双向挂靠与收尾防漏点验**：升级 `scanLocalProjectsForEdge` 识别 `workspace_uris` 全量涉事仓库并双向映射回独立单项目名下（附 `jointRepoPeers`，不生造拼盘项目），落地 `inspectMultiRepoPreflight` 冲突巡检与 `auditMultiRepoCloseout` 逐仓防漏点验打回。
 - [x] **P7.3 [AI] 施工中途「举手传话 + 经验动态代拍板」与完工分级上线**：解析 `transcript.jsonl` 未回复 `ask_question` 与待批 `implementation_plan.md`，依托 `EpistemicDigestionLoop` 动态代拍并支持纠偏即时收紧回 `ask_owner`；落地常规小改自检直发、核心底座与公开展示变更必审交卷闭环。
 - [x] **P7.4 [AI] 行程预判与 Antigravity Remote 云端沙盒无缝接力**：结合主理人外出/合盖语义、35 分钟内待办与双人护窗，在电脑离线或即将离开时自动路由 `agy --remote-agent`（零占用 GCE 实盘内存），同时保护离线未推送本地改动现场。
+- [x] **P7.5 [AI] 自发会话伴随感知、静默入账与「仅需决策时沟通」离席接管**：脉冲补传 `recentSessions` 停顿/完成态与桌面已读时间戳，并新增 `/amb/api/steward/edge/session-stop`；正常跑完静默写入项目脉络零打扰，仅在卡住需主理人决策且离席超 60 秒（或远端直报）时推 3 行请示卡，微信回 `1/2/3` 直接塞回原自发会话续跑。
 
 ---
 

@@ -54,3 +54,10 @@ Antigravity 原生模式 × agy-fleet-config（总工程师 + 施工兵团 + 工
    - 在桌前且无外出前兆 → `local_antigravity`；
    - 检测到即将外出/合盖语义、35 分钟内到期日程待办或双人护窗 → 提前切入 `antigravity_remote_sandbox`；
    - 本机已离线但目标仓最后脉冲存在未提交/未推送改动 → `defer_dirty_local_protection` 保护现场防冲突；纯本地未挂载仓 → `defer_until_local_online`。
+
+## 五、P7.5 自发会话伴随感知、静默入账与「仅需决策时沟通」
+
+1. **全量最近会话随脉冲同步**：`antigravity-artifacts.ts` 暴露 `inspectSessionPauseAndSummary`，`scanLocalProjectsForEdge` 为每个 Tier 2 项目附带最近 5 条活跃/48h 内交互式会话（含 `runState`、`viewedInWindow`、`taskProgressText`、`latestSummarySnippet` 与 `pendingQuestion`），并在 DSH `steward_fleet(overview)` 暴露 `recentSessions`。
+2. **仅需决策时才通信（零打扰铁律）**：
+   - `idle_completed`（正常跑完）与 `running`：**绝不弹微信打扰**，由 `processAmbientProjectSessions` 静默沉淀至项目认知图谱（`ingestDomainWorkNode`）；
+   - `paused_needs_decision` / `error_blocked`：若主理人已在 Antigravity 桌面看过了（`viewedInWindow === true`）或停顿不足 60 秒（`unviewedGraceMs`），暂不打扰；仅当离席未读超过 60 秒（或远端沙盒直报 `POST /amb/api/steward/edge/session-stop`）且经验池无法代拍时，推送 3 行大白话请示卡，主理人在微信直接回 `1/2/3` 或 `/pse ...` 即刻拍回原会话续跑。

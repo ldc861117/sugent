@@ -649,13 +649,49 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         const nodeId = typeof b?.nodeId === "string" ? b.nodeId.trim() : "";
         if (!nodeId) throw new HttpError(400, "nodeId is required");
         if (!Array.isArray(b?.projects)) throw new HttpError(400, "projects array is required");
-        return send(res, 200, app.stewardService.ingestEdgeNodePulse({
+        const pulseOut = app.stewardService.ingestEdgeNodePulse({
           nodeId,
           ...(typeof b.platform === "string" ? { platform: b.platform } : {}),
           ...(typeof b.hostname === "string" ? { hostname: b.hostname } : {}),
           ...(typeof b.atIso === "string" ? { atIso: b.atIso } : {}),
+          ...(typeof b.unviewedGraceMs === "number" ? { unviewedGraceMs: b.unviewedGraceMs } : {}),
           projects: b.projects,
-        }));
+        });
+        if (pulseOut.ownerDecisionNotifications?.length && !app.stewardService.getWorkbench("owner_private").quietHoursActive) {
+          for (const cardText of pulseOut.ownerDecisionNotifications) {
+            void app.pushToOwner(cardText).catch(() => false);
+          }
+        }
+        return send(res, 200, pulseOut);
+      }
+      if (sub === "edge/session-stop" && m === "POST") {
+        const b = await readJson(req);
+        const nodeId = typeof b?.nodeId === "string" ? b.nodeId.trim() : "";
+        const conversationId = typeof b?.conversationId === "string" ? b.conversationId.trim() : "";
+        const projectKey = typeof b?.projectKey === "string" ? b.projectKey.trim() : "";
+        if (!nodeId || !conversationId || !projectKey) {
+          throw new HttpError(400, "nodeId, conversationId, and projectKey are required");
+        }
+        const stopOut = app.stewardService.ingestDirectSessionStop({
+          nodeId,
+          conversationId,
+          projectKey,
+          ...(typeof b.projectDisplayName === "string" ? { projectDisplayName: b.projectDisplayName } : {}),
+          ...(typeof b.title === "string" ? { title: b.title } : {}),
+          ...(typeof b.stepCount === "number" ? { stepCount: b.stepCount } : {}),
+          ...(b.runState === "paused_needs_decision" || b.runState === "idle_completed" || b.runState === "error_blocked" ? { runState: b.runState } : {}),
+          ...(typeof b.summary === "string" ? { summary: b.summary } : {}),
+          ...(b.pendingQuestion && typeof b.pendingQuestion === "object" ? { pendingQuestion: b.pendingQuestion } : {}),
+          ...(typeof b.viewedInWindow === "boolean" ? { viewedInWindow: b.viewedInWindow } : {}),
+          ...(typeof b.unviewedGraceMs === "number" ? { unviewedGraceMs: b.unviewedGraceMs } : {}),
+          ...(typeof b.atIso === "string" ? { atIso: b.atIso } : {}),
+        });
+        if (stopOut.ownerDecisionNotifications?.length && !app.stewardService.getWorkbench("owner_private").quietHoursActive) {
+          for (const cardText of stopOut.ownerDecisionNotifications) {
+            void app.pushToOwner(cardText).catch(() => false);
+          }
+        }
+        return send(res, 200, stopOut);
       }
       if (sub === "edge/commands" && m === "GET") {
         const nodeId = String(url.searchParams.get("nodeId") ?? "").trim();

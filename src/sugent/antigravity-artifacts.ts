@@ -497,3 +497,76 @@ export class ArtifactComprehensionPipeline {
     };
   }
 }
+
+export interface InspectedSessionPauseSummary {
+  runState: "running" | "paused_needs_decision" | "idle_completed" | "error_blocked";
+  pauseKind?: "ask_question" | "plan_approval" | "error";
+  taskProgressText?: string;
+  latestSummarySnippet?: string;
+  pendingQuestion?: { question: string; options: string[] };
+  previewScreenshots?: string[];
+}
+
+export function inspectSessionPauseAndSummary(
+  homeDir: string,
+  input: {
+    conversationId: string;
+    surface?: AntigravitySurface;
+    isRunning: boolean;
+    stepCount: number;
+    lastUserInputStepIndex?: number;
+    hasError?: boolean;
+  },
+): InspectedSessionPauseSummary {
+  const brainDir = findBrainDir(homeDir, input.conversationId, input.surface);
+  const collected = collectBrainArtifacts(homeDir, brainDir, {
+    conversationId: input.conversationId,
+    projectKey: "local:inspect",
+    surface: input.surface,
+    isRunning: input.isRunning,
+    stepCount: input.stepCount,
+    lastUserInputStepIndex: input.lastUserInputStepIndex,
+  });
+  const pulse = collected.pulse;
+  const tc = pulse.taskChecklist;
+  const taskProgressText = tc
+    ? `已完成 ${tc.done} 项${tc.inProgress.length ? `；进行中：${tc.inProgress[0]}` : ""}${tc.todo.length ? `；待做：${tc.todo[0]}` : ""}`
+    : undefined;
+  let latestSummarySnippet = pulse.latestPlannerText?.replace(/\s+/g, " ").trim().slice(0, 200);
+  if (!latestSummarySnippet && brainDir && fs.existsSync(path.join(brainDir, "walkthrough.md"))) {
+    try {
+      latestSummarySnippet = fs.readFileSync(path.join(brainDir, "walkthrough.md"), "utf8").replace(/[#>`*_\s]+/g, " ").trim().slice(0, 200);
+    } catch {
+      // ignore
+    }
+  }
+  let runState: InspectedSessionPauseSummary["runState"] = "idle_completed";
+  let pauseKind: InspectedSessionPauseSummary["pauseKind"];
+  let pendingQuestion: InspectedSessionPauseSummary["pendingQuestion"];
+  if (input.isRunning || pulse.isRunning) {
+    runState = "running";
+  } else if (input.hasError) {
+    runState = "error_blocked";
+    pauseKind = "error";
+  } else if (pulse.pendingAskQuestions?.length) {
+    runState = "paused_needs_decision";
+    pauseKind = "ask_question";
+    const q = pulse.pendingAskQuestions[0]!;
+    pendingQuestion = { question: q.question, options: [...q.options] };
+  } else if (pulse.pendingPlanApproval) {
+    runState = "paused_needs_decision";
+    pauseKind = "plan_approval";
+    pendingQuestion = {
+      question: `实施方案已就绪（${pulse.pendingPlanApproval.summarySnippet.slice(0, 80)}），是否批准继续？`,
+      options: ["1. 批准开工", "2. 补充修改意见", "3. 暂缓"],
+    };
+  }
+  return {
+    runState,
+    ...(pauseKind ? { pauseKind } : {}),
+    ...(taskProgressText ? { taskProgressText } : {}),
+    ...(latestSummarySnippet ? { latestSummarySnippet } : {}),
+    ...(pendingQuestion ? { pendingQuestion } : {}),
+    ...(pulse.previewScreenshots?.length ? { previewScreenshots: pulse.previewScreenshots } : {}),
+  };
+}

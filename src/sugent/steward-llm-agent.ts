@@ -1198,6 +1198,7 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
         ...(pr.tasksSummary ? { tasksSummary: pr.tasksSummary } : {}),
         ...(pr.gitSync ? { gitSync: pr.gitSync } : {}),
         ...(pr.recentPlans?.length ? { recentPlans: pr.recentPlans } : {}),
+        ...(pr.recentSessions?.length ? { recentSessions: pr.recentSessions } : {}),
         executiveSummary: pr.executiveSummary,
       });
       const runningNowList = allProjects.filter((pr) => pr.status === "running");

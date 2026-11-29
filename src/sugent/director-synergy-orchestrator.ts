@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgyExecutionMode } from "./antigravity-dispatcher.js";
 import type { LiveExecutionPulse } from "./antigravity-artifacts.js";
+import type { EdgeRecentSessionSummary } from "./edge-tentacle-hub.js";
 import type { OpsRepoGitSyncSummary, OpsStewardProjectItem } from "./ops-bridge-client.js";
 import type { EpistemicDigestionLoop } from "./silicon-identity-core.js";
 import type { ValueGuardrail } from "./stewardship-ledger.js";
@@ -131,6 +132,7 @@ interface PersistedDirectorSynergyState {
   tightenedTopics: Record<string, { reason: string; tightenedAt: string }>;
   processedPauseKeys: string[];
   processedCompletionKeys: string[];
+  assimilatedSessionKeys: string[];
   proxyDecisionTrailByConv: Record<string, ProxyDecisionTrailEntry[]>;
   pendingOwnerPauses: Record<string, PendingDirectorPauseRecord>;
   pendingReleaseSignoffs: Record<string, PendingReleaseSignoffRecord>;
@@ -514,6 +516,7 @@ export class DirectorSynergyOrchestrator {
             tightenedTopics: parsed.tightenedTopics ?? {},
             processedPauseKeys: Array.isArray(parsed.processedPauseKeys) ? parsed.processedPauseKeys : [],
             processedCompletionKeys: Array.isArray(parsed.processedCompletionKeys) ? parsed.processedCompletionKeys : [],
+            assimilatedSessionKeys: Array.isArray(parsed.assimilatedSessionKeys) ? parsed.assimilatedSessionKeys : [],
             proxyDecisionTrailByConv: parsed.proxyDecisionTrailByConv ?? {},
             pendingOwnerPauses: parsed.pendingOwnerPauses ?? {},
             pendingReleaseSignoffs: parsed.pendingReleaseSignoffs ?? {},
@@ -528,6 +531,7 @@ export class DirectorSynergyOrchestrator {
       tightenedTopics: {},
       processedPauseKeys: [],
       processedCompletionKeys: [],
+      assimilatedSessionKeys: [],
       proxyDecisionTrailByConv: {},
       pendingOwnerPauses: {},
       pendingReleaseSignoffs: {},
@@ -540,6 +544,9 @@ export class DirectorSynergyOrchestrator {
     }
     if (this.state.processedCompletionKeys.length > 400) {
       this.state.processedCompletionKeys = this.state.processedCompletionKeys.slice(-400);
+    }
+    if (this.state.assimilatedSessionKeys.length > 400) {
+      this.state.assimilatedSessionKeys = this.state.assimilatedSessionKeys.slice(-400);
     }
     writeJsonAtomic600(this.statePath, this.state);
   }
@@ -566,7 +573,7 @@ export class DirectorSynergyOrchestrator {
     const questionText = ask ? ask.question : `实施方案已就绪（${plan!.summarySnippet.slice(0, 80)}），是否批准开工？`;
     const options = ask?.options?.length ? [...ask.options] : ["1. 批准开工", "2. 补充调整意见", "3. 暂缓"];
     const topicKey = input.topicKey?.trim() || (ask ? normalizePauseTopicKey(ask.question) : "plan_approval");
-    const isSensitive = Boolean(plan) || SENSITIVE_ASK_RE.test(questionText);
+    const isSensitive = Boolean(plan) || topicKey === "session_error_blocked" || SENSITIVE_ASK_RE.test(questionText);
     const tightened = Boolean(this.state.tightenedTopics[topicKey]);
 
     const crystallizedEntries = this.mindLoop?.listEntries({ status: "crystallized" }) ?? [];
@@ -840,6 +847,73 @@ export class DirectorSynergyOrchestrator {
         ? `已放行「${target.title}」（${target.projectDisplayNames.join(" + ")}）上线。`
         : `已按你的意见驳回「${target.title}」上线${input.feedback ? `：${input.feedback}` : ""}。`,
     };
+  }
+
+  processAmbientProjectSessions(input: {
+    nodeId: string;
+    projects: ReadonlyArray<{ projectKey: string; displayName?: string; recentSessions?: ReadonlyArray<EdgeRecentSessionSummary> }>;
+    guardrails?: ReadonlyArray<Pick<ValueGuardrail, "kind" | "statement">>;
+    nowIso?: string;
+    unviewedGraceMs?: number;
+  }): {
+    ownerDecisionCards: Array<{ projectKey: string; projectDisplayName: string; conversationId: string; pauseId: string; cardText: string }>;
+    autoProxyResumes: Array<{ projectKey: string; workspaceHint?: string; conversationId: string; title: string; autoReplyText: string }>;
+    silentlyAssimilated: Array<{ projectKey: string; projectDisplayName: string; conversationId: string; title: string; summary: string }>;
+  } {
+    const nowIso = input.nowIso ?? this.nowIsoFn();
+    const nowMs = Date.parse(nowIso) || Date.now();
+    const graceMs = Math.max(0, input.unviewedGraceMs ?? 60_000);
+    const ownerDecisionCards: Array<{ projectKey: string; projectDisplayName: string; conversationId: string; pauseId: string; cardText: string }> = [];
+    const autoProxyResumes: Array<{ projectKey: string; workspaceHint?: string; conversationId: string; title: string; autoReplyText: string }> = [];
+    const silentlyAssimilated: Array<{ projectKey: string; projectDisplayName: string; conversationId: string; title: string; summary: string }> = [];
+    let dirty = false;
+
+    for (const proj of input.projects) {
+      const displayName = proj.displayName || proj.projectKey;
+      for (const s of proj.recentSessions ?? []) {
+        if (!s.conversationId || s.runState === "running") continue;
+        const sessKey = `${s.conversationId}:${s.stepCount}`;
+        if (s.runState === "idle_completed") {
+          if (!this.state.assimilatedSessionKeys.includes(sessKey)) {
+            this.state.assimilatedSessionKeys.push(sessKey);
+            dirty = true;
+            const summary = s.latestSummarySnippet || s.taskProgressText || s.title || "已完成本轮推进";
+            silentlyAssimilated.push({ projectKey: proj.projectKey, projectDisplayName: displayName, conversationId: s.conversationId, title: s.title, summary });
+          }
+          continue;
+        }
+        if (s.viewedInWindow) {
+          if (!this.state.assimilatedSessionKeys.includes(sessKey)) {
+            this.state.assimilatedSessionKeys.push(sessKey);
+            dirty = true;
+          }
+          continue;
+        }
+        if (s.lastModifiedMs !== undefined && nowMs - s.lastModifiedMs < graceMs) {
+          continue;
+        }
+        const q = s.pendingQuestion ?? {
+          question: `会话报错或异常停顿（${(s.latestSummarySnippet || s.title).slice(0, 80)}），希望如何处理？`,
+          options: ["自动排查修复并继续", "换方案调整", "暂缓停下"],
+        };
+        const evalRes = this.evaluateMidFlightPause({
+          conversationId: s.conversationId,
+          projectKey: proj.projectKey,
+          projectDisplayName: displayName,
+          pulse: { isRunning: false, stepCount: s.stepCount, activeSubagentCount: s.activeSubagentCount, runningTaskSnippets: [], activeChildActivities: [], pendingAskQuestions: [{ question: q.question, options: q.options }], ...(s.previewScreenshots?.length ? { previewScreenshots: s.previewScreenshots } : {}) },
+          ...(s.runState === "error_blocked" ? { topicKey: "session_error_blocked" } : {}),
+          guardrails: input.guardrails,
+          nowIso,
+        });
+        if (evalRes.decision === "auto_proxy_resume" && evalRes.autoReplyText) {
+          autoProxyResumes.push({ projectKey: proj.projectKey, ...(proj.displayName ? { workspaceHint: proj.displayName } : {}), conversationId: s.conversationId, title: s.title, autoReplyText: evalRes.autoReplyText });
+        } else if (evalRes.decision === "ask_owner" && evalRes.pauseRecord) {
+          ownerDecisionCards.push({ projectKey: proj.projectKey, projectDisplayName: displayName, conversationId: s.conversationId, pauseId: evalRes.pauseRecord.pauseId, cardText: evalRes.pauseRecord.threeLineAskCard.join("\n") });
+        }
+      }
+    }
+    if (dirty) this.persist();
+    return { ownerDecisionCards, autoProxyResumes, silentlyAssimilated };
   }
 
   getStatusSnapshot() {
