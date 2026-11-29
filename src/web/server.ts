@@ -50,7 +50,10 @@ export interface WebServer {
   url: string;
   port: number;
   token: string;
-  inject(pathname: string, init?: { method?: string; headers?: Record<string, string>; body?: string }): Promise<{ status: number; text: string }>;
+  inject(
+    pathname: string,
+    init?: { method?: string; headers?: Record<string, string>; body?: string },
+  ): Promise<{ status: number; text: string; headers?: Record<string, string> }>;
   close(): Promise<void>;
 }
 
@@ -1022,6 +1025,28 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       }
       if (sub === "mcp" && m === "POST") {
         return send(res, 200, await app.stewardService.mcpServer.handleJsonRpc(await readJson(req)));
+      }
+      if (sub === "gemini-mcp/status" && m === "GET") {
+        const origin = resolvePublicOrigin(req);
+        return send(res, 200, {
+          ok: true,
+          ...app.stewardService.geminiOAuth.getStatusSnapshot(origin),
+          tools: app.stewardService.geminiMcpServer.listTools().map((t) => t.name),
+        });
+      }
+      if (sub === "gemini-takeout/import" && m === "POST") {
+        const b = await readJson(req);
+        const sourcePath = typeof b?.sourcePath === "string" ? b.sourcePath.trim() : "";
+        if (!sourcePath) throw new HttpError(400, "sourcePath is required");
+        return send(
+          res,
+          200,
+          app.stewardService.importGeminiTakeout({
+            sourcePath,
+            ...(typeof b.dryRun === "boolean" ? { dryRun: b.dryRun } : {}),
+            ...(typeof b.maxConversations === "number" ? { maxConversations: b.maxConversations } : {}),
+          }),
+        );
       }
       if (sub === "repos" && m === "POST") {
         const b = await readJson(req);
@@ -2146,6 +2171,294 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
     );
   }
 
+  function resolvePublicOrigin(req: http.IncomingMessage): string {
+    const xfProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0]?.trim().toLowerCase();
+    const proto = xfProto === "https" ? "https" : "http";
+    const xfHost = String(req.headers["x-forwarded-host"] || "").split(",")[0]?.trim();
+    const rawHost = xfHost || String(req.headers.host || "").trim();
+    const fallbackHost = `${host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host}:${boundPort}`;
+    const safeHost = /^[A-Za-z0-9._:\[\]-]+$/.test(rawHost) ? rawHost : fallbackHost;
+    return `${proto}://${safeHost}`;
+  }
+
+  function hasOwnerSessionAuth(req: http.IncomingMessage): boolean {
+    if (!token) return true;
+    const cookie = String(req.headers.cookie || "");
+    return cookie.split(/;\s*/).includes(`amb_token=${token}`) || req.headers["x-amb-token"] === token;
+  }
+
+  async function readBodyText(req: http.IncomingMessage, maxBytes = 1_000_000): Promise<string> {
+    let body = "";
+    for await (const c of req) {
+      body += c;
+      if (body.length > maxBytes) throw new HttpError(413, t("web.bodyTooLarge"));
+    }
+    return body;
+  }
+
+  async function readOAuthParams(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+    const ct = String(req.headers["content-type"] || "").toLowerCase();
+    const raw = await readBodyText(req, 256_000);
+    if (!raw.trim()) return {};
+    if (ct.includes("application/json")) {
+      return JSON.parse(raw) as Record<string, unknown>;
+    }
+    const sp = new URLSearchParams(raw);
+    const obj: Record<string, string> = {};
+    for (const [k, v] of sp.entries()) obj[k] = v;
+    return obj;
+  }
+
+  app.stewardService.geminiOAuth.setFallbackOwnerToken(token);
+
+  const MCP_CORS_HEADERS: Record<string, string> = {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+    "access-control-allow-headers": "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id",
+    "access-control-expose-headers": "WWW-Authenticate, Mcp-Session-Id",
+  };
+
+  function sendJsonWithCors(res: http.ServerResponse, status: number, body: unknown): void {
+    res.writeHead(status, {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...MCP_CORS_HEADERS,
+    });
+    res.end(JSON.stringify(body));
+  }
+
+  async function handleGeminiConnectedAppRoutes(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    url: URL,
+  ): Promise<boolean> {
+    const rawPath = url.pathname;
+    const p = rawPath.length > 1 ? rawPath.replace(/\/+$/, "") : rawPath;
+    const isOAuthOrMcpPath =
+      p === "/.well-known/oauth-protected-resource" ||
+      p === "/.well-known/oauth-protected-resource/mcp/gemini" ||
+      p === "/.well-known/oauth-protected-resource/amb/api/steward/gemini-mcp" ||
+      p === "/.well-known/oauth-authorization-server" ||
+      p === "/.well-known/oauth-authorization-server/mcp/gemini" ||
+      p === "/.well-known/oauth-authorization-server/amb/api/steward/gemini-mcp" ||
+      p === "/.well-known/openid-configuration" ||
+      p === "/.well-known/openid-configuration/mcp/gemini" ||
+      p === "/mcp/gemini/.well-known/oauth-authorization-server" ||
+      p === "/mcp/gemini/.well-known/openid-configuration" ||
+      p === "/oauth/register" ||
+      p === "/oauth/authorize" ||
+      p === "/oauth/token" ||
+      p === "/oauth/revoke" ||
+      p === "/mcp/gemini" ||
+      p === "/amb/api/steward/gemini-mcp";
+    if (!isOAuthOrMcpPath) return false;
+
+    const pids = app.agent.childPids();
+    if (pids.length && connectionFromPids(req.socket.remotePort, req.socket.localPort, pids)) {
+      log.warn("blocked request from agent sandbox", { path: p });
+      res.writeHead(403, { "content-type": "text/plain; charset=utf-8" }).end("forbidden from agent sandbox");
+      return true;
+    }
+    if (isLoopback(host) && !allowedHosts().has(String(req.headers.host))) {
+      res.writeHead(421).end("bad host");
+      return true;
+    }
+
+    const m = req.method || "GET";
+    if (m === "OPTIONS" && p !== "/oauth/authorize") {
+      res.writeHead(204, { allow: "GET, POST, DELETE, OPTIONS", "cache-control": "no-store", ...MCP_CORS_HEADERS }).end();
+      return true;
+    }
+
+    const origin = resolvePublicOrigin(req);
+    const oauth = app.stewardService.geminiOAuth;
+
+    if (
+      (p === "/.well-known/oauth-protected-resource" ||
+        p === "/.well-known/oauth-protected-resource/mcp/gemini" ||
+        p === "/.well-known/oauth-protected-resource/amb/api/steward/gemini-mcp") &&
+      m === "GET"
+    ) {
+      const resPath = p.endsWith("/amb/api/steward/gemini-mcp") ? "/amb/api/steward/gemini-mcp" : "/mcp/gemini";
+      sendJsonWithCors(res, 200, oauth.buildProtectedResourceMetadata(origin, resPath));
+      return true;
+    }
+    if (
+      (p === "/.well-known/oauth-authorization-server" ||
+        p === "/.well-known/oauth-authorization-server/mcp/gemini" ||
+        p === "/.well-known/oauth-authorization-server/amb/api/steward/gemini-mcp" ||
+        p === "/.well-known/openid-configuration" ||
+        p === "/.well-known/openid-configuration/mcp/gemini" ||
+        p === "/mcp/gemini/.well-known/oauth-authorization-server" ||
+        p === "/mcp/gemini/.well-known/openid-configuration") &&
+      m === "GET"
+    ) {
+      sendJsonWithCors(res, 200, oauth.buildAuthorizationServerMetadata(origin));
+      return true;
+    }
+    if (p === "/oauth/register" && m === "POST") {
+      const body = await readOAuthParams(req);
+      const out = oauth.registerDynamicClient(body);
+      sendJsonWithCors(res, out.status, out.body);
+      return true;
+    }
+    if (p === "/oauth/authorize" && (m === "GET" || m === "POST")) {
+      if (m === "GET") {
+        const check = oauth.validateAuthorizeParams(url.searchParams);
+        if (!check.ok || !check.client || !check.redirectUri || check.codeChallenge === undefined || !check.scope) {
+          send(res, 400, { error: check.error ?? "invalid_request", error_description: check.errorDescription ?? "" });
+          return true;
+        }
+        const html = oauth.renderAuthorizeConsentHtml({
+          client: check.client,
+          redirectUri: check.redirectUri,
+          state: check.state ?? "",
+          codeChallenge: check.codeChallenge,
+          scope: check.scope,
+          alreadyOwnerAuthenticated: hasOwnerSessionAuth(req),
+          requiresOwnerTokenInput: Boolean(token),
+        });
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer",
+          "x-frame-options": "DENY",
+          "content-security-policy": "frame-ancestors 'none'",
+        }).end(html);
+        return true;
+      }
+
+      const form = await readOAuthParams(req);
+      const sp = new URLSearchParams();
+      for (const [k, v] of Object.entries(form)) {
+        if (typeof v === "string") sp.set(k, v);
+      }
+      const check = oauth.validateAuthorizeParams(sp);
+      if (!check.ok || !check.client || !check.redirectUri || check.codeChallenge === undefined || !check.scope) {
+        send(res, 400, { error: check.error ?? "invalid_request", error_description: check.errorDescription ?? "" });
+        return true;
+      }
+      if (!oauth.consumeCsrfNonce(String(form.csrf_nonce ?? ""))) {
+        send(res, 400, { error: "invalid_request", error_description: "Expired or invalid CSRF nonce" });
+        return true;
+      }
+      const redirectUrl = new URL(check.redirectUri);
+      if (String(form.decision ?? "") === "deny") {
+        redirectUrl.searchParams.set("error", "access_denied");
+        if (check.state) redirectUrl.searchParams.set("state", check.state);
+        res.writeHead(302, { location: redirectUrl.toString(), "referrer-policy": "no-referrer", "cache-control": "no-store" }).end();
+        return true;
+      }
+
+      let ownerOk = hasOwnerSessionAuth(req);
+      if (!ownerOk && token) {
+        const submitted = String(form.owner_token ?? "").trim();
+        const hashSub = crypto.createHash("sha256").update(submitted, "utf8").digest();
+        const hashTok = crypto.createHash("sha256").update(token, "utf8").digest();
+        ownerOk = submitted.length === token.length && crypto.timingSafeEqual(hashSub, hashTok);
+      }
+      if (!ownerOk) {
+        const html = oauth.renderAuthorizeConsentHtml({
+          client: check.client,
+          redirectUri: check.redirectUri,
+          state: check.state ?? "",
+          codeChallenge: check.codeChallenge,
+          scope: check.scope,
+          alreadyOwnerAuthenticated: false,
+          requiresOwnerTokenInput: Boolean(token),
+          errorBanner: "主理人访问令牌校验未通过，请确认后重试。",
+        });
+        res.writeHead(401, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer",
+          "x-frame-options": "DENY",
+        }).end(html);
+        return true;
+      }
+
+      const authCode = oauth.issueAuthorizationCode({
+        clientId: check.client.clientId,
+        redirectUri: check.redirectUri,
+        codeChallenge: check.codeChallenge,
+        scope: check.scope,
+      });
+      redirectUrl.searchParams.set("code", authCode);
+      if (check.state) redirectUrl.searchParams.set("state", check.state);
+      res.writeHead(302, { location: redirectUrl.toString(), "referrer-policy": "no-referrer", "cache-control": "no-store" }).end();
+      return true;
+    }
+    if (p === "/oauth/token" && m === "POST") {
+      const body = await readOAuthParams(req);
+      const out = oauth.exchangeToken({
+        grantType: String(body.grant_type ?? ""),
+        ...(typeof body.code === "string" ? { code: body.code } : {}),
+        ...(typeof body.redirect_uri === "string" ? { redirectUri: body.redirect_uri } : {}),
+        ...(typeof body.code_verifier === "string" ? { codeVerifier: body.code_verifier } : {}),
+        ...(typeof body.refresh_token === "string" ? { refreshToken: body.refresh_token } : {}),
+        ...(typeof body.client_id === "string" ? { clientId: body.client_id } : {}),
+        ...(typeof body.client_secret === "string" ? { clientSecret: body.client_secret } : {}),
+        ...(typeof req.headers.authorization === "string" ? { basicAuthHeader: req.headers.authorization } : {}),
+      });
+      sendJsonWithCors(res, out.status, out.body);
+      return true;
+    }
+    if (p === "/oauth/revoke" && m === "POST") {
+      const body = await readOAuthParams(req);
+      const revoked = oauth.revokeToken(String(body.token ?? ""));
+      sendJsonWithCors(res, 200, revoked);
+      return true;
+    }
+    if (p === "/mcp/gemini" || p === "/amb/api/steward/gemini-mcp") {
+      const authHdr = String(req.headers.authorization || "").trim();
+      let mcpAuthed = false;
+      if (/^Bearer\s+/i.test(authHdr)) {
+        const bearer = authHdr.replace(/^Bearer\s+/i, "").trim();
+        mcpAuthed = oauth.verifyAccessToken(bearer);
+      } else {
+        mcpAuthed = hasOwnerSessionAuth(req);
+      }
+      if (!mcpAuthed) {
+        const prmSuffix = p === "/amb/api/steward/gemini-mcp" ? "/amb/api/steward/gemini-mcp" : "/mcp/gemini";
+        res.writeHead(401, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "www-authenticate": `Bearer realm="sugent-mcp", resource_metadata="${origin}/.well-known/oauth-protected-resource${prmSuffix}"`,
+          ...MCP_CORS_HEADERS,
+        }).end(JSON.stringify({ error: "unauthorized", error_description: "Valid OAuth 2.1 Bearer token required" }));
+        return true;
+      }
+      if (m === "GET") {
+        res.writeHead(405, {
+          allow: "POST, DELETE, OPTIONS",
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          ...MCP_CORS_HEADERS,
+        }).end(JSON.stringify({ error: "method_not_allowed", message: "Stateless Streamable HTTP MCP server; use POST" }));
+        return true;
+      }
+      if (m === "DELETE") {
+        res.writeHead(204, { "cache-control": "no-store", ...MCP_CORS_HEADERS }).end();
+        return true;
+      }
+      if (m === "POST") {
+        const rawBody = await readBodyText(req, 1_000_000);
+        const outcome = await app.stewardService.geminiMcpServer.handleJsonRpcPayload(rawBody);
+        if (outcome.kind === "notification_ack") {
+          res.writeHead(202, { "cache-control": "no-store", ...MCP_CORS_HEADERS }).end();
+          return true;
+        }
+        sendJsonWithCors(res, outcome.status, outcome.body);
+        return true;
+      }
+      res.writeHead(405, { allow: "POST, DELETE, OPTIONS", ...MCP_CORS_HEADERS }).end();
+      return true;
+    }
+
+    res.writeHead(405, { "content-type": "text/plain; charset=utf-8" }).end("method not allowed");
+    return true;
+  }
+
   const server = http.createServer((req, res) => {
     const scope = requestLang(normalizeLang(req.headers["x-amb-lang"]));
     res.once("close", scope.end);
@@ -2155,6 +2468,24 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
     const url = new URL(req.url || "/", `${LOOPBACK_HTTP}localhost`);
     if (url.pathname === NOTION_CALLBACK && req.method === "GET") {
       void notionCallback(res, url);
+      return;
+    }
+    const cleanPath = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : url.pathname;
+    if (
+      cleanPath.startsWith("/.well-known/oauth-") ||
+      cleanPath.startsWith("/.well-known/openid-configuration") ||
+      cleanPath.startsWith("/mcp/gemini/.well-known/") ||
+      cleanPath === "/oauth/register" ||
+      cleanPath === "/oauth/authorize" ||
+      cleanPath === "/oauth/token" ||
+      cleanPath === "/oauth/revoke" ||
+      cleanPath === "/mcp/gemini" ||
+      cleanPath === "/amb/api/steward/gemini-mcp"
+    ) {
+      handleGeminiConnectedAppRoutes(req, res, url).catch((e) => {
+        const status = e instanceof HttpError ? e.status : 400;
+        if (!res.headersSent) sendJsonWithCors(res, status, { error: "invalid_request", error_description: (e as Error).message });
+      });
       return;
     }
     if (!authorized(req, url, res)) return;
@@ -2214,7 +2545,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
   log.info(`UI: ${webUrl}`);
 
   const inject = (pathname: string, init: { method?: string; headers?: Record<string, string>; body?: string } = {}) =>
-    new Promise<{ status: number; text: string }>((resolve, reject) => {
+    new Promise<{ status: number; text: string; headers?: Record<string, string> }>((resolve, reject) => {
       const sock = new Duplex({ read() {}, write(_chunk, _enc, cb) { cb(); } }) as unknown as import("node:net").Socket;
       const req = new http.IncomingMessage(sock);
       req.method = init.method ?? "GET";
@@ -2226,8 +2557,19 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       };
       const res = new http.ServerResponse(req);
       const chunks: Buffer[] = [];
+      const capturedHeaders: Record<string, string> = {};
+      const origWriteHead = res.writeHead.bind(res);
       const origWrite = res.write.bind(res);
       const origEnd = res.end.bind(res);
+      (res as any).writeHead = (statusCode: number, ...rest: any[]) => {
+        const hdrArg = rest.find((r) => r && typeof r === "object" && !Array.isArray(r));
+        if (hdrArg) {
+          for (const [hk, hv] of Object.entries(hdrArg)) {
+            if (hv !== undefined) capturedHeaders[hk.toLowerCase()] = Array.isArray(hv) ? hv.join(", ") : String(hv);
+          }
+        }
+        return origWriteHead(statusCode, ...rest);
+      };
       (res as any).write = (chunk: any, ...rest: any[]) => {
         if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
         return origWrite(chunk, ...rest);
@@ -2236,8 +2578,13 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         if (chunk && typeof chunk !== "function") {
           chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
         }
+        for (const [hk, hv] of Object.entries(res.getHeaders())) {
+          if (hv !== undefined && !(hk.toLowerCase() in capturedHeaders)) {
+            capturedHeaders[hk.toLowerCase()] = Array.isArray(hv) ? hv.join(", ") : String(hv);
+          }
+        }
         const ret = origEnd(chunk, ...rest);
-        resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString("utf8") });
+        resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString("utf8"), headers: capturedHeaders });
         return ret;
       };
       req.on("error", reject);

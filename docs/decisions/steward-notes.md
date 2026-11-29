@@ -154,3 +154,13 @@
    - `edge-tentacle` 未传 `allowedWorkspaceRoots`，导致 `remoteAgent: true` 也被本机 `sidecars` 白名单误杀；同时 `agy -p` 同步阻塞 60s 上限、盲传 `--project` 别名失败以及 `steward_fleet` 缺失 `recentCommands` 字段共同造成“看似没回执”的盲区。
 2. **GCE `310 MB` 内存边界下的零常驻直发解法**：
    - 官方 `--remote-agent` 必须经 `agy` CLI + OAuth 凭证发射；为避免压垮实盘机，容器内启用 `SUGENT_REMOTE_AGENT_ONLY=1`（`remoteOnly` 物理硬锁严禁 GCE 跑本地会话），仅在 [compose.remote-agy.yml](../../deploy/gce-hub/compose.remote-agy.yml) 只读挂载宿主机单文件 `agy` 与凭证目录（平时 `0 MB` 常驻内存），按需 `spawn(..., --output-format stream-json)` 异步握手并回传 `ecmd` 与微信拍板通知。
+
+## 2026-11-29 Wave P8：Gemini App (`@Sugent` Connected MCP) 协议细节与 Takeout 归档避坑
+
+1. **为什么将 `GeminiConnectedMcpServer` (`/mcp/gemini`) 与既有 `SugentStewardMcpServer` (`/amb/api/steward/mcp`) 物理拆开**：
+   - 既有 `SugentStewardMcpServer` 面向本机编码工具插件，绑定 `work_project` 隐私分级门控且契约锁定 4 个研发里程碑工具；而 Gemini App `Connected Apps` 是主理人本人经 OAuth 2.1 PKCE 认证后的全天候跨端入口，按主理人设定需支持 `ownerRedaction: "none"` 全平面免脱敏召回（仍硬性隔离伴侣 `W` 的 `pocket:W_private` 与原始 API 密钥字面量）。独立挂载 `/mcp/gemini` 既保持旧契约 100% 兼容，又能让 `sgmcp_at_*` 令牌严格受限于单路由最小权限（访问 `/amb/api/providers` 或 `/amb/api/steward/workbench` 一律 `401`）。
+2. **Google Connected Apps Platform 传输与 OAuth 2.1 避坑**：
+   - 上游 `src/web/server.ts` 的 `api()` 默认拦截所有非 `application/json` 的 `POST` 返回 `415`，且全站 `authorized()` 未带 `amb_token` 时直接返回无 `WWW-Authenticate` 头的 `401 text/plain`（会导致 Gemini App 报 `This MCP server uses an authentication method that Gemini doesn't support`）。必须在顶层路由独立放行 RFC 9728/8414/OIDC 全路径发现别名（`/.well-known/oauth-protected-resource*`、`/.well-known/oauth-authorization-server*`、`/.well-known/openid-configuration*`、`/mcp/gemini/.well-known/*`），对未认证 `/mcp/gemini` 返回带 `WWW-Authenticate: Bearer ... resource_metadata="..."` 的 `401 JSON`，对无状态 Streamable HTTP 的 `GET /mcp/gemini` 返回 `405`（`Allow: POST, DELETE, OPTIONS`）、对 `notifications/*` 返回 `202 Accepted`。
+   - **DCR 机密客户端默认与非轮转 `refresh_token`**：按 RFC 7591 §2，`POST /oauth/register` 未传 `token_endpoint_auth_method` 时必须默认签发 `client_secret`（机密客户端），同时在手动 `Advanced settings` 模式下允许以 `Client ID: sugent-gemini-connected-app` + 主理人 `AMB_UI_TOKEN` 作为 `Client secret` 鉴权；此外 Google Gemini Connected Apps 后端不轮转存储 `refresh_token`，每次 `grant_type=refresh_token` 换发新 `access_token` 时必须原样返回同一 `refresh_token` 并顺延滑窗有效期（磁盘仍仅存 SHA-256），否则第二次刷新会触发自动断连。
+3. **Google Takeout 导出双重陷阱与幂等重组**：
+   - Takeout 产品列表勾选 `Gemini` 只会导出自定义 `Gems` 配置，真实对话必须在 `My Activity` 子项勾选 `Gemini Apps`，且 `MyActivity.json` 同一文件内会混杂 `details` 数组（Variant A）与序列化 `userInteractions`（Variant B）单轮事件；导入器通过识别 `TAKEOUT_GEMS_ONLY_WRONG_SELECTION` 防呆、按 `titleUrl` (`/app/c/<id>`) 时间升序重组多轮会话，并将琐碎寒暄留在 `ChatTranscriptRecallService` (`channel: "gemini_app"`) 而仅将高显著性对话以 `S1` (`llm_inferred`) 写入 `StereoscopicAtlas`。

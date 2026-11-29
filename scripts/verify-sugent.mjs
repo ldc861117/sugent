@@ -5,6 +5,7 @@
  * 确保在任何沙箱或 CI 环境下都能秒级完成端到端回归验证。
  */
 import assert from "node:assert/strict";
+import nodeCrypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -185,6 +186,8 @@ import {
   computeRoganGladenCorrection,
   runCalibratedMemoryJudges,
   replayGoldenMemoryTraces,
+  GeminiConnectedOAuthBroker,
+  buildStoredZipBuffer,
 } from "../dist/src/sugent/index.js";
 import { normalizeSettings } from "../dist/src/agent/settings.js";
 import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/weixin/channel.js";
@@ -2339,7 +2342,110 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
   }
 }
 
+// 39. Wave P8 Gemini App (@Sugent Connected MCP OAuth 2.1 + Takeout 历史归档导入) 契约校验
+{
+  const s37Dir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-p8-gemini-verify-"));
+  try {
+    const broker = new GeminiConnectedOAuthBroker({ dataDir: s37Dir, env: {} });
+    assert.equal(broker.registerDynamicClient({ redirect_uris: ["http://evil.example.com/cb"] }).ok, false);
+    const dcr = broker.registerDynamicClient({
+      client_name: "Gemini Connected App Verify",
+      redirect_uris: ["https://gemini.google.com/oauth/callback"],
+    });
+    assert.equal(dcr.ok && typeof dcr.body.client_secret === "string", true);
+
+    const verifier = nodeCrypto.randomBytes(32).toString("base64url");
+    const challenge = nodeCrypto.createHash("sha256").update(verifier, "utf8").digest("base64url");
+    const code = broker.issueAuthorizationCode({
+      clientId: dcr.body.client_id,
+      redirectUri: "https://gemini.google.com/oauth/callback",
+      codeChallenge: challenge,
+      scope: "sugent:mcp",
+    });
+    const tok = broker.exchangeToken({
+      grantType: "authorization_code",
+      clientId: dcr.body.client_id,
+      clientSecret: dcr.body.client_secret,
+      code,
+      redirectUri: "https://gemini.google.com/oauth/callback",
+      codeVerifier: verifier,
+    });
+    assert.equal(tok.ok && broker.verifyAccessToken(tok.body.access_token), true);
+    const refreshed = broker.exchangeToken({
+      grantType: "refresh_token",
+      clientId: dcr.body.client_id,
+      clientSecret: dcr.body.client_secret,
+      refreshToken: tok.body.refresh_token,
+    });
+    assert.equal(refreshed.ok && refreshed.body.refresh_token === tok.body.refresh_token, true);
+    broker.revokeToken(tok.body.refresh_token);
+    assert.equal(broker.verifyAccessToken(refreshed.body.access_token), false);
+
+    const svc37 = new SugentStewardHostService({
+      dataDir: s37Dir,
+      homeDir: s37Dir,
+      knowledgeGraph: new SugentKnowledgeGraph(path.join(s37Dir, "kg")),
+      localBudgets: new LocalBudgetLedger(s37Dir),
+    });
+    svc37.ledger.addGuardrail({
+      id: "gr-p8-floor",
+      partition: "personal_life",
+      kind: "hard_redline",
+      statement: "项目最低报价红线 22 万",
+      enforcement: "block_and_alert",
+    });
+    svc37.duoCrystallizer.pockets.putPrivateNote({
+      actor: "W",
+      content: "VERIFY_W_PRIVATE_CANARY_NEVER_LEAK_37",
+      topicHint: "私密",
+    });
+    svc37.syncDuoMembraneToAtlas();
+
+    const recallOut = await svc37.geminiMcpServer.callTool("sugent_recall_memory", { query: "报价红线 22 万 私密" });
+    assert.equal(recallOut.ok && recallOut.ownerRedaction === "none", true);
+    assert.equal(JSON.stringify(recallOut).includes("22 万"), true);
+    assert.equal(JSON.stringify(recallOut).includes("VERIFY_W_PRIVATE_CANARY_NEVER_LEAK_37"), false);
+
+    const saveOut = await svc37.geminiMcpServer.callTool("sugent_save_conversation_insight", {
+      conversation_id: "gem-v37",
+      title: "Gemini 双向桥验证",
+      summary: "确认 Streamable HTTP 与 S1 隔离生效",
+      plane: "domain_work",
+      project_key: "sugent",
+    });
+    assert.equal(saveOut.ok && saveOut.stratum === "digested_state", true);
+
+    const zipPath = path.join(s37Dir, "takeout.zip");
+    fs.writeFileSync(
+      zipPath,
+      buildStoredZipBuffer([
+        {
+          path: "Takeout/My Activity/Gemini Apps/MyActivity.json",
+          content: JSON.stringify([
+            {
+              title: "Used Gemini Apps",
+              titleUrl: "https://gemini.google.com/app/c/v37_thread",
+              time: "2026-11-25T10:00:00.000Z",
+              details: [
+                { name: "Request", value: "如何规划个人主权 AI 记忆星图的离线容灾？" },
+                { name: "Response", value: "使用 SQLite 本地落盘配合零知识加密快照。" },
+              ],
+            },
+          ]),
+        },
+      ]),
+    );
+    const imp1 = svc37.importGeminiTakeout({ sourcePath: zipPath });
+    const imp2 = svc37.importGeminiTakeout({ sourcePath: zipPath });
+    assert.equal(imp1.ok && imp1.importedExchanges === 1 && imp1.salientAtlasNodesCreated === 1, true);
+    assert.equal(imp2.ok && imp2.importedExchanges === 0 && imp2.deduplicatedExchanges === 1, true);
+    svc37.dispose();
+  } finally {
+    fs.rmSync(s37Dir, { recursive: true, force: true });
+  }
+}
+
 console.log(
-  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双轨隐式自省与睡眠重整、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测)",
+  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双轨隐式自省与睡眠重整、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填)",
 );
 

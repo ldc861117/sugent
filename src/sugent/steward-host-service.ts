@@ -127,6 +127,8 @@ import {
   type StewardRouteMeta,
 } from "./steward-llm-agent.js";
 import { SugentStewardMcpServer } from "./steward-mcp.js";
+import { GeminiConnectedMcpServer, GeminiConnectedOAuthBroker } from "./gemini-connected-mcp.js";
+import { importGeminiTakeoutArchive, type ImportGeminiTakeoutResult } from "./gemini-takeout-importer.js";
 import { CapabilityAwarenessEngine, type CapabilityAwarenessSnapshot } from "./capability-awareness.js";
 import { AuthorizedFileReader, type AuthorizedFileMatch, type AuthorizedProjectRoot, type ReadAuthorizedFileResult } from "./authorized-file-reader.js";
 import {
@@ -269,6 +271,7 @@ export interface SugentStewardHostServiceOptions {
   notifyOwner?: (text: string, opts?: { urgency?: "normal" | "high" | "urgent"; title?: string }) => Promise<boolean> | boolean | void;
   remoteOnlyDispatcher?: boolean;
   remoteLauncherAvailable?: boolean;
+  geminiOAuthEnv?: Record<string, string | undefined>;
 }
 
 export interface RecentDropRecord {
@@ -558,6 +561,8 @@ export class SugentStewardHostService {
   readonly postTurnDigester: PostTurnDigester;
   readonly mindLoop: EpistemicDigestionLoop;
   readonly directorSynergy: DirectorSynergyOrchestrator;
+  readonly geminiOAuth: GeminiConnectedOAuthBroker;
+  readonly geminiMcpServer: GeminiConnectedMcpServer;
   private readonly airtokenOpsMethods: ReturnType<typeof buildAirTokenBridgeMethods>;
   private readonly homeDir: string;
   private lastBootNotice?: PostBootNotice;
@@ -943,7 +948,90 @@ export class SugentStewardHostService {
       ...(opts.stewardCompleteFn ? { completeFn: opts.stewardCompleteFn } : {}),
       nowIso: this.nowIsoFn,
     });
+    this.geminiOAuth = new GeminiConnectedOAuthBroker({
+      dataDir: opts.dataDir,
+      ...(opts.geminiOAuthEnv ? { env: opts.geminiOAuthEnv } : {}),
+      nowMs: () => Date.parse(this.nowIsoFn()) || Date.now(),
+    });
+    this.geminiMcpServer = new GeminiConnectedMcpServer({
+      dataDir: opts.dataDir,
+      ledger: this.ledger,
+      atlas: this.atlas,
+      chatRecall: this.chatRecall,
+      syncAtlasFromKnowledgeGraph: () => {
+        this.syncAtlasFromKnowledgeGraph();
+        this.syncDuoMembraneToAtlas();
+      },
+      getPanoramicBrief: async (focusQuery) => {
+        const [portraitOut, fleetOut] = await Promise.all([
+          this.executeDshStewardFleetOp({
+            op: "panoramic_portrait",
+            args: {},
+            isGroup: false,
+            isObserveRule: false,
+          }),
+          this.executeDshStewardFleetOp({
+            op: "overview",
+            args: focusQuery ? { projectQuery: focusQuery } : {},
+            isGroup: false,
+            isObserveRule: false,
+          }),
+        ]);
+        const localProjects = this.getWorkbench("owner_private").antigravity.projects.map((p) => ({
+          projectKey: p.projectKey,
+          displayName: p.displayName,
+          tier: p.policy.tier,
+          title: p.title,
+          runningSessionCount: p.runningSessionCount,
+        }));
+        return {
+          portrait: portraitOut.portrait,
+          fleetOverview: fleetOut,
+          localProjects,
+        };
+      },
+      completeCommitmentByRef: async (refText) => ({ ...(await this.completeCommitmentByRef(refText)) }),
+      dispatchCodingTask: (args) =>
+        this.executeDshStewardFleetOp({
+          op: "dispatch_coding",
+          args: {
+            title: args.title,
+            prompt: args.prompt,
+            ...(args.projectQuery ? { projectQuery: args.projectQuery } : {}),
+            ...(args.nodeId ? { targetNodeId: args.nodeId } : {}),
+          },
+          isGroup: false,
+          isObserveRule: false,
+        }),
+      onConversationDigest: async (turn) => {
+        await this.postTurnDigester.digestTurnNow({
+          channel: "gemini_app",
+          peerId: turn.conversationId,
+          userText: turn.userText,
+          assistantReply: turn.assistantReply,
+          plane: turn.plane,
+          ...(turn.episodeId ? { episodeId: turn.episodeId } : {}),
+        });
+      },
+      nowIso: this.nowIsoFn,
+    });
     this.syncDuoMembraneToAtlas();
+  }
+
+  importGeminiTakeout(input: {
+    sourcePath: string;
+    dryRun?: boolean;
+    maxConversations?: number;
+  }): ImportGeminiTakeoutResult {
+    return importGeminiTakeoutArchive({
+      sourcePath: input.sourcePath,
+      dataDir: this.opts.dataDir,
+      atlas: this.atlas,
+      chatRecall: this.chatRecall,
+      ...(input.dryRun !== undefined ? { dryRun: input.dryRun } : {}),
+      ...(input.maxConversations !== undefined ? { maxConversations: input.maxConversations } : {}),
+      nowIso: this.nowIsoFn,
+    });
   }
 
   dispose(): void {

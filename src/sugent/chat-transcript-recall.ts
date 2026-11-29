@@ -15,7 +15,7 @@ const MAX_RECALL_LIMIT = 60;
 const MAX_SNIPPET_CHARS = 360;
 
 export type TranscriptRole = "user" | "assistant";
-export type RecallChannelFilter = "all" | "weixin" | "feishu" | "web" | "web_ui";
+export type RecallChannelFilter = "all" | "weixin" | "feishu" | "web" | "web_ui" | "gemini_app";
 
 export interface ChatTranscriptRecallServiceOptions {
   dataDir: string;
@@ -495,6 +495,17 @@ export class ChatTranscriptRecallService {
         episodeId: dup.episodeId ?? episodeId,
       };
     }
+    if (channel === "gemini_app") {
+      const existing = this.readDirectWebTurns().find((t) => t.episodeId === episodeId && t.role === input.role);
+      if (existing) {
+        return {
+          recorded: false,
+          deduplicated: true,
+          filePath,
+          episodeId,
+        };
+      }
+    }
 
     const dir = path.dirname(filePath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -566,9 +577,9 @@ export class ChatTranscriptRecallService {
     const maxChars = Math.max(500, input.maxChars ?? DEFAULT_HYDRATE_MAX_CHARS);
 
     let candidates: Array<{ role: TranscriptRole; content: string; createdAtMs: number; seq: number }> = [];
-    if (channel === "web_ui") {
+    if (channel === "web_ui" || channel === "gemini_app") {
       candidates = this.readDirectWebTurns()
-        .filter((t) => t.channel === "web_ui" && (!peerId || t.peerId === peerId))
+        .filter((t) => t.channel === channel && (!peerId || t.peerId === peerId))
         .map((t, idx) => ({ role: t.role, content: t.content, createdAtMs: t.createdAtMs, seq: idx }));
     } else {
       const db = this.resolveDb();
@@ -759,7 +770,12 @@ export class ChatTranscriptRecallService {
       }
     }
 
-    if (channelFilter === "all" || channelFilter === "web" || channelFilter === "web_ui") {
+    if (
+      channelFilter === "all" ||
+      channelFilter === "web" ||
+      channelFilter === "web_ui" ||
+      channelFilter === "gemini_app"
+    ) {
       for (const wt of this.readDirectWebTurns()) {
         if (wt.createdAtMs < startMs || wt.createdAtMs > endMs) continue;
         if (

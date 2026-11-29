@@ -177,6 +177,16 @@ Sugent 按「外环私人幕僚（[`docs/PHILOSOPHY.md`](./PHILOSOPHY.md)）× �
 
 ---
 
+### Wave P8（第 19 周 · ✅ 全量合龙）：Gemini App (`@Sugent` Connected MCP) 实时双向协同与 Takeout 历史回填
+
+**战役目标**：在不触碰非官方网页逆向抓包红线的前提下，通过 Google 官方 `Connected Apps Platform`（单端点 Streamable HTTP MCP + OAuth 2.1 PKCE）打通 Gemini Web / iOS / Android / `Task` 与 Sugent 唯一主脑的实时双向共享，并配套零依赖 Google Takeout 离线历史归档导入器，将散落在 Google 生态的对话与研究产物全量沉淀回主理人主权星图。完整实施方案见 [`2026-11-29 Wave P8 实施方案`](./plans/2026-11-29-gemini-app-mcp-and-takeout-synergy.md)。
+
+- [x] **P8.1 [AI] OAuth 2.1 + PKCE (`S256`) + DCR + 即时吊销与最小权限路由隔离**：落地 [`gemini-connected-mcp.ts`](../src/sugent/gemini-connected-mcp.ts) 中的 `GeminiConnectedOAuthBroker`，暴露 `/.well-known/oauth-protected-resource`、`/.well-known/oauth-authorization-server`、`/oauth/register`、`/oauth/authorize`、`/oauth/token`（兼容 `application/x-www-form-urlencoded`）与 `/oauth/revoke`，磁盘 `0o600` 仅存令牌 SHA-256 哈希，且 `sgmcp_at_*` 严格限定于 `/mcp/gemini` 端点。
+- [x] **P8.2 [AI] `@Sugent` Streamable HTTP MCP 服务端与主理人全量免脱敏双向共享**：支持 `GET /mcp/gemini -> 405`、`notifications/* -> 202` 与 5 大工具（`sugent_recall_memory`、`sugent_get_panoramic_brief`、`sugent_save_conversation_insight`、`sugent_manage_commitment`、`sugent_dispatch_coding_task`）；反向召回按主理人设定保持自身全平面免脱敏（`ownerRedaction: "none"`）同时死锁伴侣 `W` 私密口袋，入站内容经 `0o400` 安全信封密封并以 `S1` 候选态落入 `StereoscopicAtlas` 与 `gemini_app` 对话检索通道。
+- [x] **P8.3 [AI] Google Takeout (`My Activity -> Gemini Apps`) 离线历史回填引擎与 CLI**：落地 [`gemini-takeout-importer.ts`](../src/sugent/gemini-takeout-importer.ts) 与 `npm run sugent:import-gemini`（[`import-gemini-takeout.ts`](../src/cli/import-gemini-takeout.ts)），零原生依赖解析 `.zip` / `MyActivity.json`（PAM Variant A `details` & Variant B `userInteractions`） / `MyActivity.html`，自动识别错选 `Gemini` 仅含 Gems 的常见陷阱，按 `titleUrl` 重组多轮会话并执行 SHA-256 幂等去重与显著性过滤入图。
+
+---
+
 ## 三、长期架构纪律（Permanent Guardrails）
 
 1. **不做低毛利算力二道贩子**：永久保留 `mode: "none"` 免登录离线主权模式与零门槛 BYOK 接入，商业化只向「跨端加密连续性、外出移动中继与高确定性垂直领域武器包」要溢价。
