@@ -221,4 +221,13 @@ button.need-head:hover, button.need-head:hover .need-who b { color: var(--fg); }
 
 /* 头像角色（components/avatar.js 的 AvatarPicker）：新建页在介绍语下面一排，机器人设置里是"身份"的第一项 */
 .new-form .avatar-picker { justify-content: center; margin: calc(var(--space-2) * -1) 0 var(--space-6); }
+@media (max-width: 760px) {
+  .onboard { height: 100dvh; padding-top: max(var(--space-6), var(--safe-top)); padding-bottom: max(var(--space-6), var(--safe-bottom)); }
+  .set-head { padding-top: var(--space-5); }
+  .settings .row { flex-wrap: wrap; --row-h: auto; --row-py: var(--space-3); }
+  .settings .row .who { flex: 1 1 200px; }
+  .settings .row .ctl { flex-wrap: wrap; max-width: 100%; }
+  .settings input.field, .set-field .field, .side-search input { font-size: var(--fs-mobile-input); }
+  .settings input.field.font-in, .settings input.field.key-in { width: min(260px, 78vw); }
+}
 }

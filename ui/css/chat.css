@@ -400,4 +400,17 @@ button.task-origin:hover { color: var(--fg); }
 .task-detail .activity, .task-detail .work-line { margin-bottom: 0; }
 .task-detail .work-line { border-bottom: 0; padding-bottom: 0; }
 .task-actions { display: flex; justify-content: flex-start; gap: var(--space-1); }
+@media (hover: none) {
+  .msg-actions { opacity: 1; }
+}
+@media (max-width: 760px) {
+  .chat { --dock-pb: max(var(--space-3), var(--safe-bottom)); }
+  .chat > .chat-head { height: auto; min-height: calc(var(--head-h) + var(--safe-top)); padding-top: var(--safe-top); }
+  .chat-scroll { scroll-padding-top: calc(var(--head-h) + var(--safe-top)); scroll-padding-bottom: calc(var(--dock-pb) + var(--composer-h)); }
+  .chat-col { padding-top: calc(var(--head-h) + var(--safe-top) + var(--space-4)); }
+  .msg-row.user .msg { max-width: 88%; }
+  .composer textarea { font-size: var(--fs-mobile-input); }
+  .composer .model-chip { max-width: 150px; }
+  .composer .model-chip.perm { max-width: 112px; }
+}
 }

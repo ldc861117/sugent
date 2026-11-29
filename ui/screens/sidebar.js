@@ -59,7 +59,7 @@ function LowBalance({ account }) {
   </a>`;
 }
 
-export function Sidebar({ bots, botsError, reloadBots, selectedId, view, previews, pending, working, needs = { n: 0, bots: {} }, username, account, onNew, onSelect, onNeeds, onSteward, onAtlas, onStudio, onDeleted, onOpenSettings, onBotSettings, onGuide }) {
+export function Sidebar({ bots, botsError, reloadBots, selectedId, view, previews, pending, working, needs = { n: 0, bots: {} }, username, account, drawerMode = false, drawerOpen = false, onCloseDrawer, onNew, onSelect, onNeeds, onSteward, onAtlas, onStudio, onDeleted, onOpenSettings, onBotSettings, onGuide }) {
   const studio = useAvatarStudio(false);
   const [q, setQ] = useState("");
   const [ctx, setCtx] = useState(null); // 行的操作菜单：右键 { bot, x, y }，或者"更多"按钮 { bot, el }
@@ -125,10 +125,11 @@ export function Sidebar({ bots, botsError, reloadBots, selectedId, view, preview
   const showBotSection = showLegacyMultiBot || !!botsError || !bots || bots.length === 0;
   const showSpecialists = showBotSection && (specialistsOpen || !!needle || (bots && bots.length > 1) || view === "new" || view === "bot-settings" || !bots || !bots.length || !!botsError);
 
-  return html`<aside class="side" ref=${root} aria-label=${t("sidebar.bots")}>
+  return html`<aside id="sugent-side-drawer" class="side" ref=${root} role=${drawerMode ? "dialog" : undefined} aria-modal=${drawerMode && drawerOpen ? "true" : undefined} aria-label=${t("sidebar.bots")}>
     <div class="side-top">
       <span class="side-brand"><img src="/amb/static/assets/favicon-64.png" alt="" /><span>${t("steward.nav.brand")}</span></span>
       ${(showLegacyMultiBot || (bots && bots.length === 0)) && html`<${IconButton} icon="plus" iconSize="md" label=${t("sidebar.newShortcut")} on=${view === "new"} onClick=${onNew} />`}
+      ${onCloseDrawer && html`<${IconButton} class="side-close-btn" icon="close" iconSize="md" label=${t("app.closeNav")} onClick=${onCloseDrawer} />`}
     </div>
     ${primary && html`<div class="side-hero">
       <${BotAvatar} bot=${primary} useActivePack=${primary.id === "default"} size=${40} state=${primaryNeeds > 0 ? "waiting" : primaryWorking ? "working" : "idle"} />

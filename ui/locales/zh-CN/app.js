@@ -38,6 +38,8 @@ export default {
   serviceDown: "无法连接本机服务：{error}",
   resizeSide: "调整侧栏宽度",
   resizePanel: "调整信息面板宽度",
+  openNav: "打开导航菜单",
+  closeNav: "收起导航菜单",
   botMissing: "机器人不存在",
   backToChat: "返回对话",
 };

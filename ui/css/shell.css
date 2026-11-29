@@ -32,7 +32,7 @@
   --panel-col: clamp(var(--panel-w-min), var(--panel-w-user, var(--panel-w)), min(var(--panel-w-max), var(--panel-w-cap)));
   --panel-track: 0px;
   position: relative; overflow: hidden;
-  display: grid; height: 100vh;
+  display: grid; height: 100vh; height: 100dvh;
   grid-template-columns: var(--side-col) minmax(0, 1fr) var(--panel-track);
   grid-template-rows: minmax(0, 1fr);
   transition: --aura-hue var(--dur-ambient) var(--ease-in-out), --side-col var(--dur-slow) var(--ease-spring), --panel-track var(--dur-slow) var(--ease-spring);
@@ -78,6 +78,8 @@
 }
 .side-top > * { -webkit-app-region: no-drag; }
 .side-top.start { justify-content: flex-start; }
+.side-top .grow { flex: 1; }
+.mobile-nav-btn, .mobile-top-bar, .side-close-btn, .side-scrim { display: none; }
 /* 返回：箭头和间隙与设置导航一样（16 + 10），"返回应用"和下面的导航文字落在同一条竖线上 */
 .side-back {
   display: inline-flex; align-items: center; gap: var(--space-2-5); height: var(--ctl-lg); padding: 0 var(--side-row-px);
@@ -384,6 +386,42 @@ a.text { display: inline-flex; align-items: center; text-decoration: none; }
 }
 @media (max-width: 900px) {
   :root { --side-w: 240px; }
+}
+@media (max-width: 760px) {
+  .app { grid-template-columns: minmax(0, 1fr); }
+  .app > .main { grid-area: 1 / 1; margin: 0; border-radius: 0; box-shadow: none; }
+  .app > .split-side, .app > .split-panel { display: none; }
+  .mobile-nav-btn, .side-close-btn { display: inline-flex; }
+  .mobile-top-bar {
+    display: flex; align-items: center; gap: var(--bar-gap); flex: none;
+    min-height: calc(var(--head-h) + var(--safe-top)); padding: var(--safe-top) var(--head-px) 0;
+    background: var(--grain), var(--glass-chrome); backdrop-filter: var(--glass-filter);
+    border-bottom: var(--hairline) solid var(--line-2);
+  }
+  .mobile-top-bar .grow { flex: 1; }
+  .mobile-top-title { min-width: 0; font-size: var(--fs-lg); font-weight: var(--fw-semibold); color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .app > .side {
+    position: fixed; z-index: calc(var(--z-drawer) + 2); top: 0; bottom: 0; left: 0;
+    width: min(var(--side-mobile-w), 86vw); height: 100vh; height: 100dvh;
+    padding-bottom: var(--safe-bottom); padding-left: var(--safe-left);
+    background: var(--grain), var(--glass-sheet); backdrop-filter: var(--glass-filter-lg); box-shadow: var(--shadow-pop);
+    transform: translateX(-104%); visibility: hidden; pointer-events: none;
+    transition: transform var(--dur-moderate) var(--ease-out), visibility var(--dur-moderate) var(--ease-out);
+  }
+  .app.mobile-nav-open > .side { transform: translateX(0); visibility: visible; pointer-events: auto; }
+  .side-scrim {
+    display: block; position: fixed; z-index: calc(var(--z-drawer) + 1); inset: 0;
+    background: var(--scrim); animation: fade-in var(--dur-base) var(--ease-out);
+  }
+  .side-top { height: auto; min-height: calc(var(--head-h) + var(--safe-top)); padding-top: calc(var(--pane-gap) + var(--safe-top)); }
+  .side-top .side-brand { display: flex; align-items: center; gap: var(--space-2); min-width: 0; margin: 0 auto 0 var(--side-row-px); font-size: var(--fs-md); font-weight: var(--fw-semibold); color: var(--fg); }
+  .nav-item { min-height: var(--ctl-2xl); }
+  .app > .panel {
+    top: 0; right: 0; bottom: 0; width: min(var(--panel-w-max), 92vw);
+    padding-bottom: var(--safe-bottom); border-radius: var(--r-pane) 0 0 var(--r-pane);
+  }
+  .panel-head { height: auto; min-height: calc(var(--head-h) + var(--safe-top)); padding-top: var(--safe-top); }
+  .app .toasts { left: var(--float-inset); right: var(--float-inset); bottom: calc(var(--float-inset) + var(--safe-bottom)); }
 }
 
 /* 代理的 PowerShell（components/pwsh-hint.js）：一条 .notice（淡底 + 图标 + 字，不描边）——正在安装（转圈 + 进度）、装好了、

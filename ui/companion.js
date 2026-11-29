@@ -4,6 +4,7 @@ import { html, Icon, Button } from "./components/ui.js";
 import { BotAvatar, loadAvatarStudio, useAvatarStudio } from "./components/avatar.js";
 import { api } from "./lib/api.js";
 import { t, useLang, adoptServerLang } from "./lib/i18n.js";
+import { adoptServerTheme } from "./lib/theme.js";
 
 function CompanionApp() {
   useLang();
@@ -89,6 +90,7 @@ function CompanionApp() {
       api("/steward/companion").catch(() => null),
     ]);
     if (s?.lang) adoptServerLang(s.lang);
+    if (s?.theme) adoptServerTheme(s.theme, { explicit: !!s.themeExplicit });
     if (w) setWb(w);
     if (ap && Array.isArray(ap.approvals)) setApprovals(ap.approvals);
     if (comp?.lastSignal) onSignalRef.current?.(comp.lastSignal, true);

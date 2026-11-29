@@ -157,7 +157,7 @@ export default {
     },
     theme: {
       name: "主题",
-      sub: "浅色、深色，或跟随系统",
+      sub: "浅色、深色（跨设备同步），或跟随当前设备系统",
       keys: "主题 外观 深色 浅色 暗色 夜间 theme dark light",
     },
     textSize: {

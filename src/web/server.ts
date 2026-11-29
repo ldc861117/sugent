@@ -11,7 +11,7 @@ import type { PlatformError } from "../channels/messenger/transport.js";
 import { findAppRoot } from "../magpie/supervisor.js";
 import { logFilePath, logger, readLogTail, registerSecret } from "../log.js";
 import { diagnosticsReport, safeStatus, testAgent, testModel } from "../diagnostics.js";
-import { ZOOMS, normalizeLowBalance, saveConfigFile } from "../config.js";
+import { ZOOMS, normalizeAppearance, normalizeLowBalance, parseThemePref, saveConfigFile } from "../config.js";
 import { ApiError } from "../account/client.js";
 import { OAuthError } from "../account/oauth.js";
 import { normalizeLine } from "../modelflare.js";
@@ -1310,6 +1310,19 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           saveConfigFile(cfg.dataDir, (f) => (f.ui = { ...(f.ui ?? {}), lang: l }));
           setLangPref(cfg.ui.lang);
         }
+        if (b.theme !== undefined) {
+          const th = parseThemePref(b.theme);
+          if (!th) throw new HttpError(400, "invalid theme");
+          cfg.ui.theme = th;
+          cfg.ui.themeExplicit = true;
+          saveConfigFile(cfg.dataDir, (f) => (f.ui = { ...(f.ui ?? {}), theme: th }));
+        }
+        if (b.appearance !== undefined) {
+          if (!b.appearance || typeof b.appearance !== "object") throw new HttpError(400, "invalid appearance");
+          cfg.ui.appearance = normalizeAppearance(b.appearance, cfg.ui.appearance);
+          cfg.ui.appearanceExplicit = true;
+          saveConfigFile(cfg.dataDir, (f) => (f.ui = { ...(f.ui ?? {}), appearance: cfg.ui.appearance }));
+        }
         if (b.autostart !== undefined) {
           if (!app.desktop?.autostart().supported) throw new HttpError(400, t("web.noAutostart"));
           app.desktop.setAutostart(!!b.autostart);
@@ -1333,6 +1346,10 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         closeToTray: cfg.ui.closeToTray,
         zoom: cfg.ui.zoom,
         lang: cfg.ui.lang,
+        theme: cfg.ui.theme,
+        themeExplicit: cfg.ui.themeExplicit,
+        appearance: cfg.ui.appearance,
+        appearanceExplicit: cfg.ui.appearanceExplicit,
         autostart: app.desktop ? app.desktop.autostart() : { supported: false, on: false },
         desktop: !!app.desktop,
         listen: { host, port: boundPort, tokenRequired: !!token },

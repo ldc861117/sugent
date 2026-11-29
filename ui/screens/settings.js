@@ -2,7 +2,7 @@
 // 外观（主题、字体、动画、毛玻璃…）和对话习惯（发送键、通知）是本机界面偏好，存在浏览器里（lib/theme.js、lib/prefs.js）；
 // 其余设置走服务端 /settings。
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { html, Icon, Seg, Switch, Sheet, CopyButton, Skeleton, MenuButton } from "../components/ui.js";
+import { html, Icon, IconButton, Seg, Switch, Sheet, CopyButton, Skeleton, MenuButton } from "../components/ui.js";
 import { AccountButton } from "./sidebar.js";
 import { PickModel, shortModel } from "../components/model-picker.js";
 import { KeyForm } from "./onboarding.js";
@@ -140,11 +140,13 @@ function NoticesSheet({ onClose }) {
   <//>`;
 }
 
-export function SettingsSide({ tab, query, onQuery, onTab, onBack, username, account }) {
+export function SettingsSide({ tab, query, onQuery, onTab, onBack, username, account, drawerMode = false, drawerOpen = false, onCloseDrawer }) {
   const searching = !!query.trim();
-  return html`<aside class="side" aria-label=${t("settings.side.label")}>
+  return html`<aside id="sugent-side-drawer" class="side" role=${drawerMode ? "dialog" : undefined} aria-modal=${drawerMode && drawerOpen ? "true" : undefined} aria-label=${t("settings.side.label")}>
     <div class="side-top start">
       <button type="button" class="side-back" title=${t("settings.side.backTitle")} onClick=${onBack}><${Icon} name="arrowLeft" size="md" />${t("settings.side.back")}</button>
+      <span class="grow"></span>
+      ${onCloseDrawer && html`<${IconButton} class="side-close-btn" icon="close" iconSize="md" label=${t("app.closeNav")} onClick=${onCloseDrawer} />`}
     </div>
     <label class="side-search">
       <${Icon} name="search" size="sm" />
