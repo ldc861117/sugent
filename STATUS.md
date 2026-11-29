@@ -3,7 +3,7 @@ status_version: 1
 project: sugent
 review_state: pending_review
 updated_by: agent@local-mac
-updated_at: "2026-11-29T11:24:00+08:00"
+updated_at: "2026-11-29T11:27:00+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
@@ -23,7 +23,7 @@ confirmed_at: ""
 
 ## 下一步
 
-1. [我] 确认将 `feat/rolling-restart-shield-and-chat-outbox` 合入 `main` 并推送触发云端升级
+1. [AI] 跟进云端镜像自动滚动升级与网页重连盾/待发箱实际运行表现
 2. [我·2026-12-02] 养号满期当天拿备用手机扫一次二维码确认登录助理微信号（关联 P3.7）
 
 ## 卡点
