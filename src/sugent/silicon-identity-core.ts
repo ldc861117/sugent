@@ -6,8 +6,13 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { looksSecret } from "../agent/memory.js";
+import {
+  containsHighCoverageSecret,
+  evaluatePromotableTransition,
+} from "./policy-and-preflight-kernel.js";
 import { tokenizeForSearch, type StereoscopicAtlas } from "./stereoscopic-atlas.js";
+
+const looksSecret = containsHighCoverageSecret;
 
 export type SiliconSurfaceId =
   | "steward_hub"
@@ -39,6 +44,7 @@ export type EpistemicJudgmentEntry = {
   confidence: number;
   confirmations: number;
   contradictions: number;
+  distinctSessionKeys?: string[];
   evidenceNotes: string[];
   createdAt: string;
   updatedAt: string;
@@ -424,27 +430,51 @@ export class EpistemicDigestionLoop {
   private readonly stewardDir: string;
   private readonly journalPath: string;
   private readonly atlas?: StereoscopicAtlas;
+  private readonly atlasOnly: boolean;
   private readonly nowIso: () => string;
   private entries: EpistemicJudgmentEntry[] = [];
 
-  constructor(opts: { stewardDir: string; atlas?: StereoscopicAtlas; nowIso?: () => string }) {
+  constructor(opts: { stewardDir: string; atlas?: StereoscopicAtlas; atlasOnly?: boolean; nowIso?: () => string }) {
     this.stewardDir = opts.stewardDir;
     this.journalPath = path.join(opts.stewardDir, "mind-journal.json");
     this.atlas = opts.atlas;
+    this.atlasOnly = Boolean(opts.atlasOnly && opts.atlas);
     this.nowIso = opts.nowIso ?? (() => new Date().toISOString());
     this.load();
   }
 
+  private applyRawEntries(rawEntries: unknown): void {
+    if (Array.isArray(rawEntries)) {
+      this.entries = (rawEntries as EpistemicJudgmentEntry[]).filter(
+        (e) => e && typeof e.id === "string" && typeof e.topicKey === "string" && typeof e.hypothesis === "string",
+      );
+    }
+  }
+
   private load(): void {
-    if (!fs.existsSync(this.journalPath)) return;
+    if (this.atlasOnly && this.atlas) {
+      const kv = this.atlas.getKvRecord<{ entries?: EpistemicJudgmentEntry[] }>("mind_journal", "snapshot");
+      if (kv?.payload?.entries) {
+        this.applyRawEntries(kv.payload.entries);
+        return;
+      }
+    }
+    if (!fs.existsSync(this.journalPath)) {
+      if (this.atlas) {
+        const kv = this.atlas.getKvRecord<{ entries?: EpistemicJudgmentEntry[] }>("mind_journal", "snapshot");
+        if (kv?.payload?.entries) {
+          this.applyRawEntries(kv.payload.entries);
+        }
+      }
+      return;
+    }
     try {
       const raw = JSON.parse(fs.readFileSync(this.journalPath, "utf8")) as {
         entries?: EpistemicJudgmentEntry[];
       };
-      if (Array.isArray(raw.entries)) {
-        this.entries = raw.entries.filter(
-          (e) => e && typeof e.id === "string" && typeof e.topicKey === "string" && typeof e.hypothesis === "string",
-        );
+      this.applyRawEntries(raw.entries);
+      if (this.atlasOnly && this.atlas) {
+        this.persist();
       }
     } catch {
       this.entries = [];
@@ -457,15 +487,20 @@ export class EpistemicDigestionLoop {
   }
 
   private persist(): void {
-    fs.mkdirSync(this.stewardDir, { recursive: true, mode: 0o700 });
     const snapshot = this.getMindJournalSnapshot(Math.max(1000, this.entries.length));
-    const tmp = `${this.journalPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2) + "\n", { mode: 0o600 });
-    fs.renameSync(tmp, this.journalPath);
-    try {
-      fs.chmodSync(this.journalPath, 0o600);
-    } catch {
-      /* ignore */
+    if (this.atlas) {
+      this.atlas.upsertKvRecord("mind_journal", "snapshot", snapshot, snapshot.updatedAt, true);
+    }
+    if (!this.atlasOnly) {
+      fs.mkdirSync(this.stewardDir, { recursive: true, mode: 0o700 });
+      const tmp = `${this.journalPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2) + "\n", { mode: 0o600 });
+      fs.renameSync(tmp, this.journalPath);
+      try {
+        fs.chmodSync(this.journalPath, 0o600);
+      } catch {
+        /* ignore */
+      }
     }
   }
 
@@ -696,6 +731,7 @@ export class EpistemicDigestionLoop {
       rationale?: string;
       confidence?: number;
       replaceTopic?: boolean;
+      sessionKey?: string;
     },
     nowIso?: string,
   ): EpistemicJudgmentEntry {
@@ -733,6 +769,7 @@ export class EpistemicDigestionLoop {
       }
     }
 
+    const cleanSession = input.sessionKey?.trim();
     const next: EpistemicJudgmentEntry = {
       id,
       topicKey,
@@ -744,6 +781,7 @@ export class EpistemicDigestionLoop {
       confidence,
       confirmations: 1,
       contradictions: 0,
+      distinctSessionKeys: [cleanSession || `seed:${id}`],
       evidenceNotes: rationale ? [rationale] : [],
       createdAt: now,
       updatedAt: now,
@@ -764,6 +802,7 @@ export class EpistemicDigestionLoop {
             principalAcl: ["sugent_self", "owner:M"],
             confidence: next.confidence,
             sourceTrust: "llm_inferred",
+            decayPolicy: "belief_60d",
             reinforcements: 1,
           },
         ],
@@ -796,7 +835,13 @@ export class EpistemicDigestionLoop {
   }
 
   reconcileOutcome(
-    input: { idOrTopic: string; outcome: "confirmed" | "falsified"; evidenceNote?: string; ownerEndorsed?: boolean },
+    input: {
+      idOrTopic: string;
+      outcome: "confirmed" | "falsified";
+      evidenceNote?: string;
+      ownerEndorsed?: boolean;
+      sessionKey?: string;
+    },
     nowIso?: string,
   ): { entry: EpistemicJudgmentEntry; tombstoneLesson?: string } | null {
     const note = input.evidenceNote?.trim() ?? "";
@@ -811,9 +856,25 @@ export class EpistemicDigestionLoop {
     entry.updatedAt = now;
 
     if (input.outcome === "confirmed") {
-      entry.confirmations += 1;
-      entry.confidence = Math.min(0.95, Number((entry.confidence + 0.15).toFixed(2)));
-      const promoted = entry.confirmations >= 3 || input.ownerEndorsed === true;
+      const transition = evaluatePromotableTransition({
+        origin: "ai_inferred_hypothesis",
+        current: {
+          status: entry.status,
+          stratum: entry.stratum,
+          confidence: entry.confidence,
+          confirmations: entry.confirmations,
+          contradictions: entry.contradictions,
+          distinctSessionKeys: entry.distinctSessionKeys ?? [],
+        },
+        signal: input.ownerEndorsed === true ? "explicit_endorse" : "confirm",
+        sessionKey: input.sessionKey,
+      });
+      entry.confirmations = transition.confirmations;
+      entry.confidence = transition.confidence;
+      if (transition.distinctSessionKeys.length > 0) {
+        entry.distinctSessionKeys = transition.distinctSessionKeys;
+      }
+      const promoted = transition.status === "crystallized";
       if (promoted) {
         entry.status = "crystallized";
         entry.stratum = "crystallized_wisdom";
@@ -835,11 +896,8 @@ export class EpistemicDigestionLoop {
               ],
               principalAcl: ["sugent_self", "owner:M"],
               confidence: entry.confidence,
-              sourceTrust: promoted
-                ? input.ownerEndorsed
-                  ? "owner_confirmed"
-                  : "deterministic_gate"
-                : "llm_inferred",
+              sourceTrust: transition.sourceTrust,
+              decayPolicy: transition.decayPolicy,
               reinforcements: 1,
             },
           ],
@@ -850,8 +908,21 @@ export class EpistemicDigestionLoop {
       return { entry: { ...entry, evidenceNotes: [...entry.evidenceNotes] } };
     }
 
-    entry.contradictions += 1;
-    entry.confidence = 0.2;
+    const falsifiedState = evaluatePromotableTransition({
+      origin: "ai_inferred_hypothesis",
+      current: {
+        status: entry.status,
+        stratum: entry.stratum,
+        confidence: entry.confidence,
+        confirmations: entry.confirmations,
+        contradictions: entry.contradictions,
+        distinctSessionKeys: entry.distinctSessionKeys ?? [],
+      },
+      signal: "falsify",
+      sessionKey: input.sessionKey,
+    });
+    entry.contradictions = falsifiedState.contradictions;
+    entry.confidence = falsifiedState.confidence;
     entry.status = "falsified";
     const tombstoneId = `self:tombstone:${entry.id}`;
     const noteSuffix = note ? `（证伪依据：${note}）` : "";
@@ -873,6 +944,7 @@ export class EpistemicDigestionLoop {
               principalAcl: ["sugent_self", "owner:M"],
               confidence: 0.9,
               sourceTrust: input.ownerEndorsed ? "owner_confirmed" : "deterministic_gate",
+              decayPolicy: "never",
               reinforcements: 1,
             },
           ],
@@ -886,7 +958,7 @@ export class EpistemicDigestionLoop {
   }
 
   digestUserFeedbackTurn(
-    input: { userText: string; surface: SiliconSurfaceId },
+    input: { userText: string; surface: SiliconSurfaceId; sessionKey?: string },
     nowIso?: string,
   ): { entry: EpistemicJudgmentEntry; outcome: "confirmed" | "falsified"; tombstoneLesson?: string } | null {
     const clean = input.userText.trim();
@@ -909,25 +981,34 @@ export class EpistemicDigestionLoop {
       }
     }
 
-    let target = bestTarget;
-    if (!target) {
-      for (let i = candidates.length - 1; i >= 0; i--) {
-        if (candidates[i]!.surface === input.surface) {
-          target = candidates[i]!;
-          break;
+    if (!bestTarget || bestScore <= 0) {
+      const explicitAnaphora = /(?:刚才|上次|之前|那条|你的|那个)(?:判断|建议|方案|思路|结论)/.test(clean);
+      if (explicitAnaphora) {
+        const nowMs = Date.parse(nowIso ?? this.nowIso());
+        const recentSameSurface = [...candidates]
+          .reverse()
+          .find((c) => {
+            if (c.surface !== input.surface) return false;
+            const cMs = Date.parse(c.updatedAt);
+            return !Number.isFinite(nowMs) || !Number.isFinite(cMs) || Math.abs(nowMs - cMs) <= 86_400_000 * 2;
+          });
+        if (recentSameSurface) {
+          bestTarget = recentSameSurface;
         }
       }
-      if (!target) {
-        target = candidates[candidates.length - 1]!;
+      if (!bestTarget) {
+        return null;
       }
     }
 
+    // P9.1c: 私聊隐式正向反馈严禁顺杆爬 1 次秒转正，统一走 Promotable 跨会话 >= 3 次印证（证伪则立即立碑）
     const res = this.reconcileOutcome(
       {
-        idOrTopic: target.id,
+        idOrTopic: bestTarget.id,
         outcome,
         evidenceNote: `${input.surface} 用户反馈: ${clean.slice(0, 80)}`,
-        ownerEndorsed: outcome === "falsified" || input.surface === "im_owner" || input.surface === "steward_hub",
+        ownerEndorsed: outcome === "falsified",
+        sessionKey: input.sessionKey,
       },
       nowIso,
     );
@@ -939,6 +1020,7 @@ export class EpistemicDigestionLoop {
       userText: string;
       assistantReply?: string;
       surface: SiliconSurfaceId;
+      sessionKey?: string;
       assessorCompleteFn?: (system: string, user: string) => Promise<string>;
       minAssessorConfidence?: number;
     },
@@ -951,7 +1033,10 @@ export class EpistemicDigestionLoop {
       tombstoneLesson?: string;
     }>;
   }> {
-    const tier0 = this.digestUserFeedbackTurn({ userText: input.userText, surface: input.surface }, nowIso);
+    const tier0 = this.digestUserFeedbackTurn(
+      { userText: input.userText, surface: input.surface, sessionKey: input.sessionKey },
+      nowIso,
+    );
     if (tier0) {
       return {
         reconciled: [
@@ -1031,8 +1116,8 @@ export class EpistemicDigestionLoop {
           idOrTopic: cand.id,
           outcome: match.outcome,
           evidenceNote: note || `${input.surface} assessor 隐式反馈 (${match.confidence.toFixed(2)})`,
-          ownerEndorsed:
-            match.outcome === "falsified" || input.surface === "im_owner" || input.surface === "steward_hub",
+          ownerEndorsed: match.outcome === "falsified",
+          sessionKey: input.sessionKey,
         },
         nowIso,
       );

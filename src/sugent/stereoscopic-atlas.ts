@@ -97,6 +97,46 @@ export interface PendingGateStorePort {
   deletePendingGate(gateId: string): boolean;
 }
 
+export interface AtlasKvRecord<TPayload = unknown> {
+  namespace: string;
+  key: string;
+  payload: TPayload;
+  updatedAt: string;
+  lamportClock: number;
+}
+
+export interface AtlasKvStorePort {
+  readonly dbFilePath?: string;
+  getKvRecord<TPayload = unknown>(namespace: string, key: string): AtlasKvRecord<TPayload> | undefined;
+  upsertKvRecord(
+    namespace: string,
+    key: string,
+    payload: unknown,
+    nowIso?: string,
+    recordChangelog?: boolean,
+  ): AtlasKvRecord;
+  listKvRecords<TPayload = unknown>(namespace: string): AtlasKvRecord<TPayload>[];
+  deleteKvRecord(namespace: string, key: string): boolean;
+}
+
+export interface AtlasSyncChangelogEntry {
+  seq: number;
+  entityKind: "atlas_node" | "atlas_edge" | "kv_record";
+  entityId: string;
+  plane: string;
+  op: "upsert" | "supersede" | "archive" | "delete";
+  payload: unknown;
+  lamportClock: number;
+  updatedAt: string;
+}
+
+export interface LegacyJsonMigrationSummary {
+  migratedFiles: Array<{ sourcePath: string; backupPath: string; namespace: string; key: string }>;
+  skippedMissingCount: number;
+  alreadyMigratedCount: number;
+  importedLegacyKgNodes: number;
+}
+
 export class AtlasError extends Error {
   constructor(
     readonly code: AtlasErrorCode,
@@ -405,7 +445,7 @@ export const SYNONYM_CLUSTERS: readonly (readonly string[])[] = [
   ["部署", "上线", "发布", "热更新", "热更", "热重启", "滚动升级", "deploy", "release", "rollout", "hot-reload"],
   ["门禁", "自检", "校验", "回归检查", "gate", "verify", "typecheck"],
   ["沙盒", "工作树", "隔离环境", "worktree", "sandbox"],
-  ["金库", "跨链金库", "双链金库", "vault", "airtoken"],
+  ["金库", "跨链金库", "双链金库", "资金库", "vault", "treasury"],
   ["边车", "无头守护", "辅助容器", "sidecar", "envoy"],
   ["周报", "周度同步", "进展汇总", "weekly", "weekly-sync"],
   // Personal / Duo / Epistemic
@@ -414,6 +454,14 @@ export const SYNONYM_CLUSTERS: readonly (readonly string[])[] = [
   ["墓碑", "避坑", "踩坑", "翻车", "教训", "证伪", "tombstone", "postmortem"],
   ["沟通", "交流", "汇报", "对谈", "话术", "先给结论", "communication"],
 ];
+
+let dynamicSynonymProvider: (() => readonly (readonly string[])[]) | undefined;
+
+export function registerDynamicSynonymProvider(
+  provider: (() => readonly (readonly string[])[]) | undefined,
+): void {
+  dynamicSynonymProvider = provider;
+}
 
 const ASCII_ONLY_RE = /^[a-z0-9_.:/-]+$/;
 
@@ -447,8 +495,10 @@ export function expandSearchSynonyms(tokens: readonly string[], rawText?: string
   }
   const tokenSet = new Set<string>(out);
   const rawNorm = rawText ? normalizeCompoundShorthands(rawText) : "";
+  const extraClusters = dynamicSynonymProvider ? dynamicSynonymProvider() : [];
+  const allClusters = extraClusters.length > 0 ? [...SYNONYM_CLUSTERS, ...extraClusters] : SYNONYM_CLUSTERS;
 
-  for (const cluster of SYNONYM_CLUSTERS) {
+  for (const cluster of allClusters) {
     let matched = false;
     for (const syn of cluster) {
       const synLower = syn.toLowerCase();
@@ -704,7 +754,7 @@ function defaultConfidence(stratum: EpistemicStratum): number {
   return 0.6;
 }
 
-export class StereoscopicAtlas implements PendingGateStorePort {
+export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort {
   readonly rootDir: string;
   readonly isMemory: boolean;
   readonly fts5Enabled: boolean;
@@ -719,11 +769,16 @@ export class StereoscopicAtlas implements PendingGateStorePort {
     { dim: number; vector: Float32Array; modelId: string; updatedAt: string }
   >();
   private persistedEmbeddingCount = 0;
+  private localLamportClock = 0;
   private snapshotDirty = false;
   private snapshotWriteCount = 0;
   private nodes = new Map<string, AtlasNode>();
   private edges = new Map<string, AtlasEdge>();
   private closed = false;
+
+  get dbFilePath(): string {
+    return this.dbPath;
+  }
 
   constructor(
     rootDirOrMemory: string,
@@ -826,6 +881,25 @@ export class StereoscopicAtlas implements PendingGateStorePort {
         updated_at_ms INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_steward_pending_gates_kind ON steward_pending_gates(gate_kind);
+      CREATE TABLE IF NOT EXISTS atlas_kv_store (
+        namespace TEXT NOT NULL,
+        record_key TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        lamport_clock INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (namespace, record_key)
+      );
+      CREATE TABLE IF NOT EXISTS atlas_sync_changelog (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        entity_kind TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        plane TEXT NOT NULL,
+        op TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        lamport_clock INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_atlas_sync_changelog_entity ON atlas_sync_changelog(entity_kind, entity_id);
     `);
     this.ensureColumnExists("atlas_nodes", "pack_id", "TEXT NOT NULL DEFAULT 'core'");
     this.ensureColumnExists("atlas_nodes", "properties_json", "TEXT NOT NULL DEFAULT '{}'");
@@ -833,6 +907,10 @@ export class StereoscopicAtlas implements PendingGateStorePort {
     this.ensureColumnExists("atlas_edges", "pack_id", "TEXT NOT NULL DEFAULT 'core'");
     this.ensureColumnExists("atlas_edges", "properties_json", "TEXT NOT NULL DEFAULT '{}'");
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_atlas_nodes_pack_kind ON atlas_nodes(pack_id, kind);`);
+    const maxClockRow = this.db
+      .prepare("SELECT COALESCE(MAX(lamport_clock), 0) AS max_clock FROM atlas_sync_changelog")
+      .get() as { max_clock?: number } | undefined;
+    this.localLamportClock = Number(maxClockRow?.max_clock ?? 0);
     try {
       this.db.exec(
         `CREATE VIRTUAL TABLE IF NOT EXISTS atlas_fts USING fts5(node_id UNINDEXED, search_text, tokenize='unicode61');`,
@@ -1096,6 +1174,14 @@ export class StereoscopicAtlas implements PendingGateStorePort {
         node.supersededBy ?? null,
         node.archivedAt ?? null,
       );
+    this.appendSyncChangelogInternal(
+      "atlas_node",
+      node.id,
+      node.plane,
+      node.supersededAt ? "supersede" : node.archivedAt ? "archive" : "upsert",
+      node,
+      node.updatedAt,
+    );
   }
 
   private persistEdge(edge: AtlasEdge): void {
@@ -1132,6 +1218,41 @@ export class StereoscopicAtlas implements PendingGateStorePort {
         edge.validFrom,
         edge.updatedAt,
         edge.supersededAt ?? null,
+      );
+    this.appendSyncChangelogInternal(
+      "atlas_edge",
+      edge.id,
+      edge.plane,
+      edge.supersededAt ? "supersede" : "upsert",
+      edge,
+      edge.updatedAt,
+    );
+  }
+
+  private appendSyncChangelogInternal(
+    entityKind: AtlasSyncChangelogEntry["entityKind"],
+    entityId: string,
+    plane: string,
+    op: AtlasSyncChangelogEntry["op"],
+    payload: unknown,
+    updatedAt: string,
+    explicitClock?: number,
+  ): void {
+    this.localLamportClock = Math.max(this.localLamportClock + 1, explicitClock ?? 0);
+    this.db
+      .prepare(
+        `INSERT INTO atlas_sync_changelog (
+          entity_kind, entity_id, plane, op, payload_json, lamport_clock, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        entityKind,
+        entityId,
+        plane,
+        op,
+        JSON.stringify(payload),
+        this.localLamportClock,
+        updatedAt,
       );
   }
 
@@ -2694,5 +2815,501 @@ export class StereoscopicAtlas implements PendingGateStorePort {
       byPlane,
       byStratum,
     };
+  }
+
+  getKvRecord<TPayload = unknown>(namespace: string, key: string): AtlasKvRecord<TPayload> | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT namespace, record_key, payload_json, updated_at, lamport_clock FROM atlas_kv_store WHERE namespace = ? AND record_key = ?",
+      )
+      .get(namespace, key) as
+      | { namespace: string; record_key: string; payload_json: string; updated_at: string; lamport_clock: number }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      namespace: row.namespace,
+      key: row.record_key,
+      payload: JSON.parse(row.payload_json) as TPayload,
+      updatedAt: row.updated_at,
+      lamportClock: Number(row.lamport_clock),
+    };
+  }
+
+  upsertKvRecord(
+    namespace: string,
+    key: string,
+    payload: unknown,
+    nowIso = new Date().toISOString(),
+    recordChangelog = false,
+  ): AtlasKvRecord {
+    const prev = this.getKvRecord(namespace, key);
+    const nextClock = Math.max(this.localLamportClock + 1, (prev?.lamportClock ?? 0) + 1);
+    this.localLamportClock = nextClock;
+    this.db
+      .prepare(
+        `INSERT INTO atlas_kv_store (namespace, record_key, payload_json, updated_at, lamport_clock)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(namespace, record_key) DO UPDATE SET
+           payload_json = excluded.payload_json,
+           updated_at = excluded.updated_at,
+           lamport_clock = excluded.lamport_clock`,
+      )
+      .run(namespace, key, JSON.stringify(payload), nowIso, nextClock);
+
+    if (recordChangelog) {
+      this.appendSyncChangelogInternal(
+        "kv_record",
+        `${namespace}:${key}`,
+        namespace === "mind_journal" ? "self_core" : "owner_life",
+        "upsert",
+        payload,
+        nowIso,
+        nextClock,
+      );
+    }
+    return {
+      namespace,
+      key,
+      payload,
+      updatedAt: nowIso,
+      lamportClock: nextClock,
+    };
+  }
+
+  listKvRecords<TPayload = unknown>(namespace: string): AtlasKvRecord<TPayload>[] {
+    const rows = this.db
+      .prepare(
+        "SELECT namespace, record_key, payload_json, updated_at, lamport_clock FROM atlas_kv_store WHERE namespace = ? ORDER BY record_key ASC",
+      )
+      .all(namespace) as Array<{
+      namespace: string;
+      record_key: string;
+      payload_json: string;
+      updated_at: string;
+      lamport_clock: number;
+    }>;
+    return rows.map((row) => ({
+      namespace: row.namespace,
+      key: row.record_key,
+      payload: JSON.parse(row.payload_json) as TPayload,
+      updatedAt: row.updated_at,
+      lamportClock: Number(row.lamport_clock),
+    }));
+  }
+
+  deleteKvRecord(namespace: string, key: string): boolean {
+    const res = this.db
+      .prepare("DELETE FROM atlas_kv_store WHERE namespace = ? AND record_key = ?")
+      .run(namespace, key);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  getLatestSyncSeq(): number {
+    const row = this.db
+      .prepare("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM atlas_sync_changelog")
+      .get() as { max_seq?: number } | undefined;
+    return Number(row?.max_seq ?? 0);
+  }
+
+  listSyncChangelogSince(sinceSeq = 0, limit = 500): AtlasSyncChangelogEntry[] {
+    const safeLimit = Math.max(1, Math.min(5_000, Math.trunc(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT seq, entity_kind, entity_id, plane, op, payload_json, lamport_clock, updated_at
+         FROM atlas_sync_changelog
+         WHERE seq > ?
+         ORDER BY seq ASC
+         LIMIT ?`,
+      )
+      .all(Math.max(0, Math.trunc(sinceSeq)), safeLimit) as Array<{
+      seq: number;
+      entity_kind: AtlasSyncChangelogEntry["entityKind"];
+      entity_id: string;
+      plane: string;
+      op: AtlasSyncChangelogEntry["op"];
+      payload_json: string;
+      lamport_clock: number;
+      updated_at: string;
+    }>;
+    return rows.map((r) => ({
+      seq: Number(r.seq),
+      entityKind: r.entity_kind,
+      entityId: r.entity_id,
+      plane: r.plane,
+      op: r.op,
+      payload: JSON.parse(r.payload_json),
+      lamportClock: Number(r.lamport_clock),
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  applySyncChangelogDelta(
+    entries: readonly Omit<AtlasSyncChangelogEntry, "seq">[],
+    nowIso = new Date().toISOString(),
+  ): { appliedNodes: number; appliedEdges: number; appliedKv: number } {
+    let appliedNodes = 0;
+    let appliedEdges = 0;
+    let appliedKv = 0;
+    this.db.exec("BEGIN");
+    try {
+      for (const entry of entries) {
+        this.localLamportClock = Math.max(this.localLamportClock, entry.lamportClock ?? 0);
+        if (entry.entityKind === "atlas_node" && entry.payload && typeof entry.payload === "object") {
+          const incoming = entry.payload as AtlasNode;
+          const existing = this.nodes.get(incoming.id);
+          if (existing) {
+            const loserAcl = new Set<string>(existing.principalAcl);
+            const meetAcl = (incoming.principalAcl ?? []).filter((p) => loserAcl.has(p));
+            const safeAcl: PrincipalId[] =
+              incoming.principalAcl?.length && existing.principalAcl?.length
+                ? meetAcl.length > 0
+                  ? Array.from(new Set(meetAcl))
+                  : ["owner:M"]
+                : incoming.principalAcl?.length
+                  ? incoming.principalAcl
+                  : existing.principalAcl;
+            const isGuard =
+              incoming.id.startsWith("guard:") ||
+              incoming.kind === "guardrail" ||
+              incoming.kind === "tombstone" ||
+              existing.kind === "guardrail" ||
+              existing.kind === "tombstone";
+            if (existing.updatedAt > incoming.updatedAt && !incoming.supersededAt && !incoming.archivedAt) {
+              existing.principalAcl = safeAcl;
+              if (isGuard) existing.stratum = "crystallized_wisdom";
+              this.persistNode(existing);
+              appliedNodes++;
+              continue;
+            }
+            const mergedNode: AtlasNode = {
+              ...incoming,
+              stratum: isGuard ? "crystallized_wisdom" : incoming.stratum,
+              principalAcl: safeAcl,
+              reinforcements: Math.max(existing.reinforcements, incoming.reinforcements ?? 1),
+              tags: Array.from(new Set([...(existing.tags ?? []), ...(incoming.tags ?? [])])),
+              ...(existing.supersededAt || incoming.supersededAt
+                ? {
+                    supersededAt:
+                      existing.supersededAt && incoming.supersededAt
+                        ? existing.supersededAt <= incoming.supersededAt
+                          ? existing.supersededAt
+                          : incoming.supersededAt
+                        : (existing.supersededAt ?? incoming.supersededAt),
+                  }
+                : {}),
+              ...(existing.archivedAt || incoming.archivedAt
+                ? { archivedAt: existing.archivedAt ?? incoming.archivedAt }
+                : {}),
+            };
+            this.nodes.set(mergedNode.id, mergedNode);
+            this.persistNode(mergedNode);
+            this.syncSearchIndex(mergedNode);
+          } else {
+            const isGuard =
+              incoming.id.startsWith("guard:") ||
+              incoming.kind === "guardrail" ||
+              incoming.kind === "tombstone";
+            const cleanNode: AtlasNode = {
+              ...incoming,
+              stratum: isGuard ? "crystallized_wisdom" : incoming.stratum,
+              updatedAt: incoming.updatedAt || nowIso,
+            };
+            this.nodes.set(cleanNode.id, cleanNode);
+            this.persistNode(cleanNode);
+            this.syncSearchIndex(cleanNode);
+          }
+          appliedNodes++;
+        } else if (entry.entityKind === "atlas_edge" && entry.payload && typeof entry.payload === "object") {
+          const incoming = entry.payload as AtlasEdge;
+          const existing = this.edges.get(incoming.id);
+          const mergedEdge: AtlasEdge = existing
+            ? {
+                ...(incoming.updatedAt >= existing.updatedAt ? incoming : existing),
+                weight: Math.max(existing.weight, incoming.weight ?? 1),
+                ...(existing.supersededAt || incoming.supersededAt
+                  ? { supersededAt: existing.supersededAt ?? incoming.supersededAt }
+                  : {}),
+              }
+            : { ...incoming, updatedAt: incoming.updatedAt || nowIso };
+          this.edges.set(mergedEdge.id, mergedEdge);
+          this.persistEdge(mergedEdge);
+          appliedEdges++;
+        } else if (entry.entityKind === "kv_record") {
+          const sepIdx = entry.entityId.indexOf(":");
+          if (sepIdx > 0) {
+            const ns = entry.entityId.slice(0, sepIdx);
+            const k = entry.entityId.slice(sepIdx + 1);
+            const cur = this.getKvRecord(ns, k);
+            if (!cur || entry.lamportClock >= cur.lamportClock) {
+              this.upsertKvRecord(ns, k, entry.payload, entry.updatedAt || nowIso, false);
+              appliedKv++;
+            }
+          }
+        }
+      }
+      this.snapshotDirty = true;
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return { appliedNodes, appliedEdges, appliedKv };
+  }
+
+  /**
+   * Wave P9.1a: 单事务幂等迁移器（10 -> 4 存储合一）：
+   * 将存量活跃 JSON 主存（`ledger.json`、`mind-journal.json`、`duo-vault.json`、`gardener-sandbox.json`、
+   * `self-evolution-sim.json`、`group-scribe-state.json`）在单个 SQLite 事务内无损合入 `atlas.db`，
+   * 提交成功后将原文件原子重命名为 `*.migrated.bak`（`0o400` 只读保留 14 天备查）。
+   */
+  migrateLegacyJsonStoresToAtlas(params: {
+    dataDir: string;
+    stewardDir?: string;
+    legacyKnowledgeGraph?: SugentKnowledgeGraph;
+    nowIso?: string;
+    retentionDays?: number;
+  }): LegacyJsonMigrationSummary {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const nowMs = Number.isFinite(Date.parse(nowIso)) ? Date.parse(nowIso) : Date.now();
+    const retentionMs = Math.max(1, params.retentionDays ?? 14) * 86_400_000;
+    const baseDataDir = path.resolve(params.dataDir);
+    const stewardDir = params.stewardDir ? path.resolve(params.stewardDir) : path.join(baseDataDir, "sugent-stewardship");
+
+    const fileSpecs: Array<{ filePath: string; namespace: string; key: string; companionPaths?: string[] }> = [
+      {
+        filePath: path.join(stewardDir, "ledger.json"),
+        namespace: "stewardship_ledger",
+        key: "snapshot",
+        companionPaths: [path.join(stewardDir, "ledger-journal.jsonl")],
+      },
+      {
+        filePath: path.join(stewardDir, "mind-journal.json"),
+        namespace: "mind_journal",
+        key: "snapshot",
+      },
+      {
+        filePath: path.join(stewardDir, "gardener-sandbox.json"),
+        namespace: "gardener_state",
+        key: "default",
+      },
+      {
+        filePath: path.join(baseDataDir, "self-evolution-sim.json"),
+        namespace: "sim_store",
+        key: "default",
+      },
+      {
+        filePath: path.join(stewardDir, "group-scribe-state.json"),
+        namespace: "group_scribe",
+        key: "default",
+      },
+    ];
+
+    const duoSpacesRoots = Array.from(
+      new Set([path.join(baseDataDir, "duo-spaces"), path.join(stewardDir, "duo-spaces")]),
+    );
+    const duoKgPayloads: Array<{ spaceId: string; parsed: { nodes?: Array<Record<string, unknown>>; edges?: Array<Record<string, unknown>> } }> = [];
+    for (const duoSpacesRoot of duoSpacesRoots) {
+      if (!fs.existsSync(duoSpacesRoot)) continue;
+      try {
+        for (const entry of fs.readdirSync(duoSpacesRoot, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          const spaceId = entry.name;
+          const spacePath = path.join(duoSpacesRoot, spaceId);
+          const kgJsonPath = path.join(spacePath, "duo-kg", "knowledge-graph.json");
+          const altKgJsonPath = path.join(spacePath, "duo-kg", "graph.json");
+          for (const candidateKg of [kgJsonPath, altKgJsonPath]) {
+            if (fs.existsSync(candidateKg)) {
+              try {
+                const parsedKg = JSON.parse(fs.readFileSync(candidateKg, "utf8")) as {
+                  nodes?: Array<Record<string, unknown>>;
+                  edges?: Array<Record<string, unknown>>;
+                };
+                duoKgPayloads.push({ spaceId, parsed: parsedKg });
+              } catch {
+                /* ignore malformed duo kg */
+              }
+            }
+          }
+          fileSpecs.push({
+            filePath: path.join(spacePath, "duo-vault.json"),
+            namespace: "duo_vault",
+            key: spaceId,
+            companionPaths: [
+              kgJsonPath,
+              altKgJsonPath,
+              path.join(spacePath, "duo-kg", "kg-journal.jsonl"),
+            ],
+          });
+        }
+      } catch {
+        /* ignore unreadable duo-spaces dir */
+      }
+    }
+
+    const stagedImports: Array<{
+      spec: (typeof fileSpecs)[number];
+      parsed: unknown;
+    }> = [];
+    let skippedMissingCount = 0;
+    let alreadyMigratedCount = 0;
+
+    for (const spec of fileSpecs) {
+      if (!fs.existsSync(spec.filePath)) {
+        if (fs.existsSync(`${spec.filePath}.migrated.bak`)) {
+          alreadyMigratedCount++;
+        } else {
+          skippedMissingCount++;
+        }
+        continue;
+      }
+      const raw = fs.readFileSync(spec.filePath, "utf8").trim();
+      if (!raw) {
+        skippedMissingCount++;
+        continue;
+      }
+      const parsed = JSON.parse(raw) as unknown;
+      stagedImports.push({ spec, parsed });
+    }
+
+    let importedLegacyKgNodes = 0;
+    const kgOnceFlag = this.getKvRecord<{ importedAt: string }>("migration_ledger", "legacy_kg_v1");
+    if (!kgOnceFlag && params.legacyKnowledgeGraph && params.legacyKnowledgeGraph.allNodes().length > 0) {
+      const imp = this.importFromLegacyKnowledgeGraph(params.legacyKnowledgeGraph, nowIso);
+      importedLegacyKgNodes = imp.importedNodes;
+      this.upsertKvRecord("migration_ledger", "legacy_kg_v1", { importedAt: nowIso }, nowIso, false);
+    }
+
+    if (stagedImports.length === 0 && duoKgPayloads.length === 0) {
+      return {
+        migratedFiles: [],
+        skippedMissingCount,
+        alreadyMigratedCount,
+        importedLegacyKgNodes,
+      };
+    }
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const item of stagedImports) {
+        const existingKv = this.getKvRecord(item.spec.namespace, item.spec.key);
+        if (!existingKv) {
+          this.upsertKvRecord(
+            item.spec.namespace,
+            item.spec.key,
+            item.parsed,
+            nowIso,
+            item.spec.namespace === "stewardship_ledger" || item.spec.namespace === "mind_journal",
+          );
+        }
+        this.upsertKvRecord(
+          "migration_ledger",
+          `${item.spec.namespace}:${item.spec.key}`,
+          {
+            sourcePath: item.spec.filePath,
+            backupPath: `${item.spec.filePath}.migrated.bak`,
+            migratedAtIso: nowIso,
+            migratedAtMs: nowMs,
+            retainUntilMs: nowMs + retentionMs,
+          },
+          nowIso,
+          false,
+        );
+      }
+      for (const dkg of duoKgPayloads) {
+        const plane: GraphPlaneId = `relational:duo:${dkg.spaceId}`;
+        for (const rawNode of dkg.parsed.nodes ?? []) {
+          const nid = String(rawNode.id ?? "").trim();
+          const name = String(rawNode.name ?? "").trim();
+          const summary = String(rawNode.summary ?? "").trim();
+          if (!nid || !name || this.nodes.has(nid) || looksSecret(`${name}\n${summary}`)) continue;
+          const merged: AtlasNode = {
+            id: nid,
+            plane,
+            stratum: Number(rawNode.reinforcements ?? 1) >= 3 ? "crystallized_wisdom" : "verified_fact",
+            kind: (typeof rawNode.kind === "string" ? rawNode.kind : "concept") as AtlasNode["kind"],
+            name,
+            summary,
+            tags: Array.isArray(rawNode.tags) ? rawNode.tags.map(String) : ["duo"],
+            principalAcl: ["owner:M", "partner:W"],
+            reinforcements: Math.max(1, Number(rawNode.reinforcements ?? 1)),
+            confidence: 0.88,
+            sourceTrust: "mutual_endorsed",
+            decayPolicy: "never",
+            updatedAt: typeof rawNode.updatedAt === "string" ? rawNode.updatedAt : nowIso,
+          };
+          this.nodes.set(merged.id, merged);
+          this.persistNode(merged);
+          this.syncSearchIndex(merged);
+          importedLegacyKgNodes++;
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+
+    const migratedFiles: LegacyJsonMigrationSummary["migratedFiles"] = [];
+    for (const item of stagedImports) {
+      const bakPath = `${item.spec.filePath}.migrated.bak`;
+      try {
+        if (fs.existsSync(bakPath)) {
+          fs.chmodSync(bakPath, 0o600);
+        }
+        fs.renameSync(item.spec.filePath, bakPath);
+        try {
+          fs.chmodSync(bakPath, 0o400);
+        } catch {
+          /* ignore non-posix fs */
+        }
+        for (const comp of item.spec.companionPaths ?? []) {
+          if (fs.existsSync(comp)) {
+            const compBak = `${comp}.migrated.bak`;
+            if (fs.existsSync(compBak)) fs.chmodSync(compBak, 0o600);
+            fs.renameSync(comp, compBak);
+            try {
+              fs.chmodSync(compBak, 0o400);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+        migratedFiles.push({
+          sourcePath: item.spec.filePath,
+          backupPath: bakPath,
+          namespace: item.spec.namespace,
+          key: item.spec.key,
+        });
+      } catch {
+        /* if file was concurrently moved, SQLite already holds authoritative state */
+      }
+    }
+
+    return {
+      migratedFiles,
+      skippedMissingCount,
+      alreadyMigratedCount,
+      importedLegacyKgNodes,
+    };
+  }
+
+  pruneExpiredMigrationBackups(nowMs = Date.now()): string[] {
+    const purged: string[] = [];
+    for (const rec of this.listKvRecords<{ backupPath?: string; retainUntilMs?: number }>("migration_ledger")) {
+      const bak = rec.payload?.backupPath;
+      const retainUntil = rec.payload?.retainUntilMs;
+      if (!bak || typeof retainUntil !== "number" || nowMs < retainUntil) continue;
+      if (fs.existsSync(bak)) {
+        try {
+          fs.chmodSync(bak, 0o600);
+          fs.rmSync(bak, { force: true });
+          purged.push(bak);
+        } catch {
+          /* ignore */
+        }
+      }
+      this.deleteKvRecord("migration_ledger", rec.key);
+    }
+    return purged;
   }
 }

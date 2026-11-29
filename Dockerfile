@@ -46,6 +46,7 @@ RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY --from=build /app/dist ./dist
 COPY ui ./ui
 COPY assets ./assets
+COPY config/packs ./config/packs
 COPY --from=magpie /out/magpie ./bin/magpie
 COPY --from=dsh /app/dsh-runtime/node_modules ./dsh-runtime/node_modules
 COPY dsh-runtime/package.json ./dsh-runtime/

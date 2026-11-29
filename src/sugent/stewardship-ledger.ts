@@ -10,6 +10,8 @@ import { looksSecret } from "../agent/memory.js";
 import { shouldSuggestRulePromotion } from "./kernel.js";
 import type { KGDelta, SugentKnowledgeGraph } from "./knowledge-graph.js";
 import type { BotBudgetStatus, LocalBudgetLedger } from "./local-budget.js";
+import { containsHighCoverageSecret, tokenizeSharedBilingual } from "./policy-and-preflight-kernel.js";
+import type { AtlasEdgeInput, AtlasNodeInput, StereoscopicAtlas } from "./stereoscopic-atlas.js";
 
 export const MAX_ACTIVE_GOALS = 3;
 export const TRUST_PROMOTE_THRESHOLD = 3;
@@ -118,6 +120,8 @@ export interface LedgerQueryResult {
 export interface StewardshipLedgerOptions {
   dataDir: string;
   knowledgeGraph?: SugentKnowledgeGraph;
+  atlas?: StereoscopicAtlas;
+  atlasOnly?: boolean;
   budgetLedger?: LocalBudgetLedger;
   defaultBotId?: string;
 }
@@ -160,6 +164,7 @@ export interface AddGuardrailInput {
   statement: string;
   enforcement?: ValueGuardrail["enforcement"];
   evidenceSource?: string;
+  extraTags?: readonly string[];
 }
 
 export interface UpsertCommitmentInput {
@@ -248,24 +253,7 @@ function allowedPartitions(domain: CallerAccessDomain): Set<ContextPartition> {
 }
 
 function extractSearchTerms(query: string): string[] {
-  const rawLower = query.toLowerCase().trim();
-  if (!rawLower) return [];
-  const terms = new Set<string>();
-  const tokens = rawLower.split(/[\s,.;:!?，。；：！？、()（）【】\[\]"'“”‘’]+/).filter(Boolean);
-  for (const tok of tokens) {
-    for (const m of tok.match(/[a-z0-9_-]{2,}/g) ?? []) terms.add(m);
-    const cjkClean = tok.replace(
-      /(请问|帮我查一下|帮我查|查一下|找一下|看一下|一下|什么情况|是什么|怎么|情况|目前|现在|关于|能不能|可以|帮我|的|了|吗|呢|啊|吧)/g,
-      " ",
-    );
-    for (const seg of cjkClean.split(/\s+/).filter(Boolean)) {
-      const chars = Array.from(seg).filter((ch) => /\p{Script=Han}/u.test(ch));
-      if (chars.length === 1) terms.add(chars[0]!);
-      for (let i = 0; i + 1 < chars.length; i++) terms.add(chars[i]! + chars[i + 1]!);
-    }
-    if (terms.size === 0 && tok) terms.add(tok);
-  }
-  return Array.from(terms);
+  return tokenizeSharedBilingual(query, { stripConversationalStopwords: true });
 }
 
 function scoreAndFilter<T>(items: T[], terms: string[], toHaystack: (item: T) => string): T[] {
@@ -338,6 +326,8 @@ export class StewardshipLedger {
   private readonly ledgerPath: string;
   private readonly journalPath: string;
   private readonly knowledgeGraph?: SugentKnowledgeGraph;
+  private readonly atlas?: StereoscopicAtlas;
+  private readonly atlasOnly: boolean;
   private readonly budgetLedger?: LocalBudgetLedger;
   private readonly defaultBotId: string;
   private updatedAt = new Date(0).toISOString();
@@ -354,22 +344,72 @@ export class StewardshipLedger {
     this.ledgerPath = path.join(this.storeDir, "ledger.json");
     this.journalPath = path.join(this.storeDir, "ledger-journal.jsonl");
     this.knowledgeGraph = opts.knowledgeGraph;
+    this.atlas = opts.atlas;
+    this.atlasOnly = Boolean(opts.atlasOnly && opts.atlas);
     this.budgetLedger = opts.budgetLedger;
     this.defaultBotId = opts.defaultBotId?.trim() || "default";
     this.loadFromDisk();
   }
 
-  private loadFromDisk(): void {
-    if (!fs.existsSync(this.ledgerPath)) return;
-    const raw = fs.readFileSync(this.ledgerPath, "utf8").trim();
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as Partial<LedgerSnapshot>;
+  hasAtlasBacking(): boolean {
+    return Boolean(this.atlas);
+  }
+
+  private applyParsedSnapshot(parsed: Partial<LedgerSnapshot>): void {
     if (typeof parsed.updatedAt === "string") this.updatedAt = parsed.updatedAt;
     for (const r of parsed.relationships ?? []) if (r?.id) this.relationships.set(r.id, r);
     for (const g of parsed.goals ?? []) if (g?.id) this.goals.set(g.id, g);
     for (const v of parsed.guardrails ?? []) if (v?.id) this.guardrails.set(v.id, v);
     for (const c of parsed.commitments ?? []) if (c?.id) this.commitments.set(c.id, c);
     for (const r of parsed.resources ?? []) if (r?.id) this.resources.set(r.id, r);
+  }
+
+  private loadFromDisk(): void {
+    if (this.atlas) {
+      const kv = this.atlas.getKvRecord<Partial<LedgerSnapshot>>("stewardship_ledger", "snapshot");
+      if (kv?.payload) {
+        this.applyParsedSnapshot(kv.payload);
+        return;
+      }
+    }
+    if (!fs.existsSync(this.ledgerPath)) return;
+    const raw = fs.readFileSync(this.ledgerPath, "utf8").trim();
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Partial<LedgerSnapshot>;
+    this.applyParsedSnapshot(parsed);
+    if (this.atlasOnly && this.atlas) {
+      this.atlas.upsertKvRecord("stewardship_ledger", "snapshot", parsed, this.updatedAt, true);
+    }
+  }
+
+  private projectDeltaToAtlas(delta: KGDelta, nowIso: string): void {
+    if (!this.atlas) return;
+    const atlasNodes: AtlasNodeInput[] = (delta.nodes ?? []).map((n) => {
+      const isGuard = n.id.startsWith("guard:");
+      const isTombstone = isGuard && n.tags?.includes("tombstone");
+      return {
+        id: n.id,
+        plane: "owner_life",
+        stratum: isGuard ? "crystallized_wisdom" : "verified_fact",
+        kind: isTombstone ? "tombstone" : isGuard ? "guardrail" : n.kind,
+        name: n.name,
+        summary: n.summary,
+        tags: n.tags ?? [],
+        principalAcl: ["owner:M"],
+        sourceTrust: "owner_confirmed",
+        decayPolicy: "never",
+      };
+    });
+    const atlasEdges: AtlasEdgeInput[] = (delta.edges ?? []).map((e) => ({
+      plane: "owner_life",
+      from: e.from,
+      relation: e.relation,
+      to: e.to,
+      source: e.source,
+      exclusive: e.exclusive,
+      principalAcl: ["owner:M"],
+    }));
+    this.atlas.applyDelta({ nodes: atlasNodes, edges: atlasEdges }, nowIso);
   }
 
   private persist(nowIso: string, journalEvent: Record<string, unknown>, delta?: KGDelta): void {
@@ -383,10 +423,18 @@ export class StewardshipLedger {
       commitments: Array.from(this.commitments.values()),
       resources: Array.from(this.resources.values()),
     };
-    writeAtomicJson600(this.ledgerPath, snapshot);
-    appendJournal600(this.journalPath, { at: nowIso, ...journalEvent });
-    if (delta && this.knowledgeGraph) {
-      this.knowledgeGraph.applyDelta(delta, nowIso);
+    if (this.atlas) {
+      this.atlas.upsertKvRecord("stewardship_ledger", "snapshot", snapshot, nowIso, true);
+    }
+    if (!this.atlasOnly) {
+      writeAtomicJson600(this.ledgerPath, snapshot);
+      appendJournal600(this.journalPath, { at: nowIso, ...journalEvent });
+    }
+    if (delta) {
+      this.projectDeltaToAtlas(delta, nowIso);
+      if (this.knowledgeGraph && !this.atlasOnly) {
+        this.knowledgeGraph.applyDelta(delta, nowIso);
+      }
     }
   }
 
@@ -688,7 +736,15 @@ export class StewardshipLedger {
           kind: "preference",
           name: `[${guardrail.kind}] ${statement.slice(0, 36)}`,
           summary: statement,
-          tags: ["ledger:guardrail", guardrail.kind, guardrail.enforcement, `partition:${guardrail.partition}`],
+          tags: Array.from(
+            new Set([
+              "ledger:guardrail",
+              guardrail.kind,
+              guardrail.enforcement,
+              `partition:${guardrail.partition}`,
+              ...(input.extraTags ?? []),
+            ]),
+          ),
         },
       ],
     };

@@ -26,7 +26,7 @@ const GCM_IV_BYTES = 12;
 const GCM_TAG_BYTES = 16;
 const KEY_BYTES = 32;
 
-export type SyncPayloadType = "knowledge-graph" | "config-snapshot" | "byok-vault";
+export type SyncPayloadType = "knowledge-graph" | "config-snapshot" | "byok-vault" | "atlas-changelog";
 
 export interface SyncKeyHierarchy {
   kdfSaltB64: string;
@@ -1111,4 +1111,96 @@ export class ZeroKnowledgeSyncClient {
       mergedSnapshot,
     };
   }
+
+  async pushAtlasChangelogDelta(params: {
+    claims: SugentBrokerClaims;
+    bearerToken: string;
+    passphrase: string;
+    delta: SyncableAtlasChangelogDelta;
+  }): Promise<{ uploadedAtIso: string; keyFingerprint: string; headSeq: number; lamportClock: number }> {
+    assertBrokerSyncEntitlement(params.claims);
+    const keyHierarchy = deriveSyncKeyHierarchy({
+      passphrase: params.passphrase,
+      kdfIterations: this.kdfIterations,
+    });
+    try {
+      const envelope = sealZeroKnowledgeEnvelope({
+        plaintextPayload: params.delta,
+        keyHierarchy,
+        subjectSub: params.claims.sub,
+        ...(params.claims.org_id ? { orgId: params.claims.org_id } : {}),
+        payloadType: "atlas-changelog",
+        lamportClock: params.delta.lamportClock,
+        deviceId: params.delta.deviceId,
+      });
+      const targetUrl = this.buildObjectUrl(params.claims, "atlas-changelog.e2ee.json");
+      const res = await this.fetchImpl(targetUrl, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          Authorization: `Bearer ${params.bearerToken}`,
+          "x-sugent-lamport-clock": String(envelope.lamportClock),
+        },
+        body: JSON.stringify(envelope),
+      });
+      if (!res.ok) {
+        throw new Error(`Zero-knowledge changelog upload failed with HTTP ${res.status}`);
+      }
+      return {
+        uploadedAtIso: envelope.createdAtIso,
+        keyFingerprint: envelope.keyFingerprint,
+        headSeq: params.delta.headSeq,
+        lamportClock: envelope.lamportClock,
+      };
+    } finally {
+      keyHierarchy.kgKek.fill(0);
+      keyHierarchy.vaultKek.fill(0);
+    }
+  }
+
+  async pullAtlasChangelogDelta(params: {
+    claims: SugentBrokerClaims;
+    bearerToken: string;
+    passphrase: string;
+  }): Promise<{ remoteFound: boolean; delta?: SyncableAtlasChangelogDelta }> {
+    assertBrokerSyncEntitlement(params.claims);
+    const targetUrl = this.buildObjectUrl(params.claims, "atlas-changelog.e2ee.json");
+    const res = await this.fetchImpl(targetUrl, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${params.bearerToken}` },
+    });
+    if (res.status === 404) {
+      return { remoteFound: false };
+    }
+    if (!res.ok) {
+      throw new Error(`Zero-knowledge changelog download failed with HTTP ${res.status}`);
+    }
+    const envelope = (await res.json()) as ZeroKnowledgeEnvelope;
+    const opened = openZeroKnowledgeEnvelope<SyncableAtlasChangelogDelta>({
+      envelope,
+      passphrase: params.passphrase,
+      expectedSubjectSub: params.claims.sub,
+      expectedPayloadType: "atlas-changelog",
+    });
+    return { remoteFound: true, delta: opened.payload };
+  }
 }
+
+export interface SyncableAtlasChangelogDelta {
+  schemaVersion: 3;
+  deviceId: string;
+  baseSeq: number;
+  headSeq: number;
+  lamportClock: number;
+  entries: Array<{
+    seq: number;
+    entityKind: "atlas_node" | "atlas_edge" | "kv_record";
+    entityId: string;
+    plane: string;
+    op: "upsert" | "supersede" | "archive" | "delete";
+    payload: unknown;
+    lamportClock: number;
+    updatedAt: string;
+  }>;
+}
+

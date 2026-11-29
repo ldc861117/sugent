@@ -11,13 +11,20 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { looksSecret } from "../agent/memory.js";
+import { getDefaultDomainPackRegistry } from "./domain-packs.js";
 import type {
   DuoCrystal,
   DuoPartnerRole,
   DuoStewardCrystallizer,
   DuoVaultSnapshot,
 } from "./duo-steward-crystallizer.js";
+import {
+  containsHighCoverageSecret,
+  evaluatePolicyDecision,
+  RIGID_MEMBRANE_OPERATOR_IDS,
+  type PolicyActorPrincipal,
+  type RigidMembraneOperatorId,
+} from "./policy-and-preflight-kernel.js";
 import type { EpistemicDigestionLoop } from "./silicon-identity-core.js";
 import type {
   AtlasEdgeInput,
@@ -103,14 +110,17 @@ const CURRENCY_AMOUNT_RE =
   /(?:¥|\$|￥|\d+(?:\.\d+)?\s*(?:万元|万|元|块)|\b\d+(?:\.\d+)?\s*(?:usd|rmb|cny|hkd|eur|sol|usdc|usdt)\b|\b(?:usd|rmb|cny|hkd)\s*\d+)/i;
 const FS_PATH_RE = /(?:\/Users\/|\/home\/|[A-Za-z]:\\)/;
 
+const looksSecret = containsHighCoverageSecret;
+
 function sanitizeSpaceId(raw?: string): string {
-  const cleaned = String(raw ?? "andy-gillna")
+  const fallback = getDefaultDomainPackRegistry().getRelationalDefaults().defaultSpaceId;
+  const cleaned = String(raw ?? fallback)
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 48);
-  return cleaned || "andy-gillna";
+  return cleaned || fallback;
 }
 
 function writeAtomic600(filePath: string, payload: unknown): void {
@@ -717,18 +727,17 @@ export function distillRelationalHeuristicToSelfCore(params: {
 }): DeidentifiedRelationalHeuristic[] {
   const now = params.nowIso ?? new Date().toISOString();
   const spaceId = sanitizeSpaceId(params.vault.spaceId);
+  const relDefaults = getDefaultDomainPackRegistry().getRelationalDefaults();
   const partnerNames = Array.from(
     new Set(
       [
-        "Andy",
-        "Gillna",
-        "Pluto",
-        "Charon",
+        ...relDefaults.deidentifyTokens,
+        ...Object.values(relDefaults.participantLabels),
         params.partnerLabels?.M ?? "",
         params.partnerLabels?.W ?? "",
       ]
         .map((s) => s.trim())
-        .filter((s) => s.length >= 2),
+        .filter((s) => s.length >= 2 && s !== "伴侣" && s !== "主理人"),
     ),
   );
 
@@ -1030,4 +1039,133 @@ export function guardConciergeOutboundText(
   assertZeroCanaryLeak(trimmed, forbiddenCanaryTokens);
   return trimmed;
 }
+
+export { RIGID_MEMBRANE_OPERATOR_IDS, type RigidMembraneOperatorId };
+
+export type RigidMembraneExecutionInput =
+  | {
+      operator: "EnumCapsule";
+      actor: PolicyActorPrincipal;
+      sourcePlane: string;
+      partnerLabel?: string;
+      weatherInput: Parameters<typeof distillPartnerWeatherCapsule>[0];
+      forbiddenCanaryTokens?: readonly string[];
+    }
+  | {
+      operator: "SymmetricPocket";
+      actor: PolicyActorPrincipal;
+      pocketVault: SymmetricPrivatePocketVault;
+      spaceId?: string;
+      viewer: DuoPartnerRole;
+      targetOwner?: DuoPartnerRole;
+      passphrase?: string;
+    }
+  | {
+      operator: "DeidentifiedHeuristic";
+      actor: PolicyActorPrincipal;
+      heuristicInput: Parameters<typeof distillRelationalHeuristicToSelfCore>[0];
+    }
+  | {
+      operator: "WhitelistStyleCapsule";
+      actor: PolicyActorPrincipal;
+      envoyInput: Parameters<typeof distillConciergeEnvoyCapsule>[0];
+    };
+
+/**
+ * 闭集四算子刚性认知膜统一调度器（`EnumCapsule` / `SymmetricPocket` / `DeidentifiedHeuristic` / `WhitelistStyleCapsule`）：
+ * 先经零 I/O `evaluatePolicyDecision` 核验最小权限，再执行对应确定性投影与零金丝雀泄露后验断言。
+ */
+export function executeRigidMembraneOperator(input: RigidMembraneExecutionInput): {
+  operator: RigidMembraneOperatorId;
+  renderedText?: string;
+  payload: unknown;
+} {
+  if (!RIGID_MEMBRANE_OPERATOR_IDS.has(input.operator)) {
+    throw new MembraneError(
+      "MEMBRANE_PRINCIPAL_DENIED",
+      `Unsupported membrane operator '${String((input as { operator?: string }).operator)}'`,
+    );
+  }
+
+  switch (input.operator) {
+    case "EnumCapsule": {
+      const decision = evaluatePolicyDecision({
+        actor: input.actor,
+        resourcePlane: input.sourcePlane,
+        classification: "enum_capsule",
+        action: "project_membrane",
+        membraneOperator: "EnumCapsule",
+      });
+      if (!decision.allowed) {
+        throw new MembraneError("MEMBRANE_PRINCIPAL_DENIED", decision.reasonCode);
+      }
+      const capsule = distillPartnerWeatherCapsule(input.weatherInput);
+      const label =
+        input.partnerLabel?.trim() ||
+        getDefaultDomainPackRegistry().getRelationalDefaults().participantLabels[capsule.subject] ||
+        "伴侣";
+      const renderedText = renderWeatherCapsuleForDuoPrompt(
+        capsule,
+        label,
+        input.forbiddenCanaryTokens,
+      );
+      return { operator: "EnumCapsule", renderedText, payload: capsule };
+    }
+
+    case "SymmetricPocket": {
+      const targetSlot = input.targetOwner ?? input.viewer;
+      const decision = evaluatePolicyDecision({
+        actor: input.actor,
+        resourcePlane: `pocket:${targetSlot}_private`,
+        classification: "symmetric_pocket",
+        action: "read",
+        pocketOwnerSlot: targetSlot,
+      });
+      if (!decision.allowed) {
+        throw new MembraneError("MEMBRANE_PRINCIPAL_DENIED", decision.reasonCode);
+      }
+      const notes = input.pocketVault.listPocketNotes({
+        spaceId: input.spaceId,
+        viewer: input.viewer,
+        targetOwner: targetSlot,
+        passphrase: input.passphrase,
+      });
+      return { operator: "SymmetricPocket", payload: notes };
+    }
+
+    case "DeidentifiedHeuristic": {
+      const decision = evaluatePolicyDecision({
+        actor: input.actor,
+        resourcePlane: "self_core",
+        classification: "domain_scoped",
+        action: "project_membrane",
+        membraneOperator: "DeidentifiedHeuristic",
+      });
+      if (!decision.allowed) {
+        throw new MembraneError("MEMBRANE_PRINCIPAL_DENIED", decision.reasonCode);
+      }
+      const heuristics = distillRelationalHeuristicToSelfCore(input.heuristicInput);
+      const renderedText = heuristics.map((h) => `- [${h.topicKey}] ${h.heuristic}`).join("\n");
+      assertZeroCanaryLeak(renderedText, input.heuristicInput.forbiddenCanaryTokens);
+      return { operator: "DeidentifiedHeuristic", renderedText, payload: heuristics };
+    }
+
+    case "WhitelistStyleCapsule": {
+      const decision = evaluatePolicyDecision({
+        actor: input.actor,
+        resourcePlane: `relational:peer:${input.envoyInput.peerId}`,
+        classification: "style_capsule",
+        action: "project_membrane",
+        membraneOperator: "WhitelistStyleCapsule",
+      });
+      if (!decision.allowed) {
+        throw new MembraneError("MEMBRANE_PRINCIPAL_DENIED", decision.reasonCode);
+      }
+      const capsule = distillConciergeEnvoyCapsule(input.envoyInput);
+      const renderedText = renderConciergeEnvoyPromptBlock(capsule, input.envoyInput.forbiddenCanaryTokens);
+      return { operator: "WhitelistStyleCapsule", renderedText, payload: capsule };
+    }
+  }
+}
+
 

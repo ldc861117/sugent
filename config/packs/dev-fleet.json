@@ -1,0 +1,46 @@
+{
+  "packVersion": 1,
+  "packId": "dev-fleet",
+  "title": "跨仓硅基研发舰队协同包",
+  "planeScope": ["domain_work", "meta_evolution", "self_core"],
+  "membraneOperators": ["EnumCapsule", "DeidentifiedHeuristic"],
+  "policyConstraints": {
+    "minTrustTierForOutbound": "L2_suspend_approval",
+    "minTrustTierForAutonomousWrite": "L2_suspend_approval",
+    "allowedMembraneOperators": ["EnumCapsule", "DeidentifiedHeuristic"],
+    "forbidExternalRawRecall": true,
+    "requireConfirmedStatusAndAcForMacroCoding": true,
+    "allowExecutableHooks": false,
+    "grantPublicPlaneAccess": false
+  },
+  "projectAliasGroups": [
+    ["andy-web", "self-a-web"]
+  ],
+  "repoRiskRules": {
+    "publicSurfaceKeywords": ["self-a-web", "andy-web", "duo-site", "bigfive-duo", "website", "portal", "landing", "blog"],
+    "coreBaseKeywords": ["sugent", "agy-fleet-config", "fleet-config", "kernel", "infra"]
+  },
+  "projectRoleRules": [
+    {
+      "keywords": ["self-a-web", "andy-web", "personal-web", "blog", "portal"],
+      "roleDescription": "你的个人思想出口与公域数字名片——筛选真正值得公开的作品脉络与阶段复盘，连接外部世界但保留 `/ops` 审校权",
+      "facet": "creative_brand"
+    },
+    {
+      "keywords": ["agy-fleet", "fleet-config"],
+      "roleDescription": "你作为「一人公司 + 硅基舰队主理人」的调度总线——把分散工程收束在一套清晰的状态卡与人工拍板门禁之下",
+      "facet": "sovereign_fleet"
+    },
+    {
+      "keywords": ["design", "studio", "brand"],
+      "roleDescription": "你的审美与内容表达阵地",
+      "facet": "creative_brand",
+      "underSpecifiedWhenInit": true
+    }
+  ],
+  "synonymGroups": [
+    ["状态卡", "status.md", "看板状态", "交接卡"],
+    ["验收门禁", "acceptance criteria", "ac", "测试门禁"]
+  ],
+  "skillTailMarkdown": "### [DomainPack: dev-fleet · 跨仓研发协同准则]\n- 跨仓挑单与云端 `Antigravity Remote` 派发前，核查目标仓库 `STATUS.md` 是否处于 `confirmed`、工单是否具备明确 `AC`、本机是否存在离线脏改动。\n- 涉及核心基座或公域展示面仓库的改动，交卷前必须附带门禁自检结果并进入待审签批。"
+}

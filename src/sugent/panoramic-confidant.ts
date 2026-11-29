@@ -10,6 +10,7 @@
  */
 import { looksSecret } from "../agent/memory.js";
 import type { PartnerWeatherCapsule } from "./cognitive-membrane.js";
+import { getDefaultDomainPackRegistry } from "./domain-packs.js";
 import type { OpsStewardProjectItem } from "./ops-bridge-client.js";
 import type { MindJournalSnapshot } from "./silicon-identity-core.js";
 import type { LedgerSnapshot } from "./stewardship-ledger.js";
@@ -170,30 +171,11 @@ function inferProjectExistentialRole(proj: OpsStewardProjectItem): {
       underSpecified: false,
     };
   }
-  if (/self-a-web|andy-web|andylyu/.test(key)) {
+  const packed = getDefaultDomainPackRegistry().inferProjectRole(key, goal, isInit);
+  if (packed) {
     return {
-      role: "你的个人思想出口与公域数字名片——筛选真正值得公开的作品脉络与阶段复盘，连接外部世界但保留 `/ops` 审校权",
-      underSpecified: false,
-    };
-  }
-  if (/agy-fleet|fleet-config/.test(key)) {
-    return {
-      role: "你作为「一人公司 + 硅基舰队主理人」的调度总线——把分散工程收束在一套清晰的状态卡与人工拍板门禁之下",
-      underSpecified: false,
-    };
-  }
-  if (/design/.test(key)) {
-    return {
-      role: isInit
-        ? "你预留的「审美与内容品牌」方向阵地（目前尚在早期的留白态，背后的具体表达寄托还未完全展开）"
-        : `你的审美与内容表达阵地（当前聚焦：${goal}）`,
-      underSpecified: isInit,
-    };
-  }
-  if (/airtoken|quant|trade|solana/.test(key)) {
-    return {
-      role: "你在高确定性风控与实盘策略闭环上的商业/量化试验场",
-      underSpecified: false,
+      role: packed.role,
+      underSpecified: packed.underSpecified,
     };
   }
   return {
@@ -299,9 +281,14 @@ export function buildHolisticOwnerPortrait(input: BuildHolisticOwnerPortraitInpu
   const dimensions: AbductivePortraitDimension[] = [];
   const epistemicNote = "基于你的项目布局、规则设定与日常取舍折射出的知己观察，若有偏差随时拍我校准";
 
+  const packReg = getDefaultDomainPackRegistry();
   const hasSovereignSignals =
-    projectMeanings.some((p) => /sugent|fleet|andy-web|self-a-web/i.test(p.projectKey)) ||
-    guardrails.length > 0;
+    projectMeanings.some(
+      (p) =>
+        /sugent|fleet/i.test(p.projectKey) ||
+        packReg.classifyRepoRisk(p.projectKey).isCoreBase ||
+        packReg.classifyRepoRisk(p.projectKey).isPublicSurface,
+    ) || guardrails.length > 0;
   dimensions.push({
     dimension: "sovereignty_and_leverage",
     label: "高杠杆自治 × 强边界掌控欲",
@@ -315,8 +302,12 @@ export function buildHolisticOwnerPortrait(input: BuildHolisticOwnerPortraitInpu
     epistemicNote,
   });
 
+  const isCreativeOrDuoProject = (projectKey: string) =>
+    /duo|design/i.test(projectKey) ||
+    packReg.inferProjectRole(projectKey, "", false)?.facet === "creative_brand";
+
   const hasDuoOrDesign =
-    hasDuoMemory || projectMeanings.some((p) => /duo|design|andy-web|self-a-web/i.test(p.projectKey));
+    hasDuoMemory || projectMeanings.some((p) => isCreativeOrDuoProject(p.projectKey));
   dimensions.push({
     dimension: "rational_relational_polarity",
     label: "硬核系统架构外壳下的细腻情感与审美投入",
@@ -328,7 +319,7 @@ export function buildHolisticOwnerPortrait(input: BuildHolisticOwnerPortraitInpu
       ...(keyTacitCrystals.slice(0, 2)),
       ...(frictionAntidotes.slice(0, 1)),
       ...projectMeanings
-        .filter((p) => /duo|design|self-a-web|andy-web/i.test(p.projectKey))
+        .filter((p) => isCreativeOrDuoProject(p.projectKey))
         .map((p) => p.displayName),
     ].slice(0, 4),
     epistemicNote,
@@ -501,7 +492,7 @@ export interface DuoOccasionRelevanceResult {
 }
 
 const FOREGROUND_PERSONAL_OR_LIFE_RE =
-  /(?:了解我|懂我|我是怎样|我的性格|我的状态|我最近的?状态|最近状态|压力|好累|疲惫|透支|通宵|熬夜|今晚.*肝|排期|日程|周末|休假|陪她|陪伴侣|感情|伴侣|双人|星晶|星轨|合盘|大五|duo|gillna|关系|人生|焦虑|纠结)/i;
+  /(?:了解我|懂我|我是怎样|我的性格|我的状态|我最近的?状态|最近状态|压力|好累|疲惫|透支|通宵|熬夜|今晚.*肝|排期|日程|周末|休假|陪她|陪伴侣|感情|伴侣|另一半|爱人|双人|星晶|星轨|合盘|大五|duo|关系|人生|焦虑|纠结)/i;
 
 /**
  * 落地「后台算总账，前台看场合」：

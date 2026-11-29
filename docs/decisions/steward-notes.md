@@ -209,3 +209,13 @@
 3. **兼容既有单测契约的零衰减与零快照写放大**：
    - 保留 `STRATUM_HALF_LIFE_DAYS` 导出常量形状不变，在 `computeTemporalTrustMultiplier` 中通过 `resolveDefaultDecayPolicy` 对 `verified_fact` / `crystallized_wisdom` / `guardrail` / `tombstone` / `canon` 默认返回 `decayPolicy = "never"`；同时将 `atlas-snapshot.json` 由每次 `applyDelta` 同步重写改为置 `snapshotDirty = true` 并在 `close()` 时紧凑落盘，实现在线对话与大包 Takeout 导入期间 `0` 次 JSON 快照写放大且 100% 兼容既有持久化重开测试。
 
+## 2026-11-29 · Wave P9.1 实施落盘：`10 → 4` 单事务迁库、零 I/O 策略预检核、`Promotable` 与声明式领域包避坑
+
+1. **`atlasOnly: true` 生产零 JSON 落盘与单测隔离兼容模式**：
+   - [`SugentStewardHostService`](../../src/sugent/steward-host-service.ts) 启动时优先执行 `StereoscopicAtlas.migrateLegacyJsonStoresToAtlas`，在单一 `BEGIN IMMEDIATE ... COMMIT` 事务内将 `<dataDir>/sugent-stewardship/`、`self-evolution-sim.json` 及 `<dataDir>/duo-spaces/*/` 下的 6 类旧 JSON 档案（含 `duo-kg` 图谱节点）无损迁入 `atlas.db`（`atlas_kv_store` + `atlas_sync_changelog`），随后将旧文件置为 `*.migrated.bak`（`0o400` 只读保留 14 天并支持 `pruneExpiredMigrationBackups` 自动清理），全量删除宿主内 17 处 `syncAtlasFromKnowledgeGraph()` 轮询，改为 `SugentKnowledgeGraph.subscribeDelta`（由 `PostTurnDigester` 直连 `Atlas` 时传 `suppressSubscribers: true` 避免跨面冲突与重复强化）。
+2. **`Promotable` 跨会话独立印证计数与显式指代消歧**：
+   - [`silicon-identity-core.ts`](../../src/sugent/silicon-identity-core.ts) `recordJudgment` 初始落盘时必须将首次观测记入 `distinctSessionKeys`（`seed:<id>`），否则后续第 2、第 3 个独立 `sessionKey` 印证仅累计为 `2 < 3`；同时对无 `sessionKey` 的显式 `/mind-journal/reconcile` API 调用赋予独立匿名会话键，而在隐式对话消化中彻底移除无词义交集的零分盲绑回退（仅允许同表面近期带显式回指词「刚才/上次那个建议」命中）。
+3. **声明式 `DomainPack` 可执行键词法边界与叶子值密钥扫描**：
+   - [`domain-packs.ts`](../../src/sugent/domain-packs.ts) 校验 `<= 8KB` `config/packs/*.json` 时，不可对原始 JSON 文本直接调 `looksSecret`（否则 `"coreBaseKeywords": [...]` 等合法属性名会误触发 `key...:` 正则），也不可对键名做大小写折叠无边界子串匹配（否则 `"roleDescription"` 中的 `de-script-ion` 会被误判为 `script`）；现改为按驼峰/下划线切词拦截可执行键并对字符串叶子值逐一过 `containsHighCoverageSecret` + `validatePackPolicyTightening` 单调收紧门禁，尾部 `skillTailMarkdown` 仅追加在 `StewardLlmAgent` 系统提示词最末尾以 100% 保全前缀 KV-Cache 命中率。
+
+

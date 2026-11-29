@@ -1,0 +1,33 @@
+{
+  "packVersion": 1,
+  "packId": "rel-duo",
+  "title": "双星关系对称口袋与留白护窗包",
+  "planeScope": ["relational", "owner_life", "self_core"],
+  "membraneOperators": ["SymmetricPocket", "EnumCapsule", "DeidentifiedHeuristic"],
+  "policyConstraints": {
+    "minTrustTierForOutbound": "L2_suspend_approval",
+    "minTrustTierForAutonomousWrite": "L2_suspend_approval",
+    "allowedMembraneOperators": ["SymmetricPocket", "EnumCapsule", "DeidentifiedHeuristic", "provenance_owner_only"],
+    "forbidExternalRawRecall": true,
+    "requireConfirmedStatusAndAcForMacroCoding": true,
+    "allowExecutableHooks": false,
+    "grantPublicPlaneAccess": false
+  },
+  "relationalDefaults": {
+    "defaultSpaceId": "duo-default",
+    "participantLabels": {
+      "M": "主理人",
+      "W": "伴侣"
+    },
+    "orbitalAliases": {
+      "M": "Pluto",
+      "W": "Charon"
+    },
+    "deidentifyTokens": ["Pluto", "Charon"]
+  },
+  "synonymGroups": [
+    ["伴侣", "另一半", "爱人", "搭档", "共处", "留白"],
+    ["星晶", "共识结晶", "双人约定", "关系默契"]
+  ],
+  "skillTailMarkdown": "### [DomainPack: rel-duo · 双人对称口袋与护窗边界]\n- 严守 `SymmetricPocket` 对称隐私边界：任何一方的私密口袋仅限本人读取，跨面仅允许输出 `EnumCapsule` 脱敏状态气象胶囊。\n- 落入共处留白护窗期间，自动压制非紧急工作推送；向 `self_core` 沉淀关系启发式时强制执行 `DeidentifiedHeuristic` 剥离人名与具体日期。"
+}

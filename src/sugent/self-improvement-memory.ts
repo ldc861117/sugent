@@ -97,24 +97,64 @@ function normalizeTitleKey(title: string): string {
   return String(title ?? "").toLowerCase().replace(/\s+/g, " ").trim();
 }
 
+import type { AtlasKvStorePort } from "./stereoscopic-atlas.js";
+
+export interface SugentSIMStoreOptions {
+  dataDir: string;
+  fileName?: string;
+  atlas?: AtlasKvStorePort;
+  atlasOnly?: boolean;
+}
+
 export class SugentSIMStore {
   readonly filePath: string;
+  private readonly atlas?: AtlasKvStorePort;
+  private readonly atlasOnly: boolean;
   private clusters: SimProblemCluster[] = [];
+  private quarantinedPacks = new Map<string, { packId: string; reason: string; quarantinedAtIso: string }>();
   private updatedAtIso = "";
 
-  constructor(dataDir: string, fileName = "self-evolution-sim.json") {
-    const resolvedDir = path.resolve(dataDir);
-    fs.mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
-    this.filePath = path.join(resolvedDir, fileName);
+  constructor(dataDirOrOpts: string | SugentSIMStoreOptions, fileName = "self-evolution-sim.json") {
+    const opts: SugentSIMStoreOptions =
+      typeof dataDirOrOpts === "string" ? { dataDir: dataDirOrOpts, fileName } : dataDirOrOpts;
+    const resolvedDir = path.resolve(opts.dataDir);
+    this.atlas = opts.atlas;
+    this.atlasOnly = Boolean(opts.atlasOnly && opts.atlas);
+    if (!this.atlasOnly) {
+      fs.mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
+    }
+    this.filePath =
+      this.atlasOnly && opts.atlas?.dbFilePath && opts.atlas.dbFilePath !== ":memory:"
+        ? opts.atlas.dbFilePath
+        : path.join(resolvedDir, opts.fileName ?? "self-evolution-sim.json");
     this.load();
   }
 
+  private applyParsed(parsed: Partial<SimStorePayload> & { quarantinedPacks?: Array<{ packId: string; reason: string; quarantinedAtIso: string }> }): void {
+    this.updatedAtIso = typeof parsed.updatedAtIso === "string" ? parsed.updatedAtIso : "";
+    this.clusters = Array.isArray(parsed.clusters) ? parsed.clusters.map(cloneCluster) : [];
+    this.quarantinedPacks.clear();
+    for (const qp of parsed.quarantinedPacks ?? []) {
+      if (qp?.packId) this.quarantinedPacks.set(qp.packId, qp);
+    }
+  }
+
   private load(): void {
-    if (!fs.existsSync(this.filePath)) return;
+    if (this.atlas) {
+      const kv = this.atlas.getKvRecord<Partial<SimStorePayload> & { quarantinedPacks?: Array<{ packId: string; reason: string; quarantinedAtIso: string }> }>("sim_store", "default");
+      if (kv?.payload) {
+        this.applyParsed(kv.payload);
+        return;
+      }
+    }
+    const jsonPath = this.atlasOnly ? path.join(path.dirname(this.filePath), "..", "self-evolution-sim.json") : this.filePath;
+    if (!fs.existsSync(jsonPath)) return;
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as Partial<SimStorePayload>;
-      this.updatedAtIso = typeof parsed.updatedAtIso === "string" ? parsed.updatedAtIso : "";
-      this.clusters = Array.isArray(parsed.clusters) ? parsed.clusters.map(cloneCluster) : [];
+      const parsed = JSON.parse(fs.readFileSync(jsonPath, "utf8")) as Partial<SimStorePayload> & { quarantinedPacks?: Array<{ packId: string; reason: string; quarantinedAtIso: string }> };
+      this.applyParsed(parsed);
+      if (this.atlasOnly && this.atlas) {
+        this.save(this.updatedAtIso || new Date().toISOString());
+      }
     } catch {
       this.clusters = [];
     }
@@ -122,22 +162,53 @@ export class SugentSIMStore {
 
   private save(nowIso?: string): void {
     this.updatedAtIso = nowIso ?? new Date().toISOString();
-    const payload: SimStorePayload = {
-      version: 1,
+    const payload = {
+      version: 1 as const,
       updatedAtIso: this.updatedAtIso,
       clusters: this.clusters,
+      quarantinedPacks: Array.from(this.quarantinedPacks.values()),
     };
-    const tmp = `${this.filePath}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
-    fs.renameSync(tmp, this.filePath);
+    if (this.atlas) {
+      this.atlas.upsertKvRecord("sim_store", "default", payload, this.updatedAtIso, false);
+    }
+    if (!this.atlasOnly) {
+      const tmp = `${this.filePath}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+      fs.renameSync(tmp, this.filePath);
+    }
   }
 
   listClusters(): SimProblemCluster[] {
     return this.clusters.map(cloneCluster);
   }
 
+  quarantineDomainPack(packId: string, reason: string, nowIso = new Date().toISOString()): void {
+    const clean = packId.trim();
+    if (!clean) return;
+    this.quarantinedPacks.set(clean, { packId: clean, reason: reason.trim() || "manual_quarantine", quarantinedAtIso: nowIso });
+    this.save(nowIso);
+  }
+
+  restoreDomainPack(packId: string, nowIso = new Date().toISOString()): boolean {
+    const deleted = this.quarantinedPacks.delete(packId.trim());
+    if (deleted) this.save(nowIso);
+    return deleted;
+  }
+
+  isDomainPackQuarantined(packId: string): boolean {
+    const clean = packId.trim();
+    return this.quarantinedPacks.has(clean) || this.getQuarantinedIds().has(`pack:${clean}`);
+  }
+
+  listQuarantinedDomainPacks(): Array<{ packId: string; reason: string; quarantinedAtIso: string }> {
+    return Array.from(this.quarantinedPacks.values());
+  }
+
   getQuarantinedIds(): Set<string> {
     const out = new Set<string>();
+    for (const qp of this.quarantinedPacks.keys()) {
+      out.add(`pack:${qp}`);
+    }
     for (const cluster of this.clusters) {
       for (const att of cluster.attempts) {
         if (att.revalidationStatus === "quarantined") out.add(att.artifactPathOrId);

@@ -188,6 +188,13 @@ import {
   replayGoldenMemoryTraces,
   GeminiConnectedOAuthBroker,
   buildStoredZipBuffer,
+  DomainPackRegistry,
+  evaluatePolicyDecision,
+  evaluateCapabilityAndPolicyPreflight,
+  evaluatePromotableTransition,
+  validatePackPolicyTightening,
+  parseAndValidateDomainPackJson,
+  executeRigidMembraneOperator,
 } from "../dist/src/sugent/index.js";
 import { normalizeSettings } from "../dist/src/agent/settings.js";
 import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/weixin/channel.js";
@@ -2616,8 +2623,126 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
   }
 }
 
+// ---------------------------------------------------------------------------
+// 41. Wave P9.1 10->4 存储单事务合龙、零 I/O 策略预检核、Promotable 与 <=8KB 声明式领域包契约
+// ---------------------------------------------------------------------------
+{
+  const s41Dir = fs.mkdtempSync(path.join(os.tmpdir(), "verify-sugent-s41-"));
+  try {
+    const stDir = path.join(s41Dir, "sugent-stewardship");
+    fs.mkdirSync(stDir, { recursive: true, mode: 0o700 });
+    const legacySim = path.join(s41Dir, "self-evolution-sim.json");
+    fs.writeFileSync(legacySim, JSON.stringify({ version: 1, updatedAtIso: "2026-11-28T00:00:00Z", clusters: [] }));
+
+    const kg41 = new SugentKnowledgeGraph(":memory:");
+    const host41 = new SugentStewardHostService({
+      dataDir: s41Dir,
+      homeDir: s41Dir,
+      knowledgeGraph: kg41,
+      localBudgets: new LocalBudgetLedger(s41Dir),
+      nowIso: () => "2026-11-29T12:00:00.000Z",
+    });
+
+    assert.equal(fs.existsSync(legacySim), false);
+    assert.equal(fs.existsSync(`${legacySim}.migrated.bak`), true);
+    assert.equal((fs.statSync(`${legacySim}.migrated.bak`).mode & 0o777) === 0o400, true);
+
+    host41.mutateGoal({
+      action: "upsert",
+      id: "g-v41",
+      partition: "work_project",
+      title: "验证 P9.1 零 JSON 落盘",
+      northStarCriterion: "仅写 atlas.db",
+    });
+    assert.equal(fs.existsSync(path.join(stDir, "ledger.json")), false);
+    assert.equal(host41.atlas.getLatestSyncSeq() > 0, true);
+
+    assert.equal(
+      evaluatePolicyDecision({
+        actor: { kind: "participant", slot: "M", spaceId: "duo-default" },
+        resourcePlane: "relational:duo:duo-default",
+        classification: "symmetric_pocket",
+        pocketOwnerSlot: "W",
+        action: "read",
+      }).allowed,
+      false,
+    );
+    assert.throws(
+      () => validatePackPolicyTightening("bad-pack", { allowExecutableHooks: true }),
+      /PACK_POLICY_ESCALATION_FORBIDDEN/,
+    );
+    assert.throws(
+      () =>
+        parseAndValidateDomainPackJson(
+          JSON.stringify({
+            packVersion: 1,
+            packId: "bad-script",
+            title: "Bad",
+            planeScope: ["domain_work"],
+            membraneOperators: ["EnumCapsule"],
+            onLoadScript: "1",
+          }),
+        ),
+      /PACK_EXECUTABLE_FORBIDDEN/,
+    );
+
+    const pre41 = evaluateCapabilityAndPolicyPreflight({
+      horizon: "L",
+      action: "remote_sandbox_dispatch",
+      actor: { kind: "owner" },
+      resourcePlane: "domain_work:sugent",
+      classification: "domain_scoped",
+      requiresCodingSandbox: true,
+      trustTier: "L3_shadow_autonomous",
+      riskLevel: "autonomous",
+      budgetStatus: { enabled: false, lowReserve: false, exhausted: false },
+      cadenceState: { quietHoursActive: false },
+      capabilities: {
+        hasLiveLlmEndpoint: true,
+        searchAvailable: true,
+        remoteAgyAvailable: true,
+        localNodeOnline: true,
+        gitDirtyCount: 2,
+        statusReviewState: "confirmed",
+        hasExplicitAcceptanceCriteria: true,
+      },
+      nowIso: "2026-11-29T12:00:00.000Z",
+    });
+    assert.equal(pre41.status, "BLOCKED_CAPABILITY");
+
+    const prom1 = evaluatePromotableTransition({
+      origin: "ai_inferred_hypothesis",
+      current: { status: "sandbox", stratum: "digested_state", confirmations: 1, contradictions: 0, distinctSessionKeys: ["s1"] },
+      signal: "confirm",
+      sessionKey: "s1",
+    });
+    assert.equal(prom1.status, "sandbox");
+
+    const packReg41 = new DomainPackRegistry();
+    assert.equal(packReg41.listActivePacks().length, 4);
+    const mem41 = executeRigidMembraneOperator({
+      operator: "EnumCapsule",
+      actor: { kind: "participant", slot: "W", spaceId: "duo-default" },
+      sourcePlane: "owner_life",
+      weatherInput: { spaceId: "duo-default", runningSessionCount: 0, quietHoursActive: false },
+      forbiddenCanaryTokens: ["CANARY_V41"],
+    });
+    assert.equal(mem41.operator, "EnumCapsule");
+
+    host41.quarantineDomainPack("airtoken-quant", "verify-test");
+    assert.equal(host41.domainPacks.listActivePacks().some((p) => p.packId === "airtoken-quant"), false);
+    host41.restoreDomainPack("airtoken-quant");
+    assert.equal(host41.domainPacks.listActivePacks().some((p) => p.packId === "airtoken-quant"), true);
+
+    host41.dispose();
+  } finally {
+    fs.rmSync(s41Dir, { recursive: true, force: true });
+  }
+}
+
 console.log(
-  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双轨隐式自省与睡眠重整、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU)",
+  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双轨隐式自省与睡眠重整、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->4 存储合龙、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包)",
 );
+
 
 

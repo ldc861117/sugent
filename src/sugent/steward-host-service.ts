@@ -57,11 +57,19 @@ import {
   GardenerStateStore,
   applyGardenerEffects,
   deriveGardenerHypotheses,
+  runAtlasSleepConsolidationAsync,
   runGardenerCycle,
   type GardenerCycleInput,
   type GardenerCycleOutput,
   type MemoryDisambiguationCard,
+  type SleepConsolidationOutput,
 } from "./memory-gardener.js";
+import { DomainPackRegistry } from "./domain-packs.js";
+import {
+  evaluateCapabilityAndPolicyPreflight,
+  type UnifiedPreflightInput,
+  type UnifiedPreflightVerdict,
+} from "./policy-and-preflight-kernel.js";
 import { PostTurnDigester } from "./post-turn-digester.js";
 import { quarantineSelfEvolutionArtifact } from "./self-evolution.js";
 import {
@@ -561,12 +569,14 @@ export class SugentStewardHostService {
   readonly airtokenOpsClient: AirTokenOpsBridgeClient;
   readonly duoCrystallizer: DuoStewardCrystallizer;
   readonly atlas: StereoscopicAtlas;
+  readonly domainPacks: DomainPackRegistry;
   readonly gardenerStore: GardenerStateStore;
   readonly postTurnDigester: PostTurnDigester;
   readonly mindLoop: EpistemicDigestionLoop;
   readonly directorSynergy: DirectorSynergyOrchestrator;
   readonly geminiOAuth: GeminiConnectedOAuthBroker;
   readonly geminiMcpServer: GeminiConnectedMcpServer;
+  private readonly unsubscribeKgDelta: () => void;
   private readonly airtokenOpsMethods: ReturnType<typeof buildAirTokenBridgeMethods>;
   private readonly homeDir: string;
   private lastBootNotice?: PostBootNotice;
@@ -613,10 +623,41 @@ export class SugentStewardHostService {
     const nowMs = Date.parse(this.nowIsoFn()) || Date.now();
     const stewardDir = resolveUnifiedCausalLedgerDir(opts.dataDir);
 
+    this.atlas = new StereoscopicAtlas(path.join(stewardDir, "atlas"));
+    try {
+      this.atlas.migrateLegacyJsonStoresToAtlas({
+        dataDir: opts.dataDir,
+        stewardDir,
+        legacyKnowledgeGraph: opts.knowledgeGraph,
+        nowIso: this.nowIsoFn(),
+      });
+      this.atlas.pruneExpiredMigrationBackups(nowMs);
+    } catch {
+      /* keep startup resilient if malformed legacy json exists */
+    }
+    this.unsubscribeKgDelta = opts.knowledgeGraph.subscribeDelta((delta, atIso) => {
+      try {
+        this.atlas.ingestLegacyDelta(delta, "owner_life", atIso);
+      } catch {
+        /* ignore malformed legacy delta */
+      }
+    });
+
+    this.simStore = new SugentSIMStore({
+      dataDir: opts.dataDir,
+      atlas: this.atlas,
+      atlasOnly: true,
+    });
+    this.domainPacks = new DomainPackRegistry({
+      overridePacksDir: path.join(opts.dataDir, "packs"),
+      isPackQuarantined: (packId) => this.simStore.isDomainPackQuarantined(packId),
+    });
     this.ledger = new StewardshipLedger({
       dataDir: opts.dataDir,
       knowledgeGraph: opts.knowledgeGraph,
       budgetLedger: opts.localBudgets,
+      atlas: this.atlas,
+      atlasOnly: true,
     });
     this.privacy = new ProjectPrivacyRegistry({
       dataDir: opts.dataDir,
@@ -624,7 +665,6 @@ export class SugentStewardHostService {
       nowIso: this.nowIsoFn,
     });
     this.causalLedger = new CausalLedger(stewardDir);
-    this.simStore = new SugentSIMStore(opts.dataDir);
     this.suspendedStore = new SuspendedRoundStore(stewardDir);
     this.canonPublisher = new LocalDiffCanonPublisher();
     this.opsSink = new PrivacyFilteredOpsProjectionSink(this.privacy);
@@ -704,6 +744,8 @@ export class SugentStewardHostService {
     const wechatEnvoyCfg = resolveWeChatEnvoyConfig(opts.wechatEnvoyEnv ?? process.env);
     this.groupScribe = new GroupChatScribe({
       dataDir: opts.dataDir,
+      atlas: this.atlas,
+      atlasOnly: true,
       whitelistedGroupIds: wechatEnvoyCfg.allowedGroupIds,
       nowIso: this.nowIsoFn,
     });
@@ -820,6 +862,7 @@ export class SugentStewardHostService {
     this.llmAgent = new StewardLlmAgent({
       getEndpoint: () => this.resolveLiveLlmEndpoint(),
       fetchImpl: opts.llmFetch,
+      domainPacks: this.domainPacks,
       recordUsageUsd: opts.recordUsageUsd,
       resolveRoutePlan: (ctx) => this.adaptiveRouter.planRoute(ctx),
       estimateCostUsd: (model, usage) => this.modelCatalog.estimateCostUsd(model, usage),
@@ -831,7 +874,6 @@ export class SugentStewardHostService {
         queryLedger: (q, d) => this.ledger.queryContext(q, d),
         findArchiveResources: (q, d) => this.ledger.findArchiveResources(q, d),
         recallKnowledgeSubgraph: (q) => {
-          this.syncAtlasFromKnowledgeGraph();
           const res = this.atlas.recallStereoscopic(q, {
             callerPrincipals: ["sugent_self", "owner:M"],
             maxHops: 2,
@@ -896,6 +938,8 @@ export class SugentStewardHostService {
     });
     this.duoCrystallizer = new DuoStewardCrystallizer({
       dataDir: opts.dataDir,
+      atlas: this.atlas,
+      atlasOnly: true,
       getGatewayConfig: opts.getGatewayConfig,
       resolveRoleEndpoint: (role) => this.resolveLiveRoleEndpoint(role),
       fetchImpl: opts.llmFetch,
@@ -903,18 +947,17 @@ export class SugentStewardHostService {
       ...(opts.allowedDuoEnvoyGroupIds ? { allowedEnvoyGroupIds: opts.allowedDuoEnvoyGroupIds } : {}),
       nowIso: this.nowIsoFn,
     });
-    this.gardenerStore = new GardenerStateStore(stewardDir);
-    this.atlas = new StereoscopicAtlas(path.join(stewardDir, "atlas"));
+    this.gardenerStore = new GardenerStateStore({
+      stewardDir,
+      atlas: this.atlas,
+      atlasOnly: true,
+    });
     this.llmAgent.attachGateStore(this.atlas);
     opts.conciergeBridge?.attachAtlas(this.atlas);
-    try {
-      this.atlas.importFromLegacyKnowledgeGraph(opts.knowledgeGraph, this.nowIsoFn());
-    } catch {
-      /* ignore malformed legacy entries during startup import */
-    }
     this.mindLoop = new EpistemicDigestionLoop({
       stewardDir,
       atlas: this.atlas,
+      atlasOnly: true,
       nowIso: this.nowIsoFn,
     });
     this.directorSynergy = new DirectorSynergyOrchestrator({
@@ -945,7 +988,7 @@ export class SugentStewardHostService {
             userText: turn.userText,
             assistantReply: turn.assistantReply,
             surface,
-            assessorCompleteFn: this.buildAssessorCompleteFn(),
+            assessorCompleteFn: this.buildRoleCompleteFn("assessor"),
           },
           nowIso,
         );
@@ -965,7 +1008,6 @@ export class SugentStewardHostService {
       atlas: this.atlas,
       chatRecall: this.chatRecall,
       syncAtlasFromKnowledgeGraph: () => {
-        this.syncAtlasFromKnowledgeGraph();
         this.syncDuoMembraneToAtlas();
       },
       getPanoramicBrief: async (focusQuery) => {
@@ -1069,6 +1111,7 @@ export class SugentStewardHostService {
   }
 
   dispose(): void {
+    this.unsubscribeKgDelta();
     this.postTurnDigester.dispose();
     this.duoCrystallizer.dispose();
     try {
@@ -1078,8 +1121,10 @@ export class SugentStewardHostService {
     }
   }
 
-  private buildAssessorCompleteFn(): ((system: string, user: string) => Promise<string>) | undefined {
-    const ep = this.resolveLiveRoleEndpoint("assessor");
+  private buildRoleCompleteFn(
+    role: "assessor" | "steward",
+  ): ((system: string, user: string) => Promise<string>) | undefined {
+    const ep = this.resolveLiveRoleEndpoint(role);
     const fetchFn = this.opts.llmFetch ?? globalThis.fetch;
     if (!ep && !this.opts.stewardCompleteFn) return undefined;
     return async (system: string, user: string): Promise<string> => {
@@ -1123,14 +1168,6 @@ export class SugentStewardHostService {
       }
       return "";
     };
-  }
-
-  private syncAtlasFromKnowledgeGraph(): void {
-    try {
-      this.atlas.importFromLegacyKnowledgeGraph(this.opts.knowledgeGraph, this.nowIsoFn());
-    } catch {
-      /* ignore malformed legacy entries */
-    }
   }
 
   hasLiveLlmEndpoint(): boolean {
@@ -1704,7 +1741,6 @@ export class SugentStewardHostService {
       atIso: nowIso,
     });
     if (this.recentDrops.length > 24) this.recentDrops.length = 24;
-    this.syncAtlasFromKnowledgeGraph();
     return { ok: true, outcome, formattedReply, workbench: this.getWorkbench(callerDomain) };
   }
 
@@ -1792,7 +1828,6 @@ export class SugentStewardHostService {
                 nowIso,
               },
             );
-      this.syncAtlasFromKnowledgeGraph();
       return { ok: true, goal, workbench: this.getWorkbench(callerDomain) };
     } catch (err) {
       const code = err instanceof StewardshipLedgerError ? err.code : "GOAL_ERROR";
@@ -1860,7 +1895,6 @@ export class SugentStewardHostService {
         }
       }
     }
-    this.syncAtlasFromKnowledgeGraph();
     return {
       ok: true,
       commitment,
@@ -2228,11 +2262,21 @@ export class SugentStewardHostService {
   }
 
   runGardener(
-    partial: Partial<Omit<GardenerCycleInput, "nowIso" | "ledger" | "recentRounds">> = {},
+    partial: Partial<Omit<GardenerCycleInput, "nowIso" | "ledger" | "recentRounds">> & {
+      forceWeeklyCalibration?: boolean;
+    } = {},
   ): GardenerCycleOutput {
     const nowIso = this.nowIsoFn();
-    this.syncAtlasFromKnowledgeGraph();
     const prevState = this.gardenerStore.load();
+    const lastCalibMs = prevState.lastWeeklyCalibrationAtIso
+      ? Date.parse(prevState.lastWeeklyCalibrationAtIso)
+      : NaN;
+    const nowMs = Date.parse(nowIso);
+    const weeklyCalibrationDue =
+      partial.forceWeeklyCalibration === true ||
+      !Number.isFinite(lastCalibMs) ||
+      (Number.isFinite(nowMs) && nowMs - lastCalibMs >= 7 * 86_400_000);
+
     const ledgerSnap = this.ledger.snapshotForCaller("owner_private");
     const recentRounds = this.causalLedger.listRounds();
     const unapprovedWorkflows = this.opts.knowledgeGraph
@@ -2265,15 +2309,21 @@ export class SugentStewardHostService {
       ledger: this.ledger,
       atlas: this.atlas,
       mindLoop: this.mindLoop,
-      weeklyCalibrationDue: true,
+      weeklyCalibrationDue,
       onDemoteRule: this.opts.demoteProactiveRule,
       nowIso,
     });
     const sleep = effects.sleepConsolidation;
+    const nextLastWeeklyCalibrationAtIso = weeklyCalibrationDue
+      ? nowIso
+      : prevState.lastWeeklyCalibrationAtIso;
     this.gardenerStore.save({
       version: 1,
       updatedAtIso: nowIso,
       lastRunAtIso: nowIso,
+      ...(nextLastWeeklyCalibrationAtIso
+        ? { lastWeeklyCalibrationAtIso: nextLastWeeklyCalibrationAtIso }
+        : {}),
       surpriseMomentum: out.driftReport.surpriseMomentum,
       hypotheses: out.nextHypotheses,
       lastReport: out.driftReport,
@@ -2295,8 +2345,54 @@ export class SugentStewardHostService {
           ? { pendingDisambiguationCards: prevState.pendingDisambiguationCards }
           : {}),
     });
-    this.syncAtlasFromKnowledgeGraph();
     return out;
+  }
+
+  async runGardenerAsync(
+    partial: Partial<Omit<GardenerCycleInput, "nowIso" | "ledger" | "recentRounds">> & {
+      forceWeeklyCalibration?: boolean;
+    } = {},
+  ): Promise<GardenerCycleOutput & { sleepConsolidation?: SleepConsolidationOutput }> {
+    const prevState = this.gardenerStore.load();
+    const out = this.runGardener(partial);
+    const savedState = this.gardenerStore.load();
+    const lastSleep = savedState.lastSleepConsolidation;
+    if (!lastSleep?.triggered) {
+      return out;
+    }
+    const nowIso = savedState.updatedAtIso;
+    const lastCalibMs = prevState.lastWeeklyCalibrationAtIso
+      ? Date.parse(prevState.lastWeeklyCalibrationAtIso)
+      : NaN;
+    const nowMs = Date.parse(nowIso);
+    const weeklyCalibrationDue =
+      partial.forceWeeklyCalibration === true ||
+      !Number.isFinite(lastCalibMs) ||
+      (Number.isFinite(nowMs) && nowMs - lastCalibMs >= 7 * 86_400_000);
+    const stewardCompleteFn = this.buildRoleCompleteFn("steward");
+    const asyncSleep = await runAtlasSleepConsolidationAsync({
+      atlas: this.atlas,
+      mindLoop: this.mindLoop,
+      nowIso,
+      surpriseMomentum: out.driftReport.surpriseMomentum,
+      weeklyCalibrationDue,
+      force: lastSleep.triggerReason === "forced" || weeklyCalibrationDue,
+      stewardCompleteFn,
+    });
+    this.gardenerStore.setState({
+      updatedAtIso: nowIso,
+      pendingDisambiguationCards: asyncSleep.disambiguationCards,
+      lastSleepConsolidation: {
+        triggered: asyncSleep.triggered,
+        triggerReason: asyncSleep.triggerReason,
+        crystallizedNodeIds: asyncSleep.crystallizedNodes.map((n) => n.id),
+        synthesizedEdgesCount: asyncSleep.synthesizedEdgesCount,
+        disambiguationCards: asyncSleep.disambiguationCards,
+        expiredSandboxIds: asyncSleep.expiredSandboxIds,
+        archivedNoiseEdgeIds: asyncSleep.archivedNoiseEdgeIds,
+      },
+    });
+    return { ...out, sleepConsolidation: asyncSleep };
   }
 
   getHotUpdateStatus(): Record<string, unknown> {
@@ -2415,7 +2511,6 @@ export class SugentStewardHostService {
           }
         }
       }
-      this.syncAtlasFromKnowledgeGraph();
     }
     return {
       ok,
@@ -3324,7 +3419,6 @@ export class SugentStewardHostService {
     rawForwardedText: string;
     ownerName?: string;
   }): ThreeSecondForwardedBriefingResult {
-    this.syncAtlasFromKnowledgeGraph();
     return buildThreeSecondForwardedBriefing({
       workspaceDir: path.join(this.opts.dataDir, "sugent-stewardship", "weixin-briefings"),
       ledger: this.ledger,
@@ -3339,7 +3433,6 @@ export class SugentStewardHostService {
     ownerName?: string;
     autoRecordToLedger?: boolean;
   }): IngestForwardedBriefingResult {
-    this.syncAtlasFromKnowledgeGraph();
     return ingestForwardedBriefingToLedger({
       workspaceDir: path.join(this.opts.dataDir, "sugent-stewardship", "weixin-briefings"),
       ledger: this.ledger,
@@ -3476,7 +3569,6 @@ export class SugentStewardHostService {
   } {
     if (input.decision === "approve") {
       const res = this.groupScribe.approveDigest(input.digestId, this.ledger, this.nowIsoFn());
-      this.syncAtlasFromKnowledgeGraph();
       return {
         ok: true,
         decision: "approve",
@@ -3669,7 +3761,6 @@ export class SugentStewardHostService {
         },
         this.nowIsoFn(),
       );
-      this.syncAtlasFromKnowledgeGraph();
       return { ok: true, guardrail, workbench: this.getWorkbench(callerDomain) };
     } catch (err) {
       const code = err instanceof StewardshipLedgerError ? err.code : "GUARDRAIL_ERROR";
@@ -3702,7 +3793,6 @@ export class SugentStewardHostService {
         },
         this.nowIsoFn(),
       );
-      this.syncAtlasFromKnowledgeGraph();
       return { ok: true, relationship, workbench: this.getWorkbench(callerDomain) };
     } catch (err) {
       const code = err instanceof StewardshipLedgerError ? err.code : "RELATIONSHIP_ERROR";
@@ -3722,7 +3812,6 @@ export class SugentStewardHostService {
     recall?: AtlasRecallResult;
     graph?: { nodes: AtlasNode[]; edges: AtlasEdge[] };
   } {
-    this.syncAtlasFromKnowledgeGraph();
     const summary = this.atlas.getPlaneSummary();
     const query = String(input.q ?? "").trim();
     const includeSuperseded = Boolean(input.includeSuperseded);
@@ -3792,7 +3881,6 @@ export class SugentStewardHostService {
     } catch {
       /* ignore secret/duplicate guardrail */
     }
-    this.syncAtlasFromKnowledgeGraph();
     return { ok: true, ...(this.atlas.getNode(nodeId) ? { node: this.atlas.getNode(nodeId) } : {}), summary: this.atlas.getPlaneSummary() };
   }
 
@@ -3803,9 +3891,6 @@ export class SugentStewardHostService {
     const callerDomain: CallerAccessDomain = input.callerDomain ?? "owner_private";
     const isOwner = callerDomain === "owner_private";
     const callerPrincipals: PrincipalId[] = isOwner ? ["sugent_self", "owner:M"] : ["public"];
-    if (isOwner) {
-      this.syncAtlasFromKnowledgeGraph();
-    }
     const validChannels = new Set(["all", "weixin", "feishu", "web", "web_ui"]);
     const traced = this.atlas.traceEpisodeProvenance(String(input.nodeId ?? "").trim(), {
       callerPrincipals,
@@ -3914,6 +3999,17 @@ export class SugentStewardHostService {
 
   private collectConfidentialCanaryTokens(): string[] {
     const snap = this.ledger.snapshotForCaller("owner_private");
+    const relDefaults = this.domainPacks.getRelationalDefaults();
+    const excludedRefs = new Set(
+      [
+        "待办",
+        relDefaults.participantLabels.M,
+        relDefaults.participantLabels.W,
+        ...relDefaults.deidentifyTokens,
+      ]
+        .filter(Boolean)
+        .map((s) => String(s).trim().toLowerCase()),
+    );
     const tokens = new Set<string>();
     for (const b of this.repoBindings.listBindings()) {
       if (b.alias.trim().length >= 3) tokens.add(b.alias.trim());
@@ -3923,13 +4019,17 @@ export class SugentStewardHostService {
     }
     for (const c of snap.commitments) {
       const ref = c.counterpartyOrRef.trim();
-      if (ref.length >= 3 && !/^(andy|gillna|待办)$/i.test(ref)) tokens.add(ref);
+      if (ref.length >= 3 && !excludedRefs.has(ref.toLowerCase())) tokens.add(ref);
     }
     return Array.from(tokens);
   }
 
   private buildDuoContextInjections(spaceId: string | undefined, partnerLabels?: { M: string; W: string }) {
-    const labels = partnerLabels ?? { M: "Andy", W: "Gillna" };
+    const relDefaults = this.domainPacks.getRelationalDefaults();
+    const labels = partnerLabels ?? {
+      M: relDefaults.participantLabels.M || "主理人",
+      W: relDefaults.participantLabels.W || "伴侣",
+    };
     const weather = this.getDuoWeatherCapsule(spaceId);
     const canaries = this.collectConfidentialCanaryTokens();
     const weatherCapsuleContext = renderWeatherCapsuleForDuoPrompt(weather, labels.M, canaries);
@@ -3967,7 +4067,7 @@ export class SugentStewardHostService {
   ): OpsStewardProjectItem | undefined {
     const q = String(projectQuery ?? "").trim().toLowerCase();
     if (!q) return undefined;
-    const aliases = q === "andy-web" || q === "self-a-web" ? ["andy-web", "self-a-web"] : [q];
+    const aliases = this.domainPacks.resolveProjectAliases(q);
     return projects.find((pr) => {
       const short = pr.projectKey.split(/[/:]/).pop()?.toLowerCase() ?? "";
       const hay = `${pr.displayName ?? ""} ${short} ${pr.projectKey}`.toLowerCase();
@@ -3981,9 +4081,10 @@ export class SugentStewardHostService {
     if (rawSlug) slugs.add(rawSlug);
     if (proj?.displayName) slugs.add(proj.displayName);
     if (projectQuery.trim()) slugs.add(projectQuery.trim());
-    if (Array.from(slugs).some((s) => /^(?:andy-web|self-a-web)$/i.test(s))) {
-      slugs.add("Andy-web");
-      slugs.add("self-a-web");
+    for (const seed of Array.from(slugs)) {
+      for (const alias of this.domainPacks.resolveProjectAliases(seed)) {
+        slugs.add(alias);
+      }
     }
     for (const b of this.repoBindings.listBindings()) {
       const hay = `${b.alias} ${path.basename(b.repoRoot)}`.toLowerCase();
@@ -4164,7 +4265,7 @@ export class SugentStewardHostService {
       const fleet = refreshed.snapshot ?? this.getMergedOpsFleetSnapshot();
       const allProjects = fleet?.projects ?? [];
       const q = String(args.projectQuery ?? "").trim().toLowerCase();
-      const aliases = q === "andy-web" || q === "self-a-web" ? ["andy-web", "self-a-web"] : (q ? [q] : []);
+      const aliases = q ? this.domainPacks.resolveProjectAliases(q) : [];
       const filtered = aliases.length
         ? allProjects.filter((pr) => {
             const short = pr.projectKey.split(/[/:]/).pop()?.toLowerCase() ?? "";
@@ -4516,7 +4617,6 @@ export class SugentStewardHostService {
   }
 
   buildHolisticOwnerPortraitSnapshot(): HolisticOwnerPortrait {
-    this.syncAtlasFromKnowledgeGraph();
     this.syncDuoMembraneToAtlas();
     const ledger = this.ledger.snapshotForCaller("owner_private");
     const fleet = this.getMergedOpsFleetSnapshot();
@@ -4544,7 +4644,6 @@ export class SugentStewardHostService {
    * 彻底消除“容器沙盒无法读取 `/data` 图谱与账本”的双脑割裂。
    */
   recallOwnerPanoramicForDsh(query = ""): string {
-    this.syncAtlasFromKnowledgeGraph();
     this.syncDuoMembraneToAtlas();
     const q = String(query ?? "").trim();
     const portrait = this.buildHolisticOwnerPortraitSnapshot();
@@ -4685,5 +4784,52 @@ export class SugentStewardHostService {
       "- 凡主理人询问任意项目进展、哪些代码未合入/未同步、路线图或 TASKS.md 工单队列（#slug 与 AC），或需跨端派单/销账，务必优先调用 `steward_fleet`（`overview` 含 `gitSyncAlerts` 与 `tasksSummary`；`read_doc` 支持 `ROADMAP.md` / `TASKS.md` / `STATUS.md` / `docs/plans/*.md`；派单优先引用 `#slug` 与 `AC:`）。",
     ].join("\n"));
     return parts.join("\n\n");
+  }
+
+  evaluatePreflight(
+    input: Omit<UnifiedPreflightInput, "trustTier" | "budgetStatus" | "cadenceState" | "nowIso" | "capabilities"> & {
+      trustTier?: TrustTier;
+      capabilities?: Partial<UnifiedPreflightInput["capabilities"]>;
+      nowIso?: string;
+    },
+  ): UnifiedPreflightVerdict {
+    const nowIso = input.nowIso ?? this.nowIsoFn();
+    const ledgerSnap = this.ledger.snapshotForCaller("owner_private");
+    const ownerRel = ledgerSnap.relationships.find((r) => r.subjectType === "owner_trust");
+    const trustTier = input.trustTier ?? ownerRel?.trustTier ?? "L1_whisper_prompt";
+    const budgetStatus = this.opts.localBudgets?.getBotBudgetStatus(
+      "default",
+      Date.parse(nowIso) || Date.now(),
+    ) ?? {
+      enabled: false,
+      lowReserve: false,
+      exhausted: false,
+    };
+    const hasLiveLlmEndpoint = input.capabilities?.hasLiveLlmEndpoint ?? this.hasLiveLlmEndpoint();
+    const onlineLocal = this.edgeHub.listNodes().some((n) => n.online);
+    const remoteAvailable = this.dispatcher.hasRemoteLauncherAvailable();
+    return evaluateCapabilityAndPolicyPreflight({
+      ...input,
+      trustTier,
+      budgetStatus,
+      cadenceState: { quietHoursActive: this.quietHoursActive },
+      capabilities: {
+        modeNoneOffline: input.capabilities?.modeNoneOffline ?? !hasLiveLlmEndpoint,
+        hasLiveLlmEndpoint,
+        searchAvailable: input.capabilities?.searchAvailable ?? false,
+        remoteAgyAvailable: input.capabilities?.remoteAgyAvailable ?? remoteAvailable,
+        localNodeOnline: input.capabilities?.localNodeOnline ?? onlineLocal,
+        ...input.capabilities,
+      },
+      nowIso,
+    });
+  }
+
+  quarantineDomainPack(packId: string, reason: string): void {
+    this.simStore.quarantineDomainPack(packId, reason, this.nowIsoFn());
+  }
+
+  restoreDomainPack(packId: string): boolean {
+    return this.simStore.restoreDomainPack(packId, this.nowIsoFn());
   }
 }

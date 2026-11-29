@@ -83,3 +83,6 @@ export * from "./panoramic-confidant.js";
 export * from "./director-synergy-orchestrator.js";
 export * from "./gemini-connected-mcp.js";
 export * from "./gemini-takeout-importer.js";
+export * from "./policy-and-preflight-kernel.js";
+export * from "./domain-packs.js";
+

@@ -256,14 +256,22 @@ export class PostTurnDigester {
           this.opts.ledger.snapshotForCaller("owner_private").guardrails.map((g) => g.statement.trim()),
         );
         for (const sec of secretDirectives) {
+          const secHash = crypto.createHash("sha256").update(sec.guardrailStatement, "utf8").digest("hex").slice(0, 10);
+          const extraTags = [
+            "secret_redline",
+            "owner_only",
+            ...(sec.targetPeerHint ? [`withhold_from:${sec.targetPeerHint}`] : []),
+          ];
           if (!existingStatements.has(sec.guardrailStatement.trim())) {
             try {
               this.opts.ledger.addGuardrail(
                 {
+                  id: `secret-${secHash}`,
                   partition: "personal_life",
                   kind: "hard_redline",
                   statement: sec.guardrailStatement,
                   evidenceSource: `owner_secret_directive:${turn.channel}`,
+                  extraTags,
                 },
                 now,
               );
@@ -272,23 +280,23 @@ export class PostTurnDigester {
               /* ignore duplicate or invalid guardrail */
             }
           }
-          if (atlas) {
-            const secHash = crypto.createHash("sha256").update(sec.guardrailStatement, "utf8").digest("hex").slice(0, 10);
-            const secNodeId = `guard:secret-${secHash}`;
+          const secNodeId = `guard:secret-${secHash}`;
+          createdNodeIds.add(secNodeId);
+          if (atlas && !this.opts.ledger.hasAtlasBacking()) {
             const prevReinf = snapshotPreReinf(secNodeId);
-            createdNodeIds.add(secNodeId);
             stagedAtlasNodes.set(secNodeId, {
               targetReinf: prevReinf + 1,
               input: {
                 id: secNodeId,
                 plane: "owner_life",
-                stratum: "verified_fact",
+                stratum: "crystallized_wisdom",
                 kind: "guardrail",
                 name: sec.targetPeerHint ? `对${sec.targetPeerHint}保密红线` : "人际保密硬红线",
                 summary: sec.guardrailStatement,
-                tags: ["secret_redline", "owner_only", ...(sec.targetPeerHint ? [`withhold_from:${sec.targetPeerHint}`] : [])],
+                tags: extraTags,
                 principalAcl: ["owner:M"],
                 sourceTrust: "owner_confirmed",
+                decayPolicy: "never",
               },
             });
           }
@@ -352,7 +360,7 @@ export class PostTurnDigester {
       }
       if (nodes.length > 0) {
         const delta: KGDelta = { nodes, edges };
-        const applied = this.opts.knowledgeGraph.applyDelta(delta, now);
+        const applied = this.opts.knowledgeGraph.applyDelta(delta, now, { suppressSubscribers: Boolean(atlas) });
         deterministicNodes = applied.upsertedNodes;
         this.opts.onNodeDelta?.(delta, turn.channel);
       }
@@ -390,7 +398,7 @@ export class PostTurnDigester {
               },
             ],
           };
-          this.opts.knowledgeGraph.applyDelta(reinforceDelta, now);
+          this.opts.knowledgeGraph.applyDelta(reinforceDelta, now, { suppressSubscribers: Boolean(atlas) });
           this.opts.onNodeDelta?.(reinforceDelta, turn.channel);
           deterministicReinforcedWorkflows += 1;
           reinforcedIds.add(wf.id);
@@ -554,7 +562,9 @@ export class PostTurnDigester {
                 preNodeExisting.set(n.id, atlas.getNode(n.id));
               }
             }
-            const applied = this.opts.knowledgeGraph.applyDelta(safeDelta, now);
+            const applied = this.opts.knowledgeGraph.applyDelta(safeDelta, now, {
+              suppressSubscribers: Boolean(atlas),
+            });
             deepExtractedNodes = applied.upsertedNodes;
             deepExtractedEdges = applied.upsertedEdges;
             this.opts.onNodeDelta?.(safeDelta, turn.channel);

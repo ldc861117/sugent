@@ -4,6 +4,7 @@ import type { DispatchOutcome } from "./antigravity-dispatcher.js";
 import type { CommandExecutionOutcome } from "./concierge-dispatcher.js";
 import type { ConciergeChannelKind } from "./concierge-envelope.js";
 import type { SugentKnowledgeGraph } from "./knowledge-graph.js";
+import { getDefaultDomainPackRegistry, type DomainPackRegistry } from "./domain-packs.js";
 import type { PendingGateStorePort } from "./stereoscopic-atlas.js";
 import type { StewardWorkbenchLike } from "./steward-conversation.js";
 import type {
@@ -468,7 +469,7 @@ const LLM_TOOLS = [
           pauseId: { type: "string", description: "待拍板暂停卡 ID" },
           releaseId: { type: "string", description: "待签批上线交卷卡 ID" },
           topicKey: { type: "string", description: "代拍纠偏主题键" },
-          projectQuery: { type: "string", description: "按项目名称或关键词筛选项目（如 airtoken、sugent、Andy-web、self-a-web）" },
+          projectQuery: { type: "string", description: "按项目名称、仓库别名或领域关键词筛选项目" },
           docPath: { type: "string", description: "action='read_doc' 时的治理文档相对路径，默认 ROADMAP.md，也可为 TASKS.md、STATUS.md、AGENTS.md 或 docs/plans/*.md" },
           title: { type: "string", description: "排期或派单草案标题" },
           summary: { type: "string", description: "草案具体内容与验收要点" },
@@ -615,6 +616,7 @@ function buildSystemPrompt(
   wb: StewardWorkbenchLike,
   userText = "",
   portrait?: HolisticOwnerPortrait,
+  domainPacks?: DomainPackRegistry,
 ): string {
   const goals = wb.ledger.goals.filter((g) => g.status === "active").map((g, i) => `${i + 1}. ${g.title}（${g.northStarCriterion}）`);
   const commits = wb.ledger.commitments.filter((c) => c.status === "open" || c.status === "waiting_review").slice(0, 8).map((c) => `- ${c.summary} (${c.counterpartyOrRef})`);
@@ -644,6 +646,9 @@ function buildSystemPrompt(
     calibratedLessons: wb.mindJournal?.calibratedLessons,
     loyalDissentSignal: wb.loyalDissent ?? null,
   });
+  const packTail = (domainPacks ?? getDefaultDomainPackRegistry()).buildProgressiveTailMarkdown({
+    queryText: userText,
+  });
 
   return [
     charterBlock,
@@ -653,7 +658,7 @@ function buildSystemPrompt(
     "敏锐知己立体认知准则：一阶客观事实必须先调工具核实、绝不编造；但当主人询问你对他的了解或寻求人生/关系/全局取舍建议时，绝不可当只会盘点项目清单的书记员，必须结合他的作品意义、红线取舍与双人关系沉淀（duo-site 共创星晶与 M 侧记录），主动做立体的二阶性格与意图侧写（坦诚标明“这是我读出来的你，欢迎纠偏”），并在合适气口顺势问 1~2 个具体小好奇，严禁甩出“请填写职业/习惯/目标/雷区”问卷。",
     duoRelevance.promptDirective,
     "跨天全渠道记忆铁律：当主人询问“昨天我们聊了什么”、“上次提过的某件事”、“前几天讨论的方案”等历史对话时，必须第一时间调用 recall_chat_history 检索微信与网页端真实历史对话记录，绝不可声称“日常对话不会跨天存留”。",
-    "管家统筹与编码触手分工铁律：你的定位是顶层协调者与大管家，不亲自下场硬写业务代码；当主人询问任意项目的最新进展、在运行项目、状态或路线图（如 airtoken、sugent、近期推进的项目）时，务必先调用 manage_ops_fleet(action='overview') 实时拉取看板态势。汇报时必须严格对齐看板语义：只有 runningNowProjects（此刻有会话正在跑）才叫“正在实时运行”，其余按看板分栏（施工中 / 待验收确认 / 门禁观测中 / 待开工 / 静默已折叠）如实区分，严禁把已纳管仓库总数或静默未建档仓库统称为“正在运行”！需要改代码时调用 dispatch_edge_antigravity 派单给对应节点触手执行。",
+    "管家统筹与编码触手分工铁律：你的定位是顶层协调者与大管家，不亲自下场硬写业务代码；当主人询问任意项目的最新进展、在运行项目、状态或路线图（如近期推进的工程项目）时，务必先调用 manage_ops_fleet(action='overview') 实时拉取看板态势。汇报时必须严格对齐看板语义：只有 runningNowProjects（此刻有会话正在跑）才叫“正在实时运行”，其余按看板分栏（施工中 / 待验收确认 / 门禁观测中 / 待开工 / 静默已折叠）如实区分，严禁把已纳管仓库总数或静默未建档仓库统称为“正在运行”！需要改代码时调用 dispatch_edge_antigravity 派单给对应节点触手执行。",
     "行动与认真劝阻准则：遇到查询目标/待办/档案/历史聊天/来信/开发项目、读取完整本地 .md 或报告全文、记录事项、更改目标、处理来信或派发开发任务时，务必先调用对应工具获取真实现场数据或执行状态变更再回答；工具返回 ok=false（例如触发 EARNEST_PUSHBACK_HOLD 冲动劝阻）时，必须站在全局认真拽住主人算清代价并给出替代建议，做诚实建议而非愚昧遵从。",
     ...(capBlock ? ["", capBlock] : []),
     ...(portrait && (duoRelevance.mode === "foreground_weave" || isSelfPortraitInquiry(userText))
@@ -715,6 +720,7 @@ function buildSystemPrompt(
       : []),
     `价值红线与墓碑：${guards.length ? guards.join("；") : "暂无"}`,
     `重要联系人：${contacts.length ? contacts.join("；") : "暂无"}`,
+    ...(packTail ? ["", packTail] : []),
   ].join("\n");
 }
 interface LlmToolCall {
@@ -736,6 +742,7 @@ export interface StewardLlmAgentOptions<TWorkbench extends StewardWorkbenchLike 
   getEndpoint: () => StewardLlmEndpoint | undefined;
   fetchImpl?: typeof fetch;
   toolsPort: StewardLlmToolsPort<TWorkbench>;
+  domainPacks?: DomainPackRegistry;
   recordUsageUsd?: (usd: number) => void;
   resolveRoutePlan?: (ctx: RoutingRequestContext) => RouteDecisionPlan | undefined;
   estimateCostUsd?: (modelId: string, usage: { inputTokens?: number; outputTokens?: number }) => number;
@@ -1515,7 +1522,7 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
     const channel: DropzoneChannel = input.channel ?? "web_ui";
     const wb = this.opts.toolsPort.getWorkbench(domain);
     const portrait = domain === "owner_private" ? this.opts.toolsPort.getHolisticOwnerPortrait?.() : undefined;
-    const sysPrompt = buildSystemPrompt(wb, this.currentTurnText, portrait);
+    const sysPrompt = buildSystemPrompt(wb, this.currentTurnText, portrait, this.opts.domainPacks);
     const histMsgs = (input.history ?? []).slice(-10).map((m) => ({ role: m.role, content: m.content }));
     const plan = this.resolveTurnPlan({ text: input.text, historyChars: histMsgs.reduce((s, m) => s + m.content.length, 0), systemPromptChars: sysPrompt.length, hasImages: input.hasImages, excludeTargetIds: input.excludeTargetIds, forceMinTier: input.forceMinTier });
     if (!plan) return { ok: false, fallbackReason: "no_endpoint" };

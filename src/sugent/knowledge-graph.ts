@@ -211,17 +211,27 @@ export function resolveUnifiedKnowledgeGraphDir(dataDir: string): string {
 export class SugentKnowledgeGraph {
   private nodes = new Map<string, KGNode>();
   private edges = new Map<string, KGEdge>();
+  private readonly isMemory: boolean;
   private readonly graphFile: string;
   private readonly journalFile: string;
+  private readonly deltaListeners = new Set<(delta: KGDelta, nowIso: string) => void>();
 
   constructor(readonly rootDir: string) {
-    this.graphFile = path.join(rootDir, "knowledge-graph.json");
-    this.journalFile = path.join(rootDir, "kg-journal.jsonl");
+    this.isMemory = rootDir === ":memory:";
+    this.graphFile = this.isMemory ? "" : path.join(rootDir, "knowledge-graph.json");
+    this.journalFile = this.isMemory ? "" : path.join(rootDir, "kg-journal.jsonl");
     this.load();
   }
 
+  subscribeDelta(listener: (delta: KGDelta, nowIso: string) => void): () => void {
+    this.deltaListeners.add(listener);
+    return () => {
+      this.deltaListeners.delete(listener);
+    };
+  }
+
   private load(): void {
-    if (!fs.existsSync(this.graphFile)) return;
+    if (this.isMemory || !fs.existsSync(this.graphFile)) return;
     try {
       const raw = JSON.parse(fs.readFileSync(this.graphFile, "utf8"));
       for (const n of raw.nodes ?? []) this.nodes.set(n.id, n);
@@ -232,6 +242,7 @@ export class SugentKnowledgeGraph {
   }
 
   save(): void {
+    if (this.isMemory) return;
     fs.mkdirSync(this.rootDir, { recursive: true, mode: 0o700 });
     const payload = {
       version: 1,
@@ -245,6 +256,7 @@ export class SugentKnowledgeGraph {
   }
 
   private appendJournal(event: Record<string, unknown>): void {
+    if (this.isMemory) return;
     fs.mkdirSync(this.rootDir, { recursive: true, mode: 0o700 });
     fs.appendFileSync(
       this.journalFile,
@@ -257,7 +269,11 @@ export class SugentKnowledgeGraph {
    * 增量合并智能体从对话或任务执行中提炼出的知识增量（KGDelta）
    * 内置密钥/隐私拦截：包含 API Key / 密码的节点或关系一律拒绝入图
    */
-  applyDelta(delta: KGDelta, now = new Date().toISOString()): { upsertedNodes: number; upsertedEdges: number } {
+  applyDelta(
+    delta: KGDelta,
+    now = new Date().toISOString(),
+    opts?: { suppressSubscribers?: boolean },
+  ): { upsertedNodes: number; upsertedEdges: number } {
     let upsertedNodes = 0;
     let upsertedEdges = 0;
 
@@ -317,6 +333,15 @@ export class SugentKnowledgeGraph {
     }
 
     this.save();
+    if (!opts?.suppressSubscribers) {
+      for (const listener of this.deltaListeners) {
+        try {
+          listener(delta, now);
+        } catch {
+          /* ignore subscriber error */
+        }
+      }
+    }
     return { upsertedNodes, upsertedEdges };
   }
 
@@ -612,6 +637,11 @@ export class SugentKnowledgeGraph {
     node.updatedAt = now;
     this.save();
     this.appendJournal({ op: "approve_skill_candidate", id: node.id });
+    for (const listener of this.deltaListeners) {
+      try {
+        listener({ nodes: [{ ...node, reinforcements: 0 }] }, now);
+      } catch { /* ignore */ }
+    }
     return true;
   }
 
@@ -622,6 +652,11 @@ export class SugentKnowledgeGraph {
     node.updatedAt = now;
     this.save();
     this.appendJournal({ op: "reject_skill_candidate", id: node.id });
+    for (const listener of this.deltaListeners) {
+      try {
+        listener({ nodes: [{ ...node, reinforcements: 0 }] }, now);
+      } catch { /* ignore */ }
+    }
     return true;
   }
 

@@ -1,0 +1,32 @@
+{
+  "packVersion": 1,
+  "packId": "airtoken-quant",
+  "title": "实盘量化与资金风控红线包",
+  "planeScope": ["domain_work", "owner_life"],
+  "membraneOperators": ["EnumCapsule", "DeidentifiedHeuristic"],
+  "policyConstraints": {
+    "minTrustTierForOutbound": "L2_suspend_approval",
+    "minTrustTierForAutonomousWrite": "L3_shadow_autonomous",
+    "allowedMembraneOperators": ["EnumCapsule", "DeidentifiedHeuristic"],
+    "forbidExternalRawRecall": true,
+    "requireConfirmedStatusAndAcForMacroCoding": true,
+    "allowExecutableHooks": false,
+    "grantPublicPlaneAccess": false
+  },
+  "repoRiskRules": {
+    "publicSurfaceKeywords": [],
+    "coreBaseKeywords": ["airtoken", "quant", "trading", "vault", "treasury"]
+  },
+  "projectRoleRules": [
+    {
+      "keywords": ["airtoken", "quant", "trade", "solana", "vault"],
+      "roleDescription": "你在高确定性风控与实盘策略闭环上的商业/量化试验场",
+      "facet": "capital_risk"
+    }
+  ],
+  "synonymGroups": [
+    ["金库", "跨链金库", "双链金库", "vault", "airtoken"],
+    ["止损", "最大回撤", "熔断阈值", "drawdown", "risk-limit"]
+  ],
+  "skillTailMarkdown": "### [DomainPack: airtoken-quant · 实盘资金与风控铁律]\n- 凡涉及实盘仓位、金库划转、杠杆倍数或风控阈值变更，一律锁死 `requires_approval` 并要求二次哈希确认，严禁静默代执行。\n- 对外跨面投射严禁泄露实盘本金规模、钱包地址、策略参数或底牌仓位。"
+}

@@ -132,6 +132,8 @@ export interface DismissDigestResult {
 
 export interface GroupChatScribeOptions {
   dataDir: string;
+  atlas?: import("./stereoscopic-atlas.js").AtlasKvStorePort;
+  atlasOnly?: boolean;
   whitelistedGroupIds?: Iterable<string>;
   maxMessagesPerGroup?: number;
   ownerAliases?: readonly string[];
@@ -395,6 +397,8 @@ function writeAtomicJson600(filePath: string, data: unknown): void {
 
 export class GroupChatScribe {
   private readonly statePath: string;
+  private readonly atlas?: import("./stereoscopic-atlas.js").AtlasKvStorePort;
+  private readonly atlasOnly: boolean;
   private readonly whitelistedGroups = new Set<string>();
   private readonly maxMessagesPerGroup: number;
   private readonly defaultOwnerAliases: string[];
@@ -405,6 +409,8 @@ export class GroupChatScribe {
 
   constructor(opts: GroupChatScribeOptions) {
     this.statePath = path.join(opts.dataDir, GROUP_SCRIBE_STATE_SUBDIR, GROUP_SCRIBE_STATE_FILENAME);
+    this.atlas = opts.atlas;
+    this.atlasOnly = Boolean(opts.atlasOnly && opts.atlas);
     for (const gid of opts.whitelistedGroupIds ?? []) {
       const trimmed = String(gid ?? "").trim();
       if (trimmed) this.whitelistedGroups.add(trimmed);
@@ -445,21 +451,35 @@ export class GroupChatScribe {
     }
   }
 
+  private applyParsedState(parsed: Partial<PersistedScribeState>): void {
+    for (const [gid, gState] of Object.entries(parsed.groups ?? {})) {
+      if (!gState || typeof gState !== "object") continue;
+      this.groups.set(gid, {
+        groupId: gState.groupId || gid,
+        groupName: gState.groupName || gid,
+        messages: Array.isArray(gState.messages) ? gState.messages : [],
+        seenMessageIds: Array.isArray(gState.seenMessageIds) ? gState.seenMessageIds : [],
+      });
+    }
+    for (const d of parsed.digests ?? []) {
+      if (d?.digestId) this.digests.set(d.digestId, d);
+    }
+  }
+
   private loadFromDisk(): void {
+    if (this.atlas) {
+      const kv = this.atlas.getKvRecord<Partial<PersistedScribeState>>("group_scribe", "default");
+      if (kv?.payload) {
+        this.applyParsedState(kv.payload);
+        return;
+      }
+    }
     if (!fs.existsSync(this.statePath)) return;
     try {
       const parsed = JSON.parse(fs.readFileSync(this.statePath, "utf8")) as Partial<PersistedScribeState>;
-      for (const [gid, gState] of Object.entries(parsed.groups ?? {})) {
-        if (!gState || typeof gState !== "object") continue;
-        this.groups.set(gid, {
-          groupId: gState.groupId || gid,
-          groupName: gState.groupName || gid,
-          messages: Array.isArray(gState.messages) ? gState.messages : [],
-          seenMessageIds: Array.isArray(gState.seenMessageIds) ? gState.seenMessageIds : [],
-        });
-      }
-      for (const d of parsed.digests ?? []) {
-        if (d?.digestId) this.digests.set(d.digestId, d);
+      this.applyParsedState(parsed);
+      if (this.atlasOnly && this.atlas) {
+        this.persist();
       }
     } catch {
       // ignore corrupted state cache
@@ -471,13 +491,19 @@ export class GroupChatScribe {
     for (const [gid, g] of this.groups.entries()) {
       groupsObj[gid] = g;
     }
+    const now = this.nowIsoFn();
     const payload: PersistedScribeState = {
       version: 1,
-      updatedAtIso: this.nowIsoFn(),
+      updatedAtIso: now,
       groups: groupsObj,
       digests: Array.from(this.digests.values()),
     };
-    writeAtomicJson600(this.statePath, payload);
+    if (this.atlas) {
+      this.atlas.upsertKvRecord("group_scribe", "default", payload, now, false);
+    }
+    if (!this.atlasOnly) {
+      writeAtomicJson600(this.statePath, payload);
+    }
   }
 
   recordGroupMessage(input: RecordGroupMessageInput): RecordGroupMessageResult {

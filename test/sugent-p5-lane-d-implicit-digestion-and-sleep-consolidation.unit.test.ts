@@ -136,17 +136,30 @@ describe("Wave P5.4 (Lane D) — Dual-Track Implicit Feedback Digestion & Garden
       expect(falsifiedDeadlock?.outcome).toBe("falsified");
       expect(falsifiedDeadlock?.entry.id).toBe(hypDeadlock.id);
 
-      // Implicit confirmation about 三行摘要 + 张总 hits hypBrief and crystallizes (ownerEndorsed on im_owner)
+      // Implicit confirmation about 三行摘要 + 张总 hits hypBrief -> 2/3 confirmations in sandbox (P9.1c anti-sycophancy: requires >=3 confirmations)
       const confirmedBrief = loop.digestUserFeedbackTurn(
         {
           userText: "照上次三行摘要的路子发过去，张总秒回拍板了",
           surface: "im_owner",
+          sessionKey: "sess-2",
         },
         "2026-11-28T09:10:00Z",
       );
       expect(confirmedBrief?.outcome).toBe("confirmed");
       expect(confirmedBrief?.entry.id).toBe(hypBrief.id);
-      expect(confirmedBrief?.entry.status).toBe("crystallized");
+      expect(confirmedBrief?.entry.confirmations).toBe(2);
+      expect(confirmedBrief?.entry.status).toBe("sandbox");
+
+      const confirmedBrief3 = loop.digestUserFeedbackTurn(
+        {
+          userText: "沿用上次三行摘要的路子汇报，张总当场拍板通过了",
+          surface: "im_owner",
+          sessionKey: "sess-3",
+        },
+        "2026-11-29T09:10:00Z",
+      );
+      expect(confirmedBrief3?.entry.confirmations).toBe(3);
+      expect(confirmedBrief3?.entry.status).toBe("crystallized");
       expect(atlas.getNode(hypBrief.id)?.stratum).toBe("crystallized_wisdom");
     } finally {
       atlas.close();
@@ -235,7 +248,8 @@ describe("Wave P5.4 (Lane D) — Dual-Track Implicit Feedback Digestion & Garden
       expect(t1Res.reconciled).toHaveLength(1);
       expect(t1Res.reconciled[0]?.channel).toBe("tier1_assessor");
       expect(t1Res.reconciled[0]?.entry.id).toBe(hypSubtle.id);
-      expect(t1Res.reconciled[0]?.entry.status).toBe("crystallized");
+      expect(t1Res.reconciled[0]?.entry.confirmations).toBe(2);
+      expect(t1Res.reconciled[0]?.entry.status).toBe("sandbox");
       // Low confidence match (0.45 < 0.65) remained untouched in sandbox
       expect(loop.listEntries().find((e) => e.id === hypLowConf.id)?.status).toBe("sandbox");
 

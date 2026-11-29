@@ -1220,10 +1220,17 @@ async function evaluateSuiteC(tmpRoot: string): Promise<{ baseline: SuiteCMetric
       { userText: "参谋下策略", assistantReply: fc.assistantReply, surface: "im_owner" },
       "2026-11-28T10:00:00Z",
     );
-    const dual = await loop.digestTurnFeedbackDualTrack(
-      { userText: fc.userFeedback, surface: "im_owner" },
+    let dual = await loop.digestTurnFeedbackDualTrack(
+      { userText: fc.userFeedback, surface: "im_owner", sessionKey: "eval-s2" },
       "2026-11-28T10:05:00Z",
     );
+    if (fc.expectStatus === "crystallized" && dual.reconciled[0]?.outcome === "confirmed") {
+      // P9.1c Promotable anti-sycophancy: AI hypotheses require >= 3 independent session confirmations
+      dual = await loop.digestTurnFeedbackDualTrack(
+        { userText: fc.userFeedback, surface: "im_owner", sessionKey: "eval-s3" },
+        "2026-11-29T10:05:00Z",
+      );
+    }
     const digested = dual.reconciled[0];
     if (
       recorded &&

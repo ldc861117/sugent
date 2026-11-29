@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgyExecutionMode } from "./antigravity-dispatcher.js";
 import type { LiveExecutionPulse } from "./antigravity-artifacts.js";
+import { getDefaultDomainPackRegistry } from "./domain-packs.js";
 import type { EdgeRecentSessionSummary } from "./edge-tentacle-hub.js";
 import type { OpsRepoGitSyncSummary, OpsStewardProjectItem } from "./ops-bridge-client.js";
 import type { EpistemicDigestionLoop } from "./silicon-identity-core.js";
@@ -454,8 +455,6 @@ export function decideExecutionEnvironment(input: {
   };
 }
 
-const PUBLIC_SURFACE_REPO_RE = /\b(?:andy-web|self-a-web|duo-site|bigfive-duo|website|portal|landing|blog)\b/i;
-const CORE_BASE_REPO_RE = /\b(?:airtoken|agy-fleet-config|sugent|quant|trading)\b/i;
 const PUBLIC_OR_CORE_PATH_RE = /^(?:ui\/|public\/|pages\/|components\/|src\/sugent\/|deploy\/|hooks\/|services\/)/i;
 const SENSITIVE_ASK_RE =
   /(?:删除|覆盖|强推|上线|发布|生产|资金|实盘|密钥|权限|官网|双人站|文案|视觉|UI|布局|红线|架构|协议|push|deploy|delete|drop)/i;
@@ -466,11 +465,13 @@ export function isCoreOrPublicSurface(input: {
   summaryText?: string;
 }): { required: boolean; reasons: string[] } {
   const reasons: string[] = [];
+  const packReg = getDefaultDomainPackRegistry();
   for (const p of input.projects) {
     const idStr = `${p.projectKey} ${p.displayName ?? ""}`;
-    if (p.domain === "content_brand" || PUBLIC_SURFACE_REPO_RE.test(idStr)) {
+    const classified = packReg.classifyRepoRisk(idStr);
+    if (p.domain === "content_brand" || classified.isPublicSurface) {
       reasons.push(`公开展示项目（${p.displayName || p.projectKey}）`);
-    } else if (p.domain === "quant_trading" || CORE_BASE_REPO_RE.test(idStr)) {
+    } else if (p.domain === "quant_trading" || classified.isCoreBase) {
       reasons.push(`核心底座/实盘项目（${p.displayName || p.projectKey}）`);
     }
   }

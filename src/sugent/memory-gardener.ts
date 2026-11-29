@@ -14,9 +14,11 @@ import { looksSecret } from "../agent/memory.js";
 import type { RoundTraceProjection } from "./causal-ledger.js";
 import type { KGDelta, KGEdge, SugentKnowledgeGraph } from "./knowledge-graph.js";
 import type { EpistemicDigestionLoop } from "./silicon-identity-core.js";
+import { containsHighCoverageSecret } from "./policy-and-preflight-kernel.js";
 import {
   tokenizeForSearch,
   type AtlasEdgeInput,
+  type AtlasKvStorePort,
   type AtlasNode,
   type AtlasNodeInput,
   type GraphPlaneId,
@@ -326,6 +328,7 @@ export interface GardenerSandboxState {
   updatedAtIso: string;
   surpriseMomentum: number;
   lastRunAtIso: string;
+  lastWeeklyCalibrationAtIso?: string;
   hypotheses: GardenerSandboxHypothesis[];
   lastReport?: GoalActionDriftReport;
   lastCalibrationLines?: [string, string, string];
@@ -358,13 +361,54 @@ function cloneLastSleepSummary(
   };
 }
 
+export interface GardenerStateStoreOptions {
+  stewardDir: string;
+  atlas?: AtlasKvStorePort & { dbFilePath?: string };
+  atlasOnly?: boolean;
+}
+
 export class GardenerStateStore {
   readonly filePath: string;
+  private readonly legacyFilePath: string;
+  private readonly atlas?: AtlasKvStorePort & { dbFilePath?: string };
+  private readonly atlasOnly: boolean;
   private state: GardenerSandboxState;
 
-  constructor(stewardDir: string) {
-    this.filePath = path.join(path.resolve(stewardDir), "gardener-sandbox.json");
+  constructor(stewardDirOrOpts: string | GardenerStateStoreOptions) {
+    const opts: GardenerStateStoreOptions =
+      typeof stewardDirOrOpts === "string"
+        ? { stewardDir: stewardDirOrOpts }
+        : stewardDirOrOpts;
+    this.legacyFilePath = path.join(path.resolve(opts.stewardDir), "gardener-sandbox.json");
+    this.atlas = opts.atlas;
+    this.atlasOnly = Boolean(opts.atlasOnly && opts.atlas);
+    this.filePath =
+      this.atlasOnly && opts.atlas?.dbFilePath ? opts.atlas.dbFilePath : this.legacyFilePath;
     this.state = this.load();
+  }
+
+  private hydrateState(raw: Partial<GardenerSandboxState>, fallback: GardenerSandboxState): GardenerSandboxState {
+    return {
+      version: 1,
+      updatedAtIso: typeof raw.updatedAtIso === "string" ? raw.updatedAtIso : fallback.updatedAtIso,
+      surpriseMomentum:
+        typeof raw.surpriseMomentum === "number" && Number.isFinite(raw.surpriseMomentum) ? raw.surpriseMomentum : 0,
+      lastRunAtIso: typeof raw.lastRunAtIso === "string" ? raw.lastRunAtIso : fallback.lastRunAtIso,
+      ...(typeof raw.lastWeeklyCalibrationAtIso === "string"
+        ? { lastWeeklyCalibrationAtIso: raw.lastWeeklyCalibrationAtIso }
+        : {}),
+      hypotheses: Array.isArray(raw.hypotheses) ? raw.hypotheses : [],
+      ...(raw.lastReport ? { lastReport: raw.lastReport } : {}),
+      ...(Array.isArray(raw.lastCalibrationLines) && raw.lastCalibrationLines.length === 3
+        ? { lastCalibrationLines: raw.lastCalibrationLines as [string, string, string] }
+        : {}),
+      ...(Array.isArray(raw.pendingDisambiguationCards)
+        ? { pendingDisambiguationCards: raw.pendingDisambiguationCards.map(cloneDisambiguationCard) }
+        : {}),
+      ...(raw.lastSleepConsolidation
+        ? { lastSleepConsolidation: cloneLastSleepSummary(raw.lastSleepConsolidation) }
+        : {}),
+    };
   }
 
   load(): GardenerSandboxState {
@@ -375,31 +419,24 @@ export class GardenerStateStore {
       lastRunAtIso: new Date(0).toISOString(),
       hypotheses: [],
     };
-    if (!fs.existsSync(this.filePath)) {
+    if (this.atlas) {
+      const kv = this.atlas.getKvRecord<Partial<GardenerSandboxState>>("gardener_state", "default");
+      if (kv?.payload && typeof kv.payload === "object") {
+        this.state = this.hydrateState(kv.payload, fallback);
+        return this.getState();
+      }
+    }
+    if (!fs.existsSync(this.legacyFilePath)) {
       this.state = fallback;
       return { ...fallback, hypotheses: [] };
     }
     try {
-      const raw = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as Partial<GardenerSandboxState>;
-      const loaded: GardenerSandboxState = {
-        version: 1,
-        updatedAtIso: typeof raw.updatedAtIso === "string" ? raw.updatedAtIso : fallback.updatedAtIso,
-        surpriseMomentum:
-          typeof raw.surpriseMomentum === "number" && Number.isFinite(raw.surpriseMomentum) ? raw.surpriseMomentum : 0,
-        lastRunAtIso: typeof raw.lastRunAtIso === "string" ? raw.lastRunAtIso : fallback.lastRunAtIso,
-        hypotheses: Array.isArray(raw.hypotheses) ? raw.hypotheses : [],
-        ...(raw.lastReport ? { lastReport: raw.lastReport } : {}),
-        ...(Array.isArray(raw.lastCalibrationLines) && raw.lastCalibrationLines.length === 3
-          ? { lastCalibrationLines: raw.lastCalibrationLines as [string, string, string] }
-          : {}),
-        ...(Array.isArray(raw.pendingDisambiguationCards)
-          ? { pendingDisambiguationCards: raw.pendingDisambiguationCards.map(cloneDisambiguationCard) }
-          : {}),
-        ...(raw.lastSleepConsolidation
-          ? { lastSleepConsolidation: cloneLastSleepSummary(raw.lastSleepConsolidation) }
-          : {}),
-      };
+      const raw = JSON.parse(fs.readFileSync(this.legacyFilePath, "utf8")) as Partial<GardenerSandboxState>;
+      const loaded = this.hydrateState(raw, fallback);
       this.state = loaded;
+      if (this.atlasOnly && this.atlas) {
+        this.atlas.upsertKvRecord("gardener_state", "default", loaded, loaded.updatedAtIso, true);
+      }
       return this.getState();
     } catch {
       this.state = fallback;
@@ -408,14 +445,14 @@ export class GardenerStateStore {
   }
 
   save(state: GardenerSandboxState): GardenerSandboxState {
-    const dir = path.dirname(this.filePath);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.chmodSync(dir, 0o700);
     const normalized: GardenerSandboxState = {
       version: 1,
       updatedAtIso: state.updatedAtIso,
       surpriseMomentum: state.surpriseMomentum,
       lastRunAtIso: state.lastRunAtIso,
+      ...(typeof state.lastWeeklyCalibrationAtIso === "string"
+        ? { lastWeeklyCalibrationAtIso: state.lastWeeklyCalibrationAtIso }
+        : {}),
       hypotheses: state.hypotheses.map((h) => ({ ...h })),
       ...(state.lastReport ? { lastReport: { ...state.lastReport } } : {}),
       ...(state.lastCalibrationLines
@@ -428,10 +465,18 @@ export class GardenerStateStore {
         ? { lastSleepConsolidation: cloneLastSleepSummary(state.lastSleepConsolidation) }
         : {}),
     };
-    const tmp = `${this.filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(normalized, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    fs.chmodSync(tmp, 0o600);
-    fs.renameSync(tmp, this.filePath);
+    if (this.atlas) {
+      this.atlas.upsertKvRecord("gardener_state", "default", normalized, normalized.updatedAtIso, true);
+    }
+    if (!this.atlasOnly) {
+      const dir = path.dirname(this.legacyFilePath);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(dir, 0o700);
+      const tmp = `${this.legacyFilePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+      fs.writeFileSync(tmp, `${JSON.stringify(normalized, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+      fs.chmodSync(tmp, 0o600);
+      fs.renameSync(tmp, this.legacyFilePath);
+    }
     this.state = normalized;
     return this.getState();
   }
@@ -439,6 +484,9 @@ export class GardenerStateStore {
   getState(): GardenerSandboxState {
     return {
       ...this.state,
+      ...(typeof this.state.lastWeeklyCalibrationAtIso === "string"
+        ? { lastWeeklyCalibrationAtIso: this.state.lastWeeklyCalibrationAtIso }
+        : {}),
       hypotheses: this.state.hypotheses.map((h) => ({ ...h })),
       ...(this.state.lastReport ? { lastReport: { ...this.state.lastReport } } : {}),
       ...(this.state.lastCalibrationLines
@@ -1111,11 +1159,12 @@ export function runAtlasSleepConsolidation(params: {
     const principalAcl: PrincipalId[] =
       intersectedAcl.length > 0 ? Array.from(new Set(intersectedAcl)) : ["owner:M"];
 
-    const distinctSummaries = Array.from(
-      new Set(eligibleMembers.map((m) => m.summary.trim()).filter(Boolean)),
+    const distinctClauses = deduplicateCoherentClauses(
+      eligibleMembers.map((m) => m.summary.trim()).filter(Boolean),
+      6,
     );
-    const summary = `【${cluster.topicKey} 归纳结晶（综合 ${eligibleMembers.length} 条互恰记忆）】${distinctSummaries.slice(0, 6).join("；")}`;
-    if (looksSecret(`${cluster.topicKey}\n${summary}`)) continue;
+    const summary = `【${cluster.topicKey} 归纳结晶（综合 ${eligibleMembers.length} 条互恰记忆）】${distinctClauses.join("；")}`;
+    if (looksSecret(`${cluster.topicKey}\n${summary}`) || containsHighCoverageSecret(summary)) continue;
 
     const reinfDelta = existingSyn
       ? Math.max(0, eligibleMembers.length - existingSyn.reinforcements)
@@ -1131,6 +1180,7 @@ export function runAtlasSleepConsolidation(params: {
       principalAcl,
       confidence: 0.92,
       sourceTrust: "deterministic_gate",
+      decayPolicy: "never",
       reinforcements: reinfDelta,
     };
 
@@ -1190,6 +1240,130 @@ export function runAtlasSleepConsolidation(params: {
     disambiguationCards,
     expiredSandboxIds: Array.from(expiredSet),
     archivedNoiseEdgeIds,
+  };
+}
+
+function deduplicateCoherentClauses(summaries: readonly string[], maxClauses = 6): string[] {
+  const seenNorm = new Set<string>();
+  const clauses: string[] = [];
+  for (const rawSummary of summaries) {
+    for (const part of rawSummary.split(/[。；;\n]+/)) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const norm = trimmed.toLowerCase().replace(/\s+/g, "");
+      if (seenNorm.has(norm)) continue;
+      const redundantIdx = clauses.findIndex((existing) => {
+        const exNorm = existing.toLowerCase().replace(/\s+/g, "");
+        return exNorm.includes(norm) || norm.includes(exNorm);
+      });
+      if (redundantIdx >= 0) {
+        if (trimmed.length > clauses[redundantIdx]!.length) {
+          clauses[redundantIdx] = trimmed;
+          seenNorm.add(norm);
+        }
+        continue;
+      }
+      seenNorm.add(norm);
+      clauses.push(trimmed);
+      if (clauses.length >= maxClauses) return clauses;
+    }
+  }
+  return clauses;
+}
+
+/**
+ * Wave P9.1c: 受控 `steward` 模型睡眠语义归纳（保留确定性冲突拦截与 `mode: "none"` 离线退路）。
+ * - 遇到同簇数值/极性冲突仍 100% 熔断产出 `disambiguationCards`，严禁让模型擅自调和互斥事实；
+ * - 对零冲突互恰簇，优先经中立网关 `steward` 角色提炼 <=180 字高信噪比结晶，离线或异常时无缝保留确定性去重结果。
+ */
+export async function runAtlasSleepConsolidationAsync(
+  params: Parameters<typeof runAtlasSleepConsolidation>[0] & {
+    stewardCompleteFn?: (systemPrompt: string, userPrompt: string) => Promise<string | undefined>;
+  },
+): Promise<SleepConsolidationOutput> {
+  const base = runAtlasSleepConsolidation(params);
+  if (!base.triggered || base.crystallizedNodes.length === 0 || typeof params.stewardCompleteFn !== "function") {
+    return base;
+  }
+
+  const systemPrompt = [
+    "你是 Sugent 离线记忆园丁（steward 角色）。请将同一主题下多条已核验、零冲突的碎片记忆，归纳为 1 段 <=160 字的紧凑事实准则。",
+    "硬性约束：1) 保留所有关键数值、门槛与边界条件，绝不编造；2) 严禁输出任何密钥或口套寒暄；3) 只输出归纳正文一行，不带 Markdown 标题。",
+  ].join("\n");
+
+  const upgradedNodes: AtlasNode[] = [];
+  for (const synNode of base.crystallizedNodes) {
+    const topicTag = synNode.tags.find((t) => t.startsWith("topic:"))?.slice("topic:".length) ?? synNode.name;
+    const memberIds = params.atlas
+      .activeEdges(synNode.plane)
+      .filter((e) => e.from === synNode.id && e.relation === "synthesized_from")
+      .map((e) => e.to);
+    const members = memberIds
+      .map((id) => params.atlas.getNode(id))
+      .filter((n): n is AtlasNode => Boolean(n));
+    if (members.length < 3) {
+      upgradedNodes.push(synNode);
+      continue;
+    }
+
+    const userPrompt = [
+      `主题：${topicTag}（平面：${synNode.plane}）`,
+      "互恰证据：",
+      ...members.slice(0, 8).map((m, idx) => `${idx + 1}. ${m.name}：${m.summary}`),
+    ].join("\n");
+
+    let candidateText: string | undefined;
+    try {
+      candidateText = (await params.stewardCompleteFn(systemPrompt, userPrompt))?.trim();
+    } catch {
+      candidateText = undefined;
+    }
+
+    if (!candidateText || candidateText.length < 8) {
+      upgradedNodes.push(synNode);
+      continue;
+    }
+    const compact = candidateText.replace(/\s*\n+\s*/g, "；").slice(0, 200);
+    const fullSummary = `【${topicTag} 归纳结晶（综合 ${members.length} 条互恰记忆）】${compact}`;
+    if (looksSecret(fullSummary) || containsHighCoverageSecret(fullSummary)) {
+      upgradedNodes.push(synNode);
+      continue;
+    }
+    const hasInducedConflict = members.some((m) =>
+      Boolean(detectPairwiseMemoryConflict({ name: synNode.name, summary: fullSummary }, m, topicTag)),
+    );
+    if (hasInducedConflict) {
+      upgradedNodes.push(synNode);
+      continue;
+    }
+
+    params.atlas.applyDelta(
+      {
+        nodes: [
+          {
+            id: synNode.id,
+            plane: synNode.plane,
+            stratum: "crystallized_wisdom",
+            kind: "canon",
+            name: synNode.name,
+            summary: fullSummary,
+            tags: [...synNode.tags],
+            principalAcl: [...synNode.principalAcl],
+            confidence: 0.94,
+            sourceTrust: "owner_endorsed",
+            decayPolicy: "never",
+            reinforcements: 0,
+          },
+        ],
+      },
+      params.nowIso,
+    );
+    upgradedNodes.push(params.atlas.getNode(synNode.id) ?? synNode);
+  }
+
+  return {
+    ...base,
+    crystallizedNodes: upgradedNodes,
   };
 }
 

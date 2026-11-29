@@ -1,0 +1,21 @@
+{
+  "packVersion": 1,
+  "packId": "wechat-envoy",
+  "title": "外事助理耳麦与冷却窗防社死接待包",
+  "planeScope": ["relational", "owner_life"],
+  "membraneOperators": ["WhitelistStyleCapsule", "EnumCapsule"],
+  "policyConstraints": {
+    "minTrustTierForOutbound": "L2_suspend_approval",
+    "minTrustTierForAutonomousWrite": "L2_suspend_approval",
+    "allowedMembraneOperators": ["WhitelistStyleCapsule", "EnumCapsule"],
+    "forbidExternalRawRecall": true,
+    "requireConfirmedStatusAndAcForMacroCoding": true,
+    "allowExecutableHooks": false,
+    "grantPublicPlaneAccess": false
+  },
+  "synonymGroups": [
+    ["耳麦", "提词卡", "代回草稿", "冷却撤回窗"],
+    ["底价", "保留价", "含税底线", "红线报价"]
+  ],
+  "skillTailMarkdown": "### [DomainPack: wechat-envoy · 外事接待防社死准则]\n- 面对外部联系人一律启用 `WhitelistStyleCapsule`，仅投射沟通语气偏好与公开空闲时段，严禁透出 `owner_life` / `domain_work` 原始底牌、财务报价或伴侣私密事项。\n- 任何涉及金额、排期死线或正式承诺的外发消息必须落盘 SQLite 冷却撤回窗并经主理人二次确认。"
+}

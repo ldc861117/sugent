@@ -88,9 +88,10 @@ function buildCalibratedLessonsFromEntries(entries: readonly EpistemicJudgmentEn
 export function createAtlasMindSyncPort(params: {
   atlas: StereoscopicAtlas;
   mindJournalPath?: string;
+  atlasOnly?: boolean;
   onMindJournalImported?: () => void;
 }): AtlasMindSyncPort {
-  const { atlas, mindJournalPath, onMindJournalImported } = params;
+  const { atlas, mindJournalPath, atlasOnly, onMindJournalImported } = params;
 
   const exportAtlas = (): { nodes: AtlasNode[]; edges: AtlasEdge[] } => {
     const snap = atlas.snapshot();
@@ -231,30 +232,44 @@ export function createAtlasMindSyncPort(params: {
     }
   };
 
-  if (!mindJournalPath) {
+  if (!mindJournalPath && !atlasOnly) {
     return { exportAtlas, importAtlas };
   }
 
+  const normalizeMindEntries = (entriesRaw: unknown): EpistemicJudgmentEntry[] => {
+    if (!Array.isArray(entriesRaw)) return [];
+    return (entriesRaw as EpistemicJudgmentEntry[])
+      .filter(
+        (e) => e && typeof e.id === "string" && typeof e.topicKey === "string" && typeof e.hypothesis === "string",
+      )
+      .map((e) => ({
+        ...e,
+        evidenceNotes: Array.isArray(e.evidenceNotes) ? [...e.evidenceNotes] : [],
+      }));
+  };
+
   const exportMindJournal = (): EpistemicJudgmentEntry[] => {
-    if (!fs.existsSync(mindJournalPath)) return [];
-    try {
-      const parsed = JSON.parse(fs.readFileSync(mindJournalPath, "utf8")) as {
-        entries?: EpistemicJudgmentEntry[];
-      };
-      if (!Array.isArray(parsed.entries)) return [];
-      return parsed.entries
-        .filter(
-          (e) => e && typeof e.id === "string" && typeof e.topicKey === "string" && typeof e.hypothesis === "string",
-        )
-        .map((e) => ({ ...e, evidenceNotes: Array.isArray(e.evidenceNotes) ? [...e.evidenceNotes] : [] }));
-    } catch {
-      return [];
+    if (atlasOnly) {
+      const kv = atlas.getKvRecord<{ entries?: EpistemicJudgmentEntry[] }>("mind_journal", "snapshot");
+      if (kv?.payload && Array.isArray(kv.payload.entries)) {
+        return normalizeMindEntries(kv.payload.entries);
+      }
     }
+    if (mindJournalPath && fs.existsSync(mindJournalPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(mindJournalPath, "utf8")) as {
+          entries?: EpistemicJudgmentEntry[];
+        };
+        return normalizeMindEntries(parsed.entries);
+      } catch {
+        return [];
+      }
+    }
+    const kv = atlas.getKvRecord<{ entries?: EpistemicJudgmentEntry[] }>("mind_journal", "snapshot");
+    return normalizeMindEntries(kv?.payload?.entries);
   };
 
   const importMindJournal = (entries: EpistemicJudgmentEntry[]): void => {
-    const dir = path.dirname(mindJournalPath);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const counts = { sandbox: 0, crystallized: 0, falsified: 0, superseded: 0 };
     const cleanEntries = entries.map((e) => {
       counts[e.status] = (counts[e.status] ?? 0) + 1;
@@ -284,10 +299,15 @@ export function createAtlasMindSyncPort(params: {
       entries: cleanEntries,
       calibratedLessons: buildCalibratedLessonsFromEntries(cleanEntries, 6),
     };
-    const tmp = `${mindJournalPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
-    fs.chmodSync(tmp, 0o600);
-    fs.renameSync(tmp, mindJournalPath);
+    atlas.upsertKvRecord("mind_journal", "snapshot", payload, updatedAt, true);
+    if (!atlasOnly && mindJournalPath) {
+      const dir = path.dirname(mindJournalPath);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tmp = `${mindJournalPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+      fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+      fs.chmodSync(tmp, 0o600);
+      fs.renameSync(tmp, mindJournalPath);
+    }
     onMindJournalImported?.();
   };
 

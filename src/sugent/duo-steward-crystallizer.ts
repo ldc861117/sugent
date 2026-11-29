@@ -18,14 +18,16 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { looksSecret } from "../agent/memory.js";
 import { SymmetricPrivatePocketVault } from "./cognitive-membrane.js";
+import { getDefaultDomainPackRegistry } from "./domain-packs.js";
 import { resolveSugentGatewayConfig, selectModelForRole } from "./gateway.js";
 import { SugentKnowledgeGraph } from "./knowledge-graph.js";
-import { sealExternalEvent } from "./security-envelope.js";
 import type { DuoOwnerPanoramicView } from "./panoramic-confidant.js";
+import { sealExternalEvent } from "./security-envelope.js";
+import type { AtlasKvStorePort } from "./stereoscopic-atlas.js";
 import type { ModelRole, SugentGatewayConfig } from "./types.js";
 
 export const DUO_STEWARD_PACK_ID = "duo-relationship-steward" as const;
-export const DEFAULT_DUO_SPACE_ID = "andy-gillna" as const;
+export const DEFAULT_DUO_SPACE_ID = "duo-default" as const;
 export const DUO_CRYSTAL_PROMOTE_THRESHOLD = 3;
 
 export type DuoPartnerRole = "M" | "W";
@@ -175,6 +177,8 @@ export interface DuoLlmEndpoint {
 
 export interface DuoStewardCrystallizerOptions {
   dataDir: string;
+  atlas?: AtlasKvStorePort;
+  atlasOnly?: boolean;
   getGatewayConfig?: () => SugentGatewayConfig;
   resolveRoleEndpoint?: (role: ModelRole) => DuoLlmEndpoint | undefined;
   fetchImpl?: typeof fetch;
@@ -252,14 +256,28 @@ const VALID_COMMITMENT_CATEGORIES = new Set<DuoCommitmentCategory>([
   "wish",
 ]);
 
+function resolveDefaultPartnerLabels(): { M: string; W: string } {
+  const rel = getDefaultDomainPackRegistry().getRelationalDefaults();
+  return {
+    M: rel.participantLabels.M || "主理人",
+    W: rel.participantLabels.W || "伴侣",
+  };
+}
+
+function resolveDefaultDuoSpaceId(): string {
+  const rel = getDefaultDomainPackRegistry().getRelationalDefaults();
+  return rel.defaultSpaceId || DEFAULT_DUO_SPACE_ID;
+}
+
 export function sanitizeDuoSpaceId(raw?: string): string {
-  const cleaned = String(raw ?? DEFAULT_DUO_SPACE_ID)
+  const fallback = resolveDefaultDuoSpaceId();
+  const cleaned = String(raw ?? fallback)
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 48);
-  return cleaned || DEFAULT_DUO_SPACE_ID;
+  return cleaned || fallback;
 }
 
 export function normalizeCrystalTopicKey(raw: string): string {
@@ -318,7 +336,7 @@ function extractFirstJsonObject(raw: string): Record<string, any> | null {
 /**
  * 构建「Sugent · 星轨幕僚」标准系统提示词：
  * - 褪去“本仙人/吾乃”等古风戏服词；
- * - 平等守护两颗星体（Pluto/Andy 与 Charon/Gillna），严禁偏袒、严禁提及冰冷量表分数或临床标签；
+ * - 平等守护两颗星体（Pluto 与 Charon），严禁偏袒、严禁提及冰冷量表分数或临床标签；
  * - 自动注入当前生效星晶与在途双人微约定，并严格排除已 `superseded` 的旧认知（不翻旧账）。
  */
 export function buildDuoStewardSystemPrompt(params: {
@@ -332,7 +350,7 @@ export function buildDuoStewardSystemPrompt(params: {
   weatherCapsuleContext?: string;
   siliconCharterBlock?: string;
 }): string {
-  const labels = params.partnerLabels ?? { M: "Andy", W: "Gillna" };
+  const labels = params.partnerLabels ?? resolveDefaultPartnerLabels();
   const speakerName = params.speaker === "M" ? `${labels.M} (Pluto)` : `${labels.W} (Charon)`;
   const partnerName = params.speaker === "M" ? `${labels.W} (Charon)` : `${labels.M} (Pluto)`;
 
@@ -470,7 +488,8 @@ export class DuoStewardCrystallizer {
     const safe = sanitizeDuoSpaceId(spaceId);
     let kg = this.graphs.get(safe);
     if (!kg) {
-      kg = new SugentKnowledgeGraph(path.join(this.spaceDir(safe), "duo-kg"));
+      const atlasOnly = Boolean(this.opts.atlasOnly && this.opts.atlas);
+      kg = new SugentKnowledgeGraph(atlasOnly ? ":memory:" : path.join(this.spaceDir(safe), "duo-kg"));
       this.graphs.set(safe, kg);
     }
     return kg;
@@ -481,12 +500,23 @@ export class DuoStewardCrystallizer {
     const cached = this.spaces.get(safe);
     if (cached) return cached;
 
+    if (this.opts.atlas) {
+      const kv = this.opts.atlas.getKvRecord<PersistedDuoSpaceState>("duo_vault", safe);
+      if (kv?.payload && kv.payload.version === 1) {
+        this.spaces.set(safe, kv.payload);
+        return kv.payload;
+      }
+    }
+
     const stateFile = path.join(this.spaceDir(safe), "duo-vault.json");
     if (fs.existsSync(stateFile)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8")) as PersistedDuoSpaceState;
         if (parsed && parsed.version === 1) {
           this.spaces.set(safe, parsed);
+          if (this.opts.atlasOnly && this.opts.atlas) {
+            this.opts.atlas.upsertKvRecord("duo_vault", safe, parsed, parsed.updatedAt || this.nowIsoFn(), false);
+          }
           return parsed;
         }
       } catch {
@@ -508,8 +538,13 @@ export class DuoStewardCrystallizer {
 
   private saveSpace(state: PersistedDuoSpaceState): void {
     state.updatedAt = this.nowIsoFn();
-    const stateFile = path.join(this.spaceDir(state.spaceId), "duo-vault.json");
-    writeAtomic600(stateFile, state);
+    if (this.opts.atlas) {
+      this.opts.atlas.upsertKvRecord("duo_vault", state.spaceId, state, state.updatedAt, false);
+    }
+    if (!(this.opts.atlasOnly && this.opts.atlas)) {
+      const stateFile = path.join(this.spaceDir(state.spaceId), "duo-vault.json");
+      writeAtomic600(stateFile, state);
+    }
   }
 
   private resolveEndpointForRole(role: ModelRole): DuoLlmEndpoint | undefined {
@@ -595,7 +630,7 @@ export class DuoStewardCrystallizer {
    * 获取指定双人空间的完整星晶库、微约定与近期深度复盘快照。
    */
   getVaultSnapshot(spaceId?: string, recallQuery = ""): DuoVaultSnapshot {
-    const state = this.loadSpace(spaceId);
+    const state = this.loadSpace(this.resolvePrimarySpaceId(spaceId));
     const kg = this.getSpaceGraph(state.spaceId);
     const crystallized = state.crystals
       .filter((c) => c.status === "crystallized")
@@ -669,13 +704,64 @@ export class DuoStewardCrystallizer {
     }
   }
 
+  private resolvePrimarySpaceId(explicitSpaceId?: string): string {
+    if (explicitSpaceId && explicitSpaceId.trim()) {
+      return sanitizeDuoSpaceId(explicitSpaceId);
+    }
+    const defId = sanitizeDuoSpaceId(undefined);
+    const isPopulated = (s: PersistedDuoSpaceState): boolean =>
+      Boolean(
+        s.synastrySummary ||
+          s.crystals.length > 0 ||
+          s.commitments.length > 0 ||
+          s.reports.length > 0 ||
+          (s.ownerReflections?.length ?? 0) > 0,
+      );
+    const defState = this.loadSpace(defId);
+    if (isPopulated(defState)) return defId;
+
+    const candidates: PersistedDuoSpaceState[] = [];
+    for (const s of this.spaces.values()) {
+      if (isPopulated(s)) candidates.push(s);
+    }
+    if (this.opts.atlas) {
+      for (const kv of this.opts.atlas.listKvRecords<PersistedDuoSpaceState>("duo_vault")) {
+        if (kv.payload?.version === 1 && isPopulated(kv.payload)) {
+          candidates.push(kv.payload);
+        }
+      }
+    }
+    if (fs.existsSync(this.rootDir)) {
+      try {
+        for (const entry of fs.readdirSync(this.rootDir, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          const st = this.loadSpace(entry.name);
+          if (isPopulated(st)) {
+            candidates.push(st);
+          } else {
+            const mNotes = this.pockets.listPocketNotes({ spaceId: entry.name, viewer: "M", targetOwner: "M" });
+            if (mNotes.length > 0) return sanitizeDuoSpaceId(entry.name);
+          }
+        }
+      } catch {
+        /* ignore fs scan errors */
+      }
+    }
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+      return candidates[0]!.spaceId;
+    }
+    return defId;
+  }
+
   /**
    * 面向主理人（`owner:M`）全景大脑的关系记忆回流视图：
    * - 包含双方共认星晶、待共鸣候选、在途微约定、近期复盘报告、合盘底色以及 M 侧个人记录；
    * - 伦理与安全硬约束：仅通过 `viewer: "M"` 读取 M 侧私密口袋，物理杜绝触碰伴侣 `W` 的未公开私密口袋。
    */
   getOwnerPanoramicView(spaceId?: string): DuoOwnerPanoramicView {
-    const state = this.loadSpace(spaceId);
+    const resolvedSpaceId = this.resolvePrimarySpaceId(spaceId);
+    const state = this.loadSpace(resolvedSpaceId);
     const mNotes = this.pockets
       .listPocketNotes({ spaceId: state.spaceId, viewer: "M", targetOwner: "M" })
       .filter((n) => n.owner === "M")
@@ -1070,7 +1156,7 @@ export class DuoStewardCrystallizer {
   }> {
     const spaceId = sanitizeDuoSpaceId(bundle.spaceId);
     const state = this.loadSpace(spaceId);
-    const labels = bundle.partnerLabels ?? { M: "Andy", W: "Gillna" };
+    const labels = bundle.partnerLabels ?? resolveDefaultPartnerLabels();
     const scopeType: DuoSynthesisScope = bundle.scopeType ?? "30d";
     const now = this.nowIsoFn();
 
@@ -1601,7 +1687,7 @@ export class DuoStewardCrystallizer {
   }): Promise<DuoCrystal | null> {
     if (this.disposed) return null;
     const spaceId = sanitizeDuoSpaceId(params.spaceId);
-    const labels = params.partnerLabels ?? { M: "Andy", W: "Gillna" };
+    const labels = params.partnerLabels ?? resolveDefaultPartnerLabels();
     const cleaned = (params.messages ?? [])
       .map((m) => ({
         role: (m.role === "assistant" ? "assistant" : "user") as "user" | "assistant",

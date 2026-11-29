@@ -1426,13 +1426,12 @@ export function scanLocalProjectsForEdge(opts: ScanLocalProjectsForEdgeOptions):
     for (const regDir of kanbanMeta.registeredNames.keys()) addCandidate(regDir);
     for (const scDir of kanbanMeta.sidecarsByFolder.keys()) addCandidate(scDir);
     for (const sessDir of sessionWorkspaceSet) addCandidate(sessDir);
-    for (const wellKnown of [
-      path.join(opts.homeDir, "Documents", "Lean-Digital"),
-      path.join(opts.homeDir, "Wallet-management"),
-      path.join(opts.homeDir, "Projects", "agy-fleet-config"),
-      path.join("/", "opt", "airtoken"),
-    ]) {
-      addCandidate(wellKnown);
+    const extraDirs = (process.env.SUGENT_EXTRA_WORKSPACE_DIRS ?? "")
+      .split(path.delimiter)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const extraDir of extraDirs) {
+      addCandidate(extraDir);
     }
     for (const rootDir of opts.projectsRootDirs) {
       if (!rootDir || !fs.existsSync(rootDir)) continue;
