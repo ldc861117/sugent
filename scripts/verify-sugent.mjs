@@ -2311,6 +2311,8 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
 
     const argvStream = buildSafeAgyCliArgv({ prompt: "stream remote", remoteAgent: true, mode: "accept-edits", outputFormat: "stream-json" });
     assert.deepEqual(argvStream, ["--remote-agent", "--mode", "accept-edits", "-p", "stream remote", "--output-format", "stream-json"]);
+    const argvPty = buildSafeAgyCliArgv({ prompt: "pty remote", remoteAgent: true, mode: "accept-edits", interactivePty: true });
+    assert.deepEqual(argvPty, ["--remote-agent", "--mode", "accept-edits", "-i", "pty remote"]);
 
     const svc38 = new SugentStewardHostService({
       dataDir: s38Dir,

@@ -83,15 +83,12 @@ docker exec agent-wechat-native sh -ceu 'find /var/cache/agent-wechat -mindepth 
 
 若希望 Mac 合盖或关机时，手机微信发一句话即可让云端 `sugent-gce-hub` 直接拉起 Google 托管的 Antigravity Remote 云端沙盒（无需通过 Mac 跳板、平时 `0 MB` 额外常驻内存、且 `SUGENT_REMOTE_AGENT_ONLY=1` 物理禁止在 GCE 本地跑重编码），请按以下三步挂载：
 
-1. **宿主机安装单文件 `agy` 并完成一次无浏览器 OAuth 登录**（仅需执行一次）：
+1. **叠加挂载只读 `agy` 与 Docker 命名卷 `sugent-node-home`**：
+   将 Linux 版单文件 `agy` 放入 `./bin/agy`，运行一次 `docker compose -f compose.yml -f compose.remote-agy.yml up -d`。使用 `sugent-node-home:/home/node` 命名卷可自动对齐容器内 `node` (`uid 1000`) 权限，避免宿主机 uid 错配，并在 Watchtower 滚动升级后永久保留 `/home/node/.gemini/antigravity-cli` OAuth 凭证与引导状态。
+2. **容器内完成一次无浏览器 OAuth 登录**：
    ```bash
    ./setup-remote-agy.sh
    ```
-   若提示尚未登录，按输出提示执行一次 `agy --remote-agent -p "ping" </dev/null`，复制终端打印的 Google 授权 URL 到电脑浏览器确认，再把授权码贴回终端即可落盘凭证。
-2. **确认容器 `node` 用户（`uid 1000`）可读写宿主 `~/.gemini/antigravity-cli`**：
-   - 若宿主机当前用户也是 `uid 1000`，默认直接互通；否则按实际安全策略授权读写该目录。
-3. **叠加挂载启动**：
-   ```bash
-   docker compose -f compose.yml -f compose.remote-agy.yml up -d
-   ```
-   启用后 `steward_fleet(overview)` 会显示 `remoteLauncherReady: true`；所有 `antigravity_remote_sandbox` 任务由云端 Hub 直接流式拉起并在完成或遇停顿提问时实时回传。
+   若提示尚未登录，按输出提示执行 `docker exec -it -e SSH_CONNECTION="1 1 1 1" -e TERM=xterm-256color sugent-gce-hub /usr/local/bin/agy`，按 Enter 生成授权 URL 到电脑浏览器确认并回贴授权码。
+3. **底层协议说明（`agy 1.5.20`）**：
+   实测 `agy --remote-agent` 尚不支持 `-p/--print` 非交互模式，Sugent `AntigravityDispatcher` 会自动通过 PTY 封装驱动 `agy --remote-agent -i <prompt>`，从 `cli.log` 实时提取 `Created conversation <UUID>` 异步回执并在回合结束自动 `/exit`，维持平时 `0 MB` 额外常驻内存；`steward_fleet(overview)` 会显示 `remoteLauncherReady: true`。

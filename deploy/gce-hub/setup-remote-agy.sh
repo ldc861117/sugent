@@ -4,7 +4,7 @@ set -euo pipefail
 
 AGY_BIN="${SUGENT_HOST_AGY_BIN:-}"
 if [ -z "$AGY_BIN" ]; then
-  for cand in "$HOME/.gemini/bin/agy" "$HOME/.local/bin/agy" "/usr/local/bin/agy"; do
+  for cand in "./bin/agy" "$HOME/.gemini/bin/agy" "$HOME/.local/bin/agy" "/usr/local/bin/agy"; do
     if [ -x "$cand" ]; then
       AGY_BIN="$cand"
       break
@@ -15,29 +15,23 @@ fi
 echo "=== 1. GCE 宿主机内存与挂载检查 ==="
 free -m || true
 if [ -z "$AGY_BIN" ] || [ ! -x "$AGY_BIN" ]; then
-  echo "未找到 agy CLI 二进制。请先在宿主机安装 Linux 版 agy CLI。" >&2
-  echo "提示：也可通过 SUGENT_HOST_AGY_BIN 指定绝对路径。" >&2
+  echo "未找到 Linux 版 agy CLI 二进制（推荐放在 ./bin/agy 或 ~/.gemini/bin/agy）。" >&2
+  echo "提示：也可通过 SUGENT_HOST_AGY_BIN 指定路径。" >&2
   exit 1
 fi
 echo "检测到 agy 二进制：$AGY_BIN ($("$AGY_BIN" --version 2>/dev/null || echo 'version ok'))"
 
-CLI_DIR="${SUGENT_HOST_GEMINI_CLI_DIR:-$HOME/.gemini/antigravity-cli}"
-mkdir -p "$CLI_DIR"
-# 确保容器内 uid=1000 (node) 可读写刷新后的凭证与本地日志缓存
-chmod 755 "$HOME/.gemini" "$CLI_DIR" 2>/dev/null || true
+echo ""
+echo "=== 2. 叠加挂载（使用 Docker 命名卷 sugent-node-home:/home/node 防 uid 权限错配） ==="
+echo "  docker compose -f compose.yml -f compose.remote-agy.yml up -d"
 
 echo ""
-echo "=== 2. 验证远程云端沙盒登录态 ==="
-if "$AGY_BIN" models </dev/null >/dev/null 2>&1; then
-  echo "agy 凭证校验通过。"
+echo "=== 3. 验证容器内云端沙盒登录态 ==="
+if docker exec sugent-gce-hub /usr/local/bin/agy models </dev/null >/dev/null 2>&1; then
+  echo "容器内 agy 凭证校验通过（支持 Watchtower 自动滚动升级持久化）。"
 else
-  echo "尚未检测到有效 OAuth 登录态，请先交互运行一次完成无浏览器授权："
-  echo "  $AGY_BIN --remote-agent -p \"ping\" </dev/null"
-  echo "按终端提示复制 URL 到电脑浏览器确认，并把授权码贴回终端。"
+  echo "尚未检测到有效 OAuth 登录态，请在终端执行一次无浏览器 PTY 授权："
+  echo "  docker exec -it -e SSH_CONNECTION=\"1 1 1 1\" -e TERM=xterm-256color sugent-gce-hub /usr/local/bin/agy"
+  echo "按 Enter 打印 Google 授权 URL 到电脑浏览器确认，再把授权码贴回终端完成首次引导。"
   exit 2
 fi
-
-echo ""
-echo "=== 3. 挂载进 sugent-gce-hub（零新增容器 / 平时 0 MB 常驻内存） ==="
-echo "请确认 Docker 容器内 node (uid 1000) 对 $CLI_DIR 具备读写权限，然后执行："
-echo "  SUGENT_HOST_AGY_BIN=\"$AGY_BIN\" SUGENT_HOST_GEMINI_CLI_DIR=\"$CLI_DIR\" docker compose -f compose.yml -f compose.remote-agy.yml up -d"

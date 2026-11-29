@@ -43,6 +43,7 @@ export interface AgyCliRunParams {
   cwd?: string;
   addDirs?: readonly string[];
   outputFormat?: "json" | "stream-json";
+  interactivePty?: boolean;
   backgroundStream?: boolean;
   onBackgroundComplete?: (res: AgyBackgroundCompleteResult) => void | Promise<void>;
 }
@@ -179,6 +180,10 @@ export function buildSafeAgyCliArgv(params: AgyCliRunParams): string[] {
   if (params.model?.trim()) {
     args.push("--model", params.model.trim());
   }
+  if (params.interactivePty) {
+    args.push("-i", params.prompt);
+    return args;
+  }
   const fmt = params.outputFormat === "stream-json" ? "stream-json" : "json";
   args.push("-p", params.prompt, "--output-format", fmt);
   return args;
@@ -283,6 +288,116 @@ export function parseAgyStreamFinalOutcome(
   };
 }
 
+const AGY_PTY_DRIVER_PY = String.raw`import fcntl, glob, json, os, pty, re, select, signal, struct, sys, termios, time
+agy_bin, agy_args = sys.argv[1], sys.argv[2:]
+cli_dir = os.environ.get("SUGENT_AGY_LOG_DIR") or os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "log")
+before_logs = set(glob.glob(os.path.join(cli_dir, "cli-*.log")))
+ansi_re = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+uuid_re = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+resume_re = re.compile(r"--conversation=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["TERM"] = "xterm-256color"
+    os.environ["COLORTERM"] = "truecolor"
+    os.execvp(agy_bin, [agy_bin, *agy_args])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+buf = bytearray()
+start = last_out = time.time()
+cid, emitted_cid, sent_at = "", False, 0.0
+step_next = step_done = saw_work = False
+exit_sent, confirm_sent, auth_fail_since = 0.0, False, 0.0
+exit_code = None
+def strip_ansi(b):
+    return ansi_re.sub(" ", b.decode("utf-8", "replace"))
+def drain_fd():
+    try:
+        while True:
+            r, _, _ = select.select([fd], [], [], 0.02)
+            if fd not in r: break
+            c = os.read(fd, 8192)
+            if not c: break
+            buf.extend(c)
+    except OSError: pass
+while True:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    now = time.time()
+    if fd in r:
+        try:
+            c = os.read(fd, 8192)
+            if not c: break
+            buf.extend(c)
+            last_out = now
+            if b"\x1b[6n" in c: os.write(fd, b"\x1b[1;1R")
+        except OSError: break
+    wpid, st = os.waitpid(pid, os.WNOHANG)
+    if wpid == pid:
+        exit_code = os.waitstatus_to_exitcode(st)
+        drain_fd()
+        break
+    new_logs = sorted(set(glob.glob(os.path.join(cli_dir, "cli-*.log"))) - before_logs)
+    if new_logs:
+        try:
+            with open(new_logs[-1], "r", errors="replace") as f: ldata = f.read()
+            if not cid:
+                m = re.search(r"(?:Created conversation|Sending user message to conversation)\s+([0-9a-f-]{36})", ldata, re.I)
+                if m: cid = m.group(1)
+            if not sent_at and "Sending user message to conversation" in ldata: sent_at = now
+        except OSError: pass
+    if cid and not emitted_cid:
+        print(json.dumps({"type": "system", "session_id": cid}), flush=True)
+        emitted_cid = True
+    tail = strip_ansi(bytes(buf[-8192:]))
+    if not step_next and "[Next]" in tail and now - start > 1.2:
+        os.write(fd, b"\r"); step_next = True
+    if not step_done and re.search(r"\[Previous\]\s+\[Done\]", tail) and now - start > 2.2:
+        os.write(fd, b"\t\t\r"); step_done = True
+    if "esc to cancel" in tail: saw_work = True
+    if ("accounts.google.com/o/oauth2" in tail or "not logged into antigravity" in tail.lower() or "currently not signed in" in tail.lower()) and "Signing in" not in tail:
+        auth_fail_since = auth_fail_since or now
+        if now - auth_fail_since > 3.5:
+            sys.stderr.write("authentication required\n"); sys.stderr.flush()
+            try: os.kill(pid, signal.SIGTERM)
+            except OSError: pass
+            exit_code = 2; break
+    else:
+        auth_fail_since = 0.0
+    idle_ready = "? for shortcuts" in tail[-1200:] and "esc to cancel" not in tail[-500:]
+    if not exit_sent and (sent_at or now - start > 6.0) and idle_ready and (now - last_out >= 3.0) and (saw_work or now - start >= 12.0):
+        os.write(fd, b"/exit\r"); exit_sent = now
+    elif exit_sent and not confirm_sent and now - exit_sent >= 0.5:
+        os.write(fd, b"\r"); confirm_sent = True
+    elif exit_sent and now - exit_sent >= 5.0:
+        try: os.kill(pid, signal.SIGTERM)
+        except OSError: pass
+if exit_code is None:
+    try: _, st = os.waitpid(pid, 0); exit_code = os.waitstatus_to_exitcode(st)
+    except OSError: exit_code = 1
+raw_clean = strip_ansi(bytes(buf))
+rm = resume_re.findall(raw_clean)
+if rm: cid = rm[-1]
+elif not cid:
+    um = uuid_re.search(raw_clean)
+    if um: cid = um.group(0)
+if exit_sent and exit_code in (0, -15, 143): exit_code = 0
+lines = [re.sub(r"\s+", " ", l).strip() for l in raw_clean.replace("\r", "\n").split("\n")]
+noise_sub = ("for shortcuts", "esc to cancel", "CLI Project", "Resume with --remote-agent", "--conversation=", "Antigravity CLI", "remote workspace", "Google AI Ultra", "Navigate · enter")
+lines = [l for l in lines if l and l != ">" and not l.startswith("> ") and l != "/exit" and not l.startswith("exit Exit") and not re.match(r"^[─╭╰│▀▄⣷⣯⣟⡿⢿⣻⣽⣾\s]+$", l) and not re.match(r"^[▀▄]+\s+", l) and not any(s in l for s in noise_sub)]
+already_json = any(l.startswith("{") and '"type"' in l for l in lines)
+if not already_json:
+    summary = lines[-1][:280] if lines else ""
+    if exit_code == 0:
+        print(json.dumps({"type": "result", **({"session_id": cid} if cid else {}), **({"result": summary} if summary else {})}), flush=True)
+    else:
+        err_msg = summary or f"agy exit {exit_code}"
+        sys.stderr.write(err_msg + "\n"); sys.stderr.flush()
+        print(json.dumps({"type": "result", **({"session_id": cid} if cid else {}), "error": err_msg}), flush=True)
+sys.exit(exit_code)`;
+
+export function shouldUseInteractivePty(resolvedBin: string, params: AgyCliRunParams): boolean {
+  if (typeof params.interactivePty === "boolean") return params.interactivePty;
+  return Boolean(params.remoteAgent) && !/\.(?:mjs|js|cjs)$/i.test(resolvedBin);
+}
+
 function runStreamingAgySession(
   resolvedBin: string,
   params: AgyCliRunParams,
@@ -291,11 +406,19 @@ function runStreamingAgySession(
 ): Promise<{ ok: boolean; exitCode: number; conversationId?: string; launchedAsync?: boolean; stdout: string; stderr: string }> {
   const attempt = (callParams: AgyCliRunParams, allowProjectFallback: boolean) =>
     new Promise<{ ok: boolean; exitCode: number; conversationId?: string; launchedAsync?: boolean; stdout: string; stderr: string }>((resolve) => {
-      const args = buildSafeAgyCliArgv({ ...callParams, outputFormat: "stream-json" });
-      const child = spawn(resolvedBin, args, {
-        ...(callParams.cwd ? { cwd: callParams.cwd } : {}),
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      const usePty = shouldUseInteractivePty(resolvedBin, callParams);
+      const args = buildSafeAgyCliArgv(
+        usePty ? { ...callParams, interactivePty: true } : { ...callParams, outputFormat: "stream-json" },
+      );
+      const child = usePty
+        ? spawn("python3", ["-u", "-c", AGY_PTY_DRIVER_PY, resolvedBin, ...args], {
+            ...(callParams.cwd ? { cwd: callParams.cwd } : {}),
+            stdio: ["ignore", "pipe", "pipe"],
+          })
+        : spawn(resolvedBin, args, {
+            ...(callParams.cwd ? { cwd: callParams.cwd } : {}),
+            stdio: ["ignore", "pipe", "pipe"],
+          });
       let stdout = "";
       let stderr = "";
       let convId: string | undefined;
@@ -315,6 +438,7 @@ function runStreamingAgySession(
           stderr,
         });
       };
+      const isBg = Boolean(callParams.backgroundStream);
       const checkChunk = (chunk: string, fromStderr: boolean) => {
         if (fromStderr) stderr += chunk;
         else stdout += chunk;
@@ -322,12 +446,12 @@ function runStreamingAgySession(
           const m = UUID_RE.exec(chunk);
           if (m?.[0]) convId = m[0];
         }
-        if (!settled && convId && !FATAL_AUTH_RE.test(stderr)) finishHandshake(true, true, 0);
+        if (isBg && !settled && convId && !FATAL_AUTH_RE.test(stderr)) finishHandshake(true, true, 0);
       };
       child.stdout?.on("data", (d) => checkChunk(String(d), false));
       child.stderr?.on("data", (d) => checkChunk(String(d), true));
       const handshakeTimer = setTimeout(() => {
-        if (settled || FATAL_AUTH_RE.test(stderr)) return;
+        if (!isBg || settled || FATAL_AUTH_RE.test(stderr)) return;
         finishHandshake(true, true, 0);
       }, handshakeTimeoutMs);
       handshakeTimer.unref?.();
@@ -375,7 +499,7 @@ export function createExecFileAgyCliRunner(
       if (isLiveHostDefault && isTestRuntimeEnv()) {
         return { ok: false, exitCode: 64, stdout: "", stderr: "blocked_in_test_env" };
       }
-      if (params.backgroundStream) {
+      if (params.backgroundStream || shouldUseInteractivePty(resolvedBin, params)) {
         return runStreamingAgySession(resolvedBin, params, handshakeMs, maxTurnMs);
       }
       const args = buildSafeAgyCliArgv(params);

@@ -153,7 +153,7 @@
 1. **为什么之前仍会“绕一趟 Mac”并连环报错**：
    - `edge-tentacle` 未传 `allowedWorkspaceRoots`，导致 `remoteAgent: true` 也被本机 `sidecars` 白名单误杀；同时 `agy -p` 同步阻塞 60s 上限、盲传 `--project` 别名失败以及 `steward_fleet` 缺失 `recentCommands` 字段共同造成“看似没回执”的盲区。
 2. **GCE `310 MB` 内存边界下的零常驻直发解法**：
-   - 官方 `--remote-agent` 必须经 `agy` CLI + OAuth 凭证发射；为避免压垮实盘机，容器内启用 `SUGENT_REMOTE_AGENT_ONLY=1`（`remoteOnly` 物理硬锁严禁 GCE 跑本地会话），仅在 [compose.remote-agy.yml](../../deploy/gce-hub/compose.remote-agy.yml) 只读挂载宿主机单文件 `agy` 与凭证目录（平时 `0 MB` 常驻内存），按需 `spawn(..., --output-format stream-json)` 异步握手并回传 `ecmd` 与微信拍板通知。
+   - 官方 `--remote-agent` 必须经 `agy` CLI + OAuth 凭证发射；实测 `agy 1.5.20` 的 `--remote-agent` 尚不支持 `-p/--print`，因此 `AntigravityDispatcher` 采用 Python PTY 封装驱动 `-i <prompt>`（监控 `cli.log` `Created conversation <UUID>` 异步握手、自动处理首次引导并在回合结束发送 `/exit`），容器内启用 `SUGENT_REMOTE_AGENT_ONLY=1`（`remoteOnly` 物理硬锁严禁 GCE 跑本地会话），并通过 [compose.remote-agy.yml](../../deploy/gce-hub/compose.remote-agy.yml) 只读挂载 `./bin/agy` 与 `sugent-node-home:/home/node` 命名卷（平时 `0 MB` 常驻内存）回传 `ecmd` 与微信拍板通知。
 
 ## 2026-11-29 Wave P8：Gemini App (`@Sugent` Connected MCP) 协议细节与 Takeout 归档避坑
 

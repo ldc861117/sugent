@@ -2,20 +2,20 @@
 status_version: 1
 project: sugent
 review_state: pending_review
-updated_by: agent@remote-devbox
-updated_at: "2026-11-29T12:56:00+08:00"
+updated_by: agent@local-mac
+updated_at: "2026-11-29T13:27:00+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
 
 ## 阶段目标
 
-Wave P8 Gemini 双向协同合龙与云端升级发布
+Mac 关机云端直发与 Wave P8 就绪
 
 ## 最近完成
 
-- 完成 [`Wave P8`](./docs/plans/2026-11-29-gemini-app-mcp-and-takeout-synergy.md)（`P8.1–P8.3`）：落地 `@Sugent` Connected Apps 远端 MCP（OAuth 2.1 + PKCE `S256` + RFC 7591 机密 DCR + 非轮转 `refresh_token` + `/oauth/revoke` + Streamable HTTP `/mcp/gemini`）、主理人全平面免脱敏双向记忆/待办/派单工具（锁死伴侣 `W` 私密口袋与入站 `S1` 隔离），以及零依赖 Google Takeout (`My Activity -> Gemini Apps`) 离线历史回填器（`npm run sugent:import-gemini`）。
-- 完成 [`P7.4 云端直发发射器、流式异步回执与派单可观测补丁`](./docs/plans/2026-11-29-p7-4-cloud-direct-remote-launcher.md) 与 [`滚动升级无感抗断与网页对话防丢待发箱`](./docs/plans/2026-11-29-rolling-restart-shield-and-chat-outbox.md)。
+- 完成 GCE `sugent-gce-hub` 零常驻内存 `agy --remote-agent` 授权与持久化落地（`./bin/agy` 1.5.20 + `sugent-node-home` 命名卷完成 Google OAuth 与首次引导确认），修复 `--remote-agent` 拒收 `-p/--print` 兼容断点并上线 [`antigravity-dispatcher.ts`](./src/sugent/antigravity-dispatcher.ts) Python PTY `-i <prompt>` 异步驱动。
+- 完成 [`Wave P8`](./docs/plans/2026-11-29-gemini-app-mcp-and-takeout-synergy.md)（`P8.1–P8.3`）：落地 `@Sugent` Connected Apps 远端 MCP 与 Google Takeout (`My Activity -> Gemini Apps`) 离线历史回填器。
 
 ## 在途
 
@@ -24,8 +24,8 @@ Wave P8 Gemini 双向协同合龙与云端升级发布
 ## 下一步
 
 1. [AI] 跟进云端镜像自动滚动升级并在线实测 `https://sugent.metamirror.club/.well-known/oauth-authorization-server` 与 `/mcp/gemini`
-2. [我] 按需在 GCE `airtoken-micro` 执行 `setup-remote-agy.sh` 完成单次 `agy` 授权挂载（解锁 Mac 关机云端直发）
-3. [我·2026-12-02] 养号满期当天拿备用手机扫一次二维码确认登录助理微信号（关联 P3.7）
+2. [我·2026-12-02] 养号满期当天拿备用手机扫一次二维码确认登录助理微信号（关联 P3.7）
+3. [我] 可选：在手机微信私聊 Sugent 试发一条云端编码指令（`Mac` 合盖状态下验证直发与 `PONG` 级云端回执）
 
 ## 卡点
 

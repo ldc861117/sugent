@@ -8,5 +8,8 @@ services:
       SUGENT_REMOTE_AGENT_ONLY: "1"
       HOME: /home/node
     volumes:
-      - ${SUGENT_HOST_AGY_BIN:-/usr/local/bin/agy}:/usr/local/bin/agy:ro
-      - ${SUGENT_HOST_GEMINI_CLI_DIR:-${HOME}/.gemini/antigravity-cli}:/home/node/.gemini/antigravity-cli
+      - ${SUGENT_HOST_AGY_BIN:-./bin/agy}:/usr/local/bin/agy:ro
+      - sugent-node-home:/home/node
+
+volumes:
+  sugent-node-home:

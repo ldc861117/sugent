@@ -7,7 +7,9 @@ import {
   LocalBudgetLedger,
   SugentKnowledgeGraph,
   SugentStewardHostService,
+  buildSafeAgyCliArgv,
   createExecFileAgyCliRunner,
+  shouldUseInteractivePty,
   type AgyBackgroundCompleteResult,
   type OpsStewardProjectItem,
 } from "../src/sugent/index.js";
@@ -216,5 +218,67 @@ setTimeout(() => {
     expect(held.deferredPendingLauncher).toBe(true);
     expect(String(held.message)).toContain("尚未挂载 agy 发射器");
     svcUnmounted.dispose();
+  });
+
+  it("drives --remote-agent with -i inside a real PTY, captures conversation UUID from cli.log, and summarizes clean reply", async () => {
+    expect(
+      buildSafeAgyCliArgv({ prompt: "fix bug", remoteAgent: true, mode: "accept-edits", interactivePty: true }),
+    ).toEqual(["--remote-agent", "--mode", "accept-edits", "-i", "fix bug"]);
+    expect(shouldUseInteractivePty("/usr/local/bin/agy", { prompt: "x", remoteAgent: true })).toBe(true);
+    expect(shouldUseInteractivePty("/tmp/fake-agy.mjs", { prompt: "x", remoteAgent: true })).toBe(false);
+
+    const tmp = makeTmp();
+    const logDir = path.join(tmp, "cli-log");
+    fs.mkdirSync(logDir, { recursive: true });
+    const fakePtyAgy = path.join(tmp, "fake-pty-agy");
+    fs.writeFileSync(
+      fakePtyAgy,
+      `#!/usr/bin/env python3
+import os, sys, time
+assert sys.stdin.isatty(), "expected real PTY stdin"
+assert "-i" in sys.argv and "-p" not in sys.argv, f"unexpected argv: {sys.argv}"
+time.sleep(0.05)
+with open(os.path.join(os.environ["SUGENT_AGY_LOG_DIR"], "cli-test.log"), "w") as f:
+    f.write("Server: Created conversation 66666666-7777-4888-8999-aaaaaaaaaaaa (backend=BACKEND_TYPE_REMOTE_AICODE)\\n")
+    f.write("Sending user message to conversation 66666666-7777-4888-8999-aaaaaaaaaaaa (items=1)\\n")
+time.sleep(0.2)
+sys.stdout.write("> fix bug\\r\\nPONG_PTY_OK\\r\\n>\\r\\nResume with --remote-agent\\r\\nagy --remote-agent --conversation=66666666-7777-4888-8999-aaaaaaaaaaaa\\r\\n")
+sys.stdout.flush()
+`,
+      { mode: 0o755 },
+    );
+
+    const prevLogDir = process.env.SUGENT_AGY_LOG_DIR;
+    process.env.SUGENT_AGY_LOG_DIR = logDir;
+    try {
+      let bgDone: AgyBackgroundCompleteResult | undefined;
+      let resolveBg!: () => void;
+      const bgPromise = new Promise<void>((r) => {
+        resolveBg = r;
+      });
+      const runner = createExecFileAgyCliRunner(fakePtyAgy, { handshakeTimeoutMs: 2_500, maxTurnTimeoutMs: 10_000 });
+      const started = await runner.runAgySession({
+        prompt: "fix bug",
+        remoteAgent: true,
+        mode: "accept-edits",
+        backgroundStream: true,
+        onBackgroundComplete: (res) => {
+          bgDone = res;
+          resolveBg();
+        },
+      });
+      expect(started.ok).toBe(true);
+      expect(started.launchedAsync).toBe(true);
+      expect(started.conversationId).toBe("66666666-7777-4888-8999-aaaaaaaaaaaa");
+
+      await bgPromise;
+      expect(bgDone?.ok).toBe(true);
+      expect(bgDone?.runState).toBe("idle_completed");
+      expect(bgDone?.conversationId).toBe("66666666-7777-4888-8999-aaaaaaaaaaaa");
+      expect(bgDone?.summary).toBe("PONG_PTY_OK");
+    } finally {
+      if (prevLogDir === undefined) delete process.env.SUGENT_AGY_LOG_DIR;
+      else process.env.SUGENT_AGY_LOG_DIR = prevLogDir;
+    }
   });
 });
