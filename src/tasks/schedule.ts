@@ -296,6 +296,18 @@ export function parseSchedule(text: string, tz: string, now: number): { schedule
     const r = normalizeSchedule({ kind: "every", minutes: n }, tz, now, "en");
     return r.error ? { error: `every needs at least ${MIN_EVERY_MIN} minutes` } : r;
   }
+  if (kind === "in") {
+    const m = /^(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/i.exec(tail);
+    if (!m) return bad;
+    const u = m[2].toLowerCase();
+    const mult = u.startsWith("s") ? 1000 : u.startsWith("m") ? MIN : u.startsWith("h") ? 3_600_000 : DAY_MS;
+    const ms = Math.round(Number(m[1]) * mult);
+    if (!Number.isFinite(ms) || ms < 5_000 || ms > 365 * DAY_MS) {
+      return { error: 'Relative "in" delay must be between 5s and 365d (e.g. in 3m, in 2h).' };
+    }
+    const zone = validZone(tz) ? tz : "UTC";
+    return { schedule: { kind: "once", at: now + ms, tz: zone } };
+  }
   if (kind === "once") {
     const m = /^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}[:：]\d{2})$/.exec(tail);
     const time = m ? hhmm(m[4]) : undefined;

@@ -34,13 +34,13 @@ export function apply(ctx) {
   ctx.tools.register(defineTool({
     name: 'steward_fleet',
     description:
-      'Query real-time /ops + edge project status, gitSyncAlerts, TASKS.md queue, full roadmap stages/items, holistic owner portrait, Duo/Atlas memory, cross-channel/cross-year chat transcripts (recall_chat_history), and Topic Sparks / Think Tank publishing pipeline (think_tank); read sanitized governance docs; mark human todos complete; or dispatch coding tasks.',
+      'Query real-time /ops + edge project status, gitSyncAlerts, TASKS.md queue, full roadmap stages/items, holistic owner portrait, Duo/Atlas memory, cross-channel/cross-year chat transcripts (recall_chat_history), and Topic Sparks / Think Tank publishing pipeline (think_tank); read sanitized governance docs; upsert/list/complete human todos with timed wakeup; or dispatch coding tasks.',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'recall_chat_history', 'dispatch_coding', 'complete_todo', 'director_synergy', 'think_tank'],
-        description: 'Operation: overview, read_doc, panoramic_portrait, recall_memory, recall_chat_history, dispatch_coding, complete_todo, director_synergy, or think_tank.',
+        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'recall_chat_history', 'dispatch_coding', 'upsert_todo', 'list_todos', 'complete_todo', 'director_synergy', 'think_tank'],
+        description: 'Operation: overview, read_doc, panoramic_portrait, recall_memory, recall_chat_history, dispatch_coding, upsert_todo, list_todos, complete_todo, director_synergy, or think_tank.',
       },
       projectQuery: {
         type: 'string',
@@ -94,6 +94,27 @@ export function apply(ctx) {
       todoQuery: {
         type: 'string',
         description: 'Todo id, roadmap code (e.g. P3.5), or unique substring for complete_todo.',
+      },
+      summary: {
+        type: 'string',
+        description: 'Todo description for upsert_todo.',
+      },
+      dueAt: {
+        type: 'string',
+        description: 'Due/wakeup time for upsert_todo: relative (e.g. "in 3m", "3分钟后") or "YYYY-MM-DD HH:MM" / ISO.',
+      },
+      snoozeUntil: {
+        type: 'string',
+        description: 'Optional snooze-until wakeup time for upsert_todo (marks todo snoozed until this exact time/date).',
+      },
+      counterparty: {
+        type: 'string',
+        description: 'Optional counterparty name for upsert_todo (defaults to 主理人).',
+      },
+      direction: {
+        type: 'string',
+        enum: ['i_owe', 'waiting_for', 'expiring', 'inbound', 'outbound', 'mutual'],
+        description: 'Optional direction for upsert_todo (defaults to i_owe).',
       },
       title: {
         type: 'string',

@@ -418,9 +418,15 @@ function collectCommitmentSignals(ledger: LedgerSnapshot, nowMs: number): Proact
     const overdue = diffMs < 0;
     const urgency: "normal" | "urgent" = overdue ? "urgent" : "normal";
     const daysLeft = Math.max(0, Math.ceil(diffMs / MS_PER_DAY));
-    const overdueDays = Math.max(1, Math.floor(Math.abs(diffMs) / MS_PER_DAY));
+    const overdueMs = Math.abs(diffMs);
+    const overdueHours = Math.floor(overdueMs / MS_PER_HOUR);
+    const overdueDays = Math.floor(overdueMs / MS_PER_DAY);
     const statusLine = overdue
-      ? `承诺已超期 ${overdueDays} 天：${compactLine(item.summary, 44)}`
+      ? overdueHours < 1
+        ? `待办已到点：${compactLine(item.summary, 48)}`
+        : overdueDays < 1
+          ? `承诺已超期 ${overdueHours} 小时：${compactLine(item.summary, 44)}`
+          : `承诺已超期 ${overdueDays} 天：${compactLine(item.summary, 44)}`
       : daysLeft === 0
         ? `承诺今日到期：${compactLine(item.summary, 48)}`
         : `承诺将在 ${daysLeft} 天内到期：${compactLine(item.summary, 44)}`;

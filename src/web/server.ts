@@ -1667,7 +1667,14 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
     }
     if (p === "/agent" && m === "GET") {
       const items = app.attention.list();
-      return send(res, 200, { ...app.agent.status(), busy: [...new Set([...live.bots(), ...app.runtime.busyBots()])], background: app.tasks.background(), attention: items.length, needs: app.attention.byBot(items) });
+      const consoleHead: Record<string, { id: number; at: number; role: string }> = {};
+      for (const b of app.store.listBots()) {
+        const conv = app.store.getConversation(consoleConvId(b.id));
+        if (!conv) continue;
+        const last = app.store.listMessages(conv.id, 1).at(-1);
+        if (last) consoleHead[b.id] = { id: last.id, at: last.createdAt, role: last.role };
+      }
+      return send(res, 200, { ...app.agent.status(), busy: [...new Set([...live.bots(), ...app.runtime.busyBots()])], background: app.tasks.background(), attention: items.length, needs: app.attention.byBot(items), consoleHead });
     }
     if (seg[0] === "channel-accounts") {
       if (seg.length === 1 && m === "GET") return send(res, 200, { accounts: app.channelAccounts() });

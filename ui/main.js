@@ -161,6 +161,8 @@ function App() {
   // 「需要你」：件数（侧栏那一行，0 时没有）和每个机器人的件数、最早那件
   const [needs, setNeeds] = useState({ n: 0, bots: {} });
   const [localWorking, setLocalWorking] = useState({});
+  const [consoleHead, setConsoleHead] = useState({});
+  const prevConsoleHeadRef = useRef({});
   const [infoOpen, setInfoOpen] = useState(false);
   const [isMobileNav, setIsMobileNav] = useState(() => window.matchMedia?.("(max-width: 760px)").matches ?? false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -287,9 +289,17 @@ function App() {
           for (const [id, n] of Object.entries(a.background || {})) if (Number(n) > 0) bg[id] = true;
           setBgWorking(bg);
           setNeeds({ n: Number(a.attention) || 0, bots: a.needs || {} });
+          const nextHeads = a.consoleHead || {};
+          const prevHeads = prevConsoleHeadRef.current || {};
+          const headChanged = Object.keys(nextHeads).some(
+            (id) => prevHeads[id]?.id && nextHeads[id]?.id && nextHeads[id].id !== prevHeads[id].id,
+          );
+          prevConsoleHeadRef.current = nextHeads;
+          setConsoleHead(nextHeads);
+          if (headChanged) pollSide();
         })
         .catch(() => {}),
-    [],
+    [pollSide],
   );
   useInterval(pollWorking, 3000, connected);
   useEffect(() => void (connected && pollWorking()), [connected]);
@@ -505,7 +515,7 @@ function App() {
       ${view === "chat" && bot && html`<${ChatScreen} key=${bot.id} bot=${bot} models=${models} modelsError=${modelsError} reloadModels=${reloadModels}
         defaultModel=${settings && settings.defaultModel} infoOpen=${infoOpen} onToggleInfo=${() => setInfoOpen((v) => !v)}
         mobileNavOpen=${mobileNavOpen} onOpenNav=${() => setMobileNavOpen(true)} navBtnRef=${navBtnRef}
-        onWorking=${onWorking} pending=${pending[bot.id] || 0} serverBusy=${!!agentWorking[bot.id]} onOpenSettings=${openSettings} onOpenBotSettings=${openBotSettings} onBotUpdated=${onBotUpdated} />`}
+        onWorking=${onWorking} pending=${pending[bot.id] || 0} serverBusy=${!!agentWorking[bot.id]} serverConsoleHead=${consoleHead[bot.id] || null} onOpenSettings=${openSettings} onOpenBotSettings=${openBotSettings} onBotUpdated=${onBotUpdated} />`}
       ${view === "steward" && html`<${StewardHubScreen} />`}
       ${view === "atlas" && html`<${MemoryAtlasScreen} />`}
       ${view === "studio" && html`<${AvatarStudioScreen} />`}

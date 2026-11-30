@@ -232,7 +232,7 @@ function ErrorNotice({ text, onRetry, onFixKey }) {
     ${onRetry && html`<button type="button" class="btn" onClick=${onRetry}>${t("common.retry")}</button>`}`}>${auth ? t("chat.error.authInvalid") : text}<//>`;
 }
 
-export function ChatScreen({ bot, models, modelsError, reloadModels, defaultModel, infoOpen, onToggleInfo, mobileNavOpen = false, onOpenNav, navBtnRef, onWorking, onOpenSettings, onOpenBotSettings, onBotUpdated, pending = 0, serverBusy = false }) {
+export function ChatScreen({ bot, models, modelsError, reloadModels, defaultModel, infoOpen, onToggleInfo, mobileNavOpen = false, onOpenNav, navBtnRef, onWorking, onOpenSettings, onOpenBotSettings, onBotUpdated, pending = 0, serverBusy = false, serverConsoleHead = null }) {
   const [items, setItems] = useState(null);
   const [convModel, setConvModel] = useState("");
   const [text, setText] = useState("");
@@ -395,6 +395,12 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   useEffect(() => {
     if (serverBusy && !following.current && mounted.current) load();
   }, [serverBusy]);
+  // 后台定时规则/待办唤醒或跨端镜像向 Web 会话写入了新消息：自动拉取并刷新当前聊天记录
+  useEffect(() => {
+    if (!serverConsoleHead?.id || !mounted.current || items === null || following.current || generating) return;
+    const maxMid = items.reduce((m, x) => (typeof x.mid === "number" && x.mid > m ? x.mid : m), 0);
+    if (serverConsoleHead.id > maxMid) load();
+  }, [serverConsoleHead?.id, generating, items, load]);
   useEffect(() => () => onWorking(bot.id, false), []);
 
   const loadTasks = useCallback(
