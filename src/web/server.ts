@@ -486,6 +486,9 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           ...(b.enabled !== undefined ? { enabled: Boolean(b.enabled) } : {}),
           ...(Array.isArray(b.models) ? { models: b.models.map(String) } : {}),
           ...(b.defaultModel ? { defaultModel: String(b.defaultModel) } : {}),
+          ...(Array.isArray(b.imageModels) ? { imageModels: b.imageModels.map(String) } : {}),
+          ...(b.imageProtocol !== undefined ? { imageProtocol: b.imageProtocol } : {}),
+          ...(b.modelCapabilities && typeof b.modelCapabilities === "object" ? { modelCapabilities: b.modelCapabilities } : {}),
           setDefault: b.setDefault !== undefined ? Boolean(b.setDefault) : true,
         });
         return send(res, 200, { ...app.providers.publicView(), provider: result.provider, models: result.models });
@@ -522,6 +525,9 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           ...(b.enabled !== undefined ? { enabled: Boolean(b.enabled) } : {}),
           ...(Array.isArray(b.models) ? { models: b.models.map(String) } : {}),
           ...(b.defaultModel !== undefined ? { defaultModel: String(b.defaultModel) } : {}),
+          ...(Array.isArray(b.imageModels) ? { imageModels: b.imageModels.map(String) } : {}),
+          ...(b.imageProtocol !== undefined ? { imageProtocol: b.imageProtocol } : {}),
+          ...(b.modelCapabilities && typeof b.modelCapabilities === "object" ? { modelCapabilities: b.modelCapabilities } : {}),
           ...(b.setDefault !== undefined || b.isDefault !== undefined ? { setDefault: Boolean(b.setDefault ?? b.isDefault) } : {}),
         });
         return send(res, 200, { ...app.providers.publicView(), provider: result.provider, models: result.models });

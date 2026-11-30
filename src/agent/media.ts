@@ -14,6 +14,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { logger } from "../log.js";
 import { t } from "../i18n/index.js";
+import {
+  CustomOpenAIMediaError,
+  discoverCustomOpenAIImageModels,
+  generateCustomOpenAIImage,
+  renderCustomOpenAIMediaDocs,
+  sanitizeCustomOpenAIMediaText,
+  type CustomOpenAIMediaProviderConfig,
+  type DiscoveredCustomOpenAIImageModel,
+  type ResolvedCustomOpenAIProtocol,
+} from "../sugent/custom-openai-media.js";
+import type { CustomOpenAIImageProtocol } from "../sugent/provider-registry.js";
 
 const log = logger("agent.media");
 
@@ -33,6 +44,8 @@ export interface MediaOptions {
   pricingUrl?: () => string;
   /** 文档全文（每个模型一节） */
   docsUrl?: string;
+  /** 可选 custom-openai 通道配置来源（不含密钥缓存，按需动态读取） */
+  customProviders?: () => CustomOpenAIMediaProviderConfig[];
   fetchImpl?: typeof fetch;
   /** 视频轮询间隔与上限（测试用） */
   pollMs?: number;
@@ -42,8 +55,16 @@ export interface MediaOptions {
 export interface MediaModel {
   id: string;
   kind: MediaKind;
-  /** images = OpenAI Images API；gemini = generateContent；videos = /v1/videos */
-  route: "images" | "gemini" | "videos";
+  /** images = OpenAI Images API；gemini = generateContent；videos = /v1/videos；custom-openai = custom-openai 直连 */
+  route: "images" | "gemini" | "videos" | "custom-openai";
+  /** 模型来源（缺省表示 modelflare） */
+  source?: "modelflare" | "custom-openai";
+  /** custom-openai 专属非敏感路由元数据（绝不含 apiKey） */
+  customProviderId?: string;
+  customProviderName?: string;
+  customRawModelId?: string;
+  customProtocol?: CustomOpenAIImageProtocol;
+  customPreferredProtocol?: ResolvedCustomOpenAIProtocol;
   /** 价格目录里的 media_options.image / media_options.video */
   options?: Record<string, unknown>;
   /** 必须带参考素材（图生视频之类），只有文字时不能用 */
@@ -333,8 +354,66 @@ export class MediaService {
     return sortModels(out);
   }
 
+  private customProviderList(): CustomOpenAIMediaProviderConfig[] {
+    return (this.o.customProviders?.() ?? []).filter(
+      (p) => p.enabled !== false && Boolean(p.baseUrl?.trim()),
+    );
+  }
+
+  private async customImageModels(): Promise<DiscoveredCustomOpenAIImageModel[]> {
+    const providers = this.customProviderList();
+    if (!providers.length) return [];
+    return discoverCustomOpenAIImageModels(providers, { fetchImpl: this.fetch });
+  }
+
   async models(botId: string, kind: MediaKind): Promise<MediaModel[]> {
-    return this.available(this.key(botId), kind);
+    const mfKey = this.o.keyFor(botId);
+    const customProviders = this.customProviderList();
+    if (!mfKey && !customProviders.length) {
+      throw new MediaError("还没有连接 Modelflare，无法生成图片或视频");
+    }
+
+    let mfModels: MediaModel[] = [];
+    let mfError: unknown;
+    if (mfKey) {
+      try {
+        mfModels = await this.available(mfKey, kind);
+      } catch (err) {
+        mfError = err;
+      }
+    }
+
+    if (kind !== "image" || !customProviders.length) {
+      if (mfError) throw mfError;
+      return mfModels;
+    }
+
+    const customDiscovered = await this.customImageModels();
+    if (mfError && !customDiscovered.length) throw mfError;
+
+    const merged: MediaModel[] = [...mfModels];
+    const usedIds = new Set(mfModels.map((m) => m.id));
+    for (const cm of customDiscovered) {
+      const id = usedIds.has(cm.id) ? `${cm.providerId}/${cm.rawModelId}` : cm.id;
+      if (usedIds.has(id)) continue;
+      usedIds.add(id);
+      merged.push({
+        id,
+        kind: "image",
+        route: "custom-openai",
+        source: "custom-openai",
+        customProviderId: cm.providerId,
+        customProviderName: cm.providerName,
+        customRawModelId: cm.rawModelId,
+        customProtocol: cm.protocol,
+        customPreferredProtocol: cm.preferredProtocol,
+        options: { reference_images: true },
+        requiresReference: false,
+        price: "",
+        priority: cm.priority,
+      });
+    }
+    return merged;
   }
 
   defaultId(kind: MediaKind): string {
@@ -345,25 +424,46 @@ export class MediaService {
   async listText(botId: string, kind: unknown): Promise<string> {
     const kinds: MediaKind[] = kind === "image" || kind === "video" ? [kind] : ["image", "video"];
     const blocks: string[] = [];
+    const hasCustom = this.customProviderList().length > 0;
+    const hasMf = Boolean(this.o.keyFor(botId));
     for (const k of kinds) {
       const list = await this.models(botId, k);
       const name = k === "image" ? "图片" : "视频";
       if (!list.length) {
-        blocks.push(`这把 Key 没有可用的${name}模型。`);
+        blocks.push(
+          k === "image" && hasCustom && !hasMf
+            ? "当前已配置 custom-openai 通道，但未发现可用的图片模型（可在通道 models 或 imageModels 中添加如 gemini-3.1-flash-image）。"
+            : `这把 Key 没有可用的${name}模型。`,
+        );
         continue;
       }
       const def = pickDefault(list, this.defaultId(k));
-      const lines = list.map((m) => `- ${m.id}${m === def ? "（默认）" : ""}${[m.price, optionsNote(m)].filter(Boolean).map((s) => ` — ${s}`).join("")}`);
+      const lines = list.map((m) => {
+        const sourceTag = m.source === "custom-openai" ? "来源 custom-openai" : "";
+        const meta = [sourceTag, m.price, optionsNote(m)].filter(Boolean).map((s) => ` — ${s}`).join("");
+        return `- ${m.id}${m === def ? "（默认）" : ""}${meta}`;
+      });
       blocks.push(`可用的${name}模型（按推荐顺序）：\n${lines.join("\n")}`);
     }
     blocks.push("调用后直接生成；只在预计花费较高或机器人设成每次都问时，程序会先问用户。要用参考图、比例、分辨率、时长等参数时，先用 media_docs 读该模型的文档，按文档写 body。");
     return blocks.join("\n\n");
   }
 
-  /** media_docs 工具：该模型在 docs.modelflare.dev 上的那一页（Markdown） */
+  /** media_docs 工具：custom-openai 模型返回本地文档；其余返回 docs.modelflare.dev 上的那一页（Markdown） */
   async docs(model: unknown): Promise<string> {
     const id = String(model ?? "").trim();
     if (!id) throw new MediaError("缺少 model");
+    const customList = await this.customImageModels();
+    const idLower = id.toLowerCase();
+    const customHit = customList.find(
+      (m) =>
+        m.id.toLowerCase() === idLower ||
+        m.rawModelId.toLowerCase() === idLower ||
+        `${m.providerId}/${m.rawModelId}`.toLowerCase() === idLower,
+    );
+    if (customHit) {
+      return renderCustomOpenAIMediaDocs(customHit);
+    }
     if (!this.docsCache || Date.now() - this.docsCache.at > CACHE_MS) {
       const res = await this.fetch(`${this.docsUrl}/llms-full.txt`, { signal: AbortSignal.timeout(30_000) }).catch((e: Error) => {
         throw new MediaError(`读取文档失败：${e.message}`);
@@ -388,9 +488,18 @@ export class MediaService {
     if (!all.length) throw new MediaError(kind === "image" ? "这把 Key 没有可用的图片模型" : "这把 Key 没有可用的视频模型");
     const name = String(args.model ?? "").trim();
     const def = pickDefault(all, this.defaultId(kind))!;
-    const model = name ? all.find((m) => m.id === name) : def;
+    const model = name
+      ? all.find(
+          (m) =>
+            m.id === name ||
+            (m.source === "custom-openai" &&
+              (m.customRawModelId === name || `${m.customProviderId}/${m.customRawModelId}` === name)),
+        )
+      : def;
     if (!model) throw new MediaError(`没有这个模型：${name}。可用：${all.map((m) => m.id).join("、")}`);
-    const hasRefs = /"workspace(-base64)?:|"https?:\/\/|"data:/.test(JSON.stringify(body ?? {}));
+    const hasRefs = /"workspace(-base64)?:|"https?:\/\/|"data:/.test(
+      JSON.stringify({ body: body ?? {}, image: args.image, images: args.images, reference_images: args.reference_images }),
+    );
     const candidates = [def, ...all].filter((m, i, a) => m !== model && a.indexOf(m) === i && (hasRefs || !m.requiresReference)).slice(0, 3);
     const params = describeBody(body) || [typeof args.size === "string" ? args.size : "", Number(args.seconds) > 0 ? t("media.seconds", { n: String(args.seconds) }) : ""].filter(Boolean).join(" · ");
     const summary = [
@@ -408,7 +517,13 @@ export class MediaService {
     const prompt = String(args.prompt ?? "").trim();
     const body = parseBody(args.body);
     const resolved = body ? (this.inline(botId, body) as Record<string, unknown>) : undefined;
-    return model.kind === "image" ? this.image(botId, model, prompt, resolved, args) : this.video(botId, model, prompt, resolved, args);
+    const resolvedArgs: Record<string, unknown> = { ...args };
+    for (const refKey of ["image", "images", "reference_images"]) {
+      if (resolvedArgs[refKey] !== undefined) {
+        resolvedArgs[refKey] = this.inline(botId, resolvedArgs[refKey]);
+      }
+    }
+    return model.kind === "image" ? this.image(botId, model, prompt, resolved, resolvedArgs) : this.video(botId, model, prompt, resolved, resolvedArgs);
   }
 
   /** 把请求体里的 "workspace:路径" 换成 data URL、"workspace-base64:路径" 换成纯 Base64；只认工作区里的文件 */
@@ -468,7 +583,66 @@ export class MediaService {
     return { data, mime: res.headers.get("content-type") || "" };
   }
 
+  private async imageCustomOpenAI(
+    botId: string,
+    model: MediaModel,
+    prompt: string,
+    body: Record<string, unknown> | undefined,
+    args: Record<string, unknown>,
+  ): Promise<string> {
+    const provider = this.customProviderList().find((p) => p.id === model.customProviderId);
+    if (!provider) {
+      throw new MediaError(`custom-openai 通道不可用或已禁用：${model.customProviderId ?? model.id}`);
+    }
+    const discovered: DiscoveredCustomOpenAIImageModel = {
+      id: model.id,
+      rawModelId: model.customRawModelId ?? model.id,
+      providerId: provider.id,
+      providerName: model.customProviderName ?? provider.name ?? provider.id,
+      source: "custom-openai",
+      protocol: model.customProtocol ?? provider.imageProtocol ?? "auto",
+      preferredProtocol: model.customPreferredProtocol ?? "chat_completions",
+      priority: model.priority,
+    };
+    try {
+      const result = await generateCustomOpenAIImage({
+        provider,
+        model: discovered,
+        prompt,
+        body,
+        args,
+        fetchImpl: this.fetch,
+      });
+      const saved: Array<{ rel: string; mime: string; bytes: number }> = [];
+      for (const img of result.images) {
+        const rel = this.save(botId, "image", img.data, img.mime);
+        saved.push({ rel, mime: img.mime, bytes: img.data.length });
+      }
+      log.info("image generated via custom-openai", {
+        bot: botId,
+        provider: provider.id,
+        model: model.id,
+        protocol: result.protocolUsed,
+        files: saved.length,
+      });
+      const fmtBytes = (n: number) =>
+        n >= 1024 * 1024 ? `${(n / (1024 * 1024)).toFixed(2)} MB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`;
+      const detail = saved.map((f) => `${f.rel}（${f.mime}，${fmtBytes(f.bytes)}）`).join("、");
+      return `已用 ${model.id}（来源 custom-openai，协议 ${result.protocolUsed}）生成 ${saved.length} 张图片，保存在工作区：${detail}。要发给用户，请用 present 工具交付这些文件；如需检查画面内容，可用 read_image 查看。`;
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const safeMsg = sanitizeCustomOpenAIMediaText(rawMsg, [provider.apiKey]);
+      if (err instanceof CustomOpenAIMediaError) {
+        throw new MediaError(safeMsg);
+      }
+      throw new MediaError(safeMsg);
+    }
+  }
+
   private async image(botId: string, model: MediaModel, prompt: string, body: Record<string, unknown> | undefined, args: Record<string, unknown>): Promise<string> {
+    if (model.route === "custom-openai" || model.source === "custom-openai") {
+      return this.imageCustomOpenAI(botId, model, prompt, body, args);
+    }
     const key = this.key(botId);
     const files: string[] = [];
     if (model.route === "gemini") {

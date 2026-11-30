@@ -83,6 +83,7 @@ import {
   resolveSugentGatewayConfig,
   resolveUnifiedCausalLedgerDir,
   resolveUnifiedKnowledgeGraphDir,
+  type CustomOpenAIMediaProviderConfig,
   type GeminiWeb2ApiProbeResult,
   type ProviderSyncResult,
   type PublicProviderItem,
@@ -552,16 +553,16 @@ export class App {
           { model: this.routeModel(botId, model), messages: [{ role: "system", content: system }, { role: "user", content: user }], signal: AbortSignal.timeout(120_000) },
           () => {},
         ),
-      media: this.magpie
-        ? new MediaService({
-            baseUrl: () => this.primaryUpstreamBaseUrl(),
-            keyFor: (botId) => this.botKey(botId),
-            headers: () => (this.isLegacyModelflareActive() ? this.requestHeaders() : {}),
-            workspace: (botId) => path.join(config.dataDir, "workspaces", botId),
-            defaults: () => ({ image: this.config.media.imageModel, video: this.config.media.videoModel }),
-            pricingUrl: () => `${modelflareIssuer()}/api/pricing`,
-          })
-        : undefined,
+      media: new MediaService({
+        baseUrl: () => this.modelflareMediaBaseUrl(),
+        keyFor: (botId) => this.modelflareBotKey(botId),
+        headers: () => (this.isLegacyModelflareActive() ? this.requestHeaders() : {}),
+        workspace: (botId) => path.join(config.dataDir, "workspaces", botId),
+        defaults: () => ({ image: this.config.media.imageModel, video: this.config.media.videoModel }),
+        pricingUrl: () => `${modelflareIssuer()}/api/pricing`,
+        customProviders: () => this.listCustomOpenAIMediaProviders(),
+        fetchImpl: ((input, init) => (this.desktop?.fetch ?? globalThis.fetch)(input, init)) as typeof fetch,
+      }),
       search: this.search,
       connections: this.connections,
       stewardContextBrief: () => this.stewardService.buildOwnerAgentBrief(),
@@ -668,10 +669,48 @@ export class App {
     return Boolean(this.magpie?.modelflareInfo().connected);
   }
 
-  private primaryUpstreamBaseUrl(): string {
-    const def = this.providers.getDefaultProvider();
-    if (def?.baseUrl) return def.baseUrl;
+  private modelflareMediaBaseUrl(): string {
+    if (this.isLegacyModelflareActive()) {
+      return modelflareBaseUrl(this.config.modelflare.line);
+    }
+    const legacy = this.providers
+      .listProviders()
+      .find((p) => p.enabled && p.preset === "modelflare-legacy" && Boolean(p.baseUrl));
+    if (legacy?.baseUrl) return legacy.baseUrl;
     return modelflareBaseUrl(this.config.modelflare.line);
+  }
+
+  private listCustomOpenAIMediaProviders(): CustomOpenAIMediaProviderConfig[] {
+    const defaultId = this.providers.getDefaultProviderId();
+    const poolEntries = this.stewardService?.modelPoolSync?.getPoolSnapshot().entries ?? [];
+    const poolByProvider = new Map<string, string[]>();
+    for (const entry of poolEntries) {
+      const list = poolByProvider.get(entry.providerId) ?? [];
+      list.push(entry.rawModelId);
+      poolByProvider.set(entry.providerId, list);
+    }
+    const out: CustomOpenAIMediaProviderConfig[] = [];
+    for (const p of this.providers.listProviders()) {
+      if (!p.enabled || p.preset !== "custom-openai" || !p.baseUrl.trim()) continue;
+      const mergedModels = Array.from(
+        new Set([...(p.models ?? []), ...(poolByProvider.get(p.id) ?? [])]),
+      );
+      out.push({
+        id: p.id,
+        name: p.name,
+        baseUrl: p.baseUrl,
+        apiKey: p.apiKey,
+        enabled: p.enabled,
+        isDefault: p.id === defaultId,
+        models: mergedModels,
+        defaultModel: p.defaultModel,
+        imageModels: p.imageModels,
+        imageProtocol: p.imageProtocol,
+        modelCapabilities: p.modelCapabilities,
+        isCatalogImageModel: (modelId) => this.modelCatalog.getModelInfo(modelId).imageGen,
+      });
+    }
+    return out;
   }
 
   private loginAttention(): AttentionItem[] {
@@ -1229,11 +1268,15 @@ export class App {
     return { ...this.providers.publicView(), models };
   }
 
-  private botKey(botId: string): string {
-    const def = this.providers.getDefaultProvider();
-    if (def?.apiKey) return def.apiKey;
-    if (!this.magpie) return "";
-    return this.magpie.providerKey(botProviderId(botId)) || this.magpie.providerKey(this.magpie.modelflareProviderId ?? MODELFLARE_PROVIDER);
+  private modelflareBotKey(botId: string): string {
+    if (this.magpie && this.isLegacyModelflareActive()) {
+      const k = this.magpie.providerKey(botProviderId(botId)) || this.magpie.providerKey(this.magpie.modelflareProviderId ?? MODELFLARE_PROVIDER);
+      if (k) return k;
+    }
+    const legacy = this.providers
+      .listProviders()
+      .find((p) => p.enabled && p.preset === "modelflare-legacy" && Boolean(p.apiKey));
+    return legacy?.apiKey ?? "";
   }
 
   ensureSugentAuth(): SugentAuthManager {
@@ -1878,11 +1921,16 @@ export class App {
 
   async mediaModels(): Promise<{ image: string[]; video: string[]; recommended: { image: string; video: string }; error?: string }> {
     const media = this.agent.media;
-    const key = this.botKey("default");
     const empty = { image: [], video: [], recommended: { image: "", video: "" } };
-    if (!media || !key || !this.isLegacyModelflareActive()) return empty;
+    if (!media) return empty;
+    const hasCustom = this.listCustomOpenAIMediaProviders().length > 0;
+    const hasMf = Boolean(this.modelflareBotKey("default"));
+    if (!hasMf && !hasCustom) return empty;
     try {
-      const [image, video] = await Promise.all([media.available(key, "image"), media.available(key, "video")]);
+      const [image, video] = await Promise.all([
+        media.models("default", "image").catch(() => []),
+        hasMf ? media.models("default", "video").catch(() => []) : Promise.resolve([]),
+      ]);
       return {
         image: image.map((m) => m.id),
         video: video.map((m) => m.id),
