@@ -7,14 +7,20 @@ import {
   CHAT_DRAFT_KEY_PREFIX,
   CHAT_OUTBOX_KEY_PREFIX,
   clearChatOutbox,
+  DEFAULT_SSE_IDLE_TIMEOUT_MS,
+  DEFAULT_STREAM_CONNECT_TIMEOUT_MS,
   enqueueChatOutbox,
   fetchWithGatewayRetry,
+  fetchWithTimeout,
+  isSseStreamStalledError,
   isTransientGatewayError,
   markChatOutboxFailed,
   readChatDraft,
   readChatOutbox,
+  readStreamWithIdleTimeout,
   reconcileChatOutbox,
   removeChatOutbox,
+  SseStreamStalledError,
   writeChatDraft,
   type StorageLike,
 } from "../ui/lib/chat-outbox.js";
@@ -204,5 +210,123 @@ describe("Sugent Rolling-Restart Shield & Persistent Chat Outbox", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("aborts a half-open silent SSE stream after idleTimeoutMs and cancels the reader", async () => {
+    expect(DEFAULT_SSE_IDLE_TIMEOUT_MS).toBeGreaterThanOrEqual(30_000);
+    expect(DEFAULT_STREAM_CONNECT_TIMEOUT_MS).toBeGreaterThanOrEqual(15_000);
+
+    let canceled = false;
+    let reads = 0;
+    const reader = {
+      read: () => {
+        reads += 1;
+        if (reads === 1) {
+          return Promise.resolve({ value: new TextEncoder().encode(": keep-alive\n\n"), done: false });
+        }
+        return new Promise<{ value?: Uint8Array; done: boolean }>(() => {
+          /* simulates half-open TCP socket that never yields FIN or data */
+        });
+      },
+      cancel: async () => {
+        canceled = true;
+      },
+    };
+    const chunks: string[] = [];
+    const dec = new TextDecoder();
+    let caught: unknown;
+    try {
+      await readStreamWithIdleTimeout(
+        reader,
+        (value) => chunks.push(dec.decode(value, { stream: true })),
+        { idleTimeoutMs: 40 },
+      );
+    } catch (e) {
+      caught = e;
+    }
+    expect(chunks).toEqual([": keep-alive\n\n"]);
+    expect(canceled).toBe(true);
+    expect(caught).toBeInstanceOf(SseStreamStalledError);
+    expect(isSseStreamStalledError(caught)).toBe(true);
+    expect(isTransientGatewayError(caught)).toBe(true);
+  });
+
+  it("resets the SSE idle timer on every keep-alive chunk and completes normally", async () => {
+    const enc = new TextEncoder();
+    const parts = [": keep-alive\n\n", ": keep-alive\n\n", 'event: text\ndata: {"text":"ok"}\n\n'];
+    let idx = 0;
+    const reader = {
+      read: () =>
+        new Promise<{ value?: Uint8Array; done: boolean }>((resolve) => {
+          setTimeout(() => {
+            if (idx < parts.length) resolve({ value: enc.encode(parts[idx++]), done: false });
+            else resolve({ value: undefined, done: true });
+          }, 15);
+        }),
+      cancel: async () => {},
+    };
+    const received: string[] = [];
+    const dec = new TextDecoder();
+    await readStreamWithIdleTimeout(
+      reader,
+      (value) => received.push(dec.decode(value, { stream: true })),
+      { idleTimeoutMs: 50 },
+    );
+    expect(received.join("")).toContain('"text":"ok"');
+
+    // Early stop when onChunk returns false (e.g. terminal SSE event:done with lost TCP FIN)
+    let finCanceled = false;
+    let finReads = 0;
+    const lostFinReader = {
+      read: () => {
+        finReads += 1;
+        if (finReads === 1) return Promise.resolve({ value: enc.encode('event: done\ndata: {"ok":true}\n\n'), done: false });
+        return new Promise<{ value?: Uint8Array; done: boolean }>(() => {});
+      },
+      cancel: async () => {
+        finCanceled = true;
+      },
+    };
+    await readStreamWithIdleTimeout(lostFinReader, () => false, { idleTimeoutMs: 500 });
+    expect(finCanceled).toBe(true);
+  });
+
+  it("propagates caller AbortSignal cleanly and times out hung pre-header fetch", async () => {
+    const ac = new AbortController();
+    const hungReader = {
+      read: () => new Promise<{ value?: Uint8Array; done: boolean }>(() => {}),
+      cancel: async () => {},
+    };
+    setTimeout(() => ac.abort(), 15);
+    await expect(
+      readStreamWithIdleTimeout(hungReader, () => {}, { idleTimeoutMs: 500, signal: ac.signal }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    let capturedSignal: AbortSignal | undefined;
+    await expect(
+      fetchWithTimeout(
+        (sig) => {
+          capturedSignal = sig;
+          return new Promise<Response>((_resolve, reject) => {
+            sig.addEventListener("abort", () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" })), { once: true });
+          });
+        },
+        { timeoutMs: 30 },
+      ),
+    ).rejects.toBeInstanceOf(SseStreamStalledError);
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  it("wires SSE idle watchdog into ui/lib/api.js, ui/screens/chat.js, and GCE compose protection", () => {
+    const root = path.resolve(import.meta.dirname, "..");
+    const apiSrc = fs.readFileSync(path.join(root, "ui/lib/api.js"), "utf8");
+    const chatSrc = fs.readFileSync(path.join(root, "ui/screens/chat.js"), "utf8");
+    const composeSrc = fs.readFileSync(path.join(root, "deploy/gce-hub/compose.yml"), "utf8");
+    expect(apiSrc).toContain("readStreamWithIdleTimeout");
+    expect(apiSrc).toContain("fetchWithTimeout");
+    expect(chatSrc).toContain("isSseStreamStalledError");
+    expect(composeSrc).toContain("mem_reservation:");
+    expect(composeSrc).toContain("oom_score_adj:");
+    expect(composeSrc).toContain("cpu_shares:");
   });
 });

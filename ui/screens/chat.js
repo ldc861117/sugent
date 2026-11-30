@@ -15,6 +15,7 @@ import {
   attachServerTrailingRetry,
   clearChatOutbox,
   enqueueChatOutbox,
+  isSseStreamStalledError,
   isTransientGatewayError,
   markChatOutboxFailed,
   readChatDraft,
@@ -258,6 +259,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   const permRef = useRef(null);
   // 正在跟的那条消息的事件流 { ac, local }：同一时刻只跟一条，切走时断开（消息在服务端照常处理）
   const following = useRef(null);
+  const stallReattachCount = useRef(0);
   const mounted = useRef(true);
   const lastUser = useRef("");
   const convId = useRef("");
@@ -338,8 +340,8 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       if (reply && reply.at >= ended.since) reply.workedMs = ended.ms;
       const cards = (d.pending || []).map((a) => ({ kind: "prompt", id: "p" + a.id, requestId: a.id, prompt: "" }));
       // 进行中的消息（切走前、刷新前或别的窗口发的）：显示用户消息和到目前为止的回复，再接上它继续更新。
-      // 已经在跟一条了（本页刚发的）就保留本页的那几项，不重复接
-      const turns = following.current ? [] : d.live || [];
+      // 已经在跟一条了（本页刚发的）就保留本页的那几项，不重复接；连续断流超过上限则不再死循环重连
+      const turns = following.current || stallReattachCount.current >= 2 ? [] : d.live || [];
       turns.forEach((t, i) => list.push(...liveItems(t, i === 0 ? cards : [])));
       if (!turns.length && !following.current) list.push(...cards);
       const activeLocalOutboxIds = following.current?.outboxId ? [following.current.outboxId] : [];
@@ -442,7 +444,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
    * 跟着一条消息走到结束：本页发出的（chat/stream）和接上的（chat/live）事件一样。返回最后的回复文字；
    * 切走了（组件卸载、事件流被断开）返回 null。liveId 是回复那一项，turn 是这条消息的几项共用的标记。
    */
-  const follow = async (liveId, turn, open, outboxId) => {
+  const follow = async (liveId, turn, open, outboxId, opts) => {
     const f = { ac: new AbortController(), local: false, turn, outboxId };
     following.current = f;
     setGenerating(true);
@@ -466,18 +468,26 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
             if (d.stopping && mounted.current) setStopping(true);
           },
           text: (d) => {
+            stallReattachCount.current = 0;
             finalText = d.text;
             patchLive(liveId, (it) => ({ ...it, reconnecting: 0, text: d.text }));
           },
           // 模型在回合中间说的一段话：接在已经说过的后面
-          interim: (d) => patchLive(liveId, (it) => ({ ...it, reconnecting: 0, interim: [...(it.interim || []), d.text] })),
-          activity: (d) => patchLive(liveId, (it) => ({ ...it, reconnecting: 0, activity: upsertStep(it.activity, d) })),
+          interim: (d) => {
+            stallReattachCount.current = 0;
+            patchLive(liveId, (it) => ({ ...it, reconnecting: 0, interim: [...(it.interim || []), d.text] }));
+          },
+          activity: (d) => {
+            stallReattachCount.current = 0;
+            patchLive(liveId, (it) => ({ ...it, reconnecting: 0, activity: upsertStep(it.activity, d) }));
+          },
           prompt: (d) => {
             notify(bot.name, t("notify.prompt"), `amb-prompt-${bot.id}`);
             card(d);
           },
           // 交付的文件（回合中 present 时就来）：挂在这条回复下面，图片直接显示
           file: (d) => {
+            stallReattachCount.current = 0;
             markDone(isMediaFile(d.name) ? "media" : "hands");
             patchLive(liveId, (it) => ({ ...it, files: addFile(it.files, d) }));
           },
@@ -489,7 +499,12 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
         f.ac.signal,
       );
     } catch (e) {
-      if (e.name !== "AbortError") finalText = "⚠️ " + e.message;
+      if (isSseStreamStalledError(e)) {
+        opts?.onStalled?.();
+        finalText = "⚠️ " + t("chat.error.streamStalled");
+      } else if (e.name !== "AbortError") {
+        finalText = "⚠️ " + e.message;
+      }
     }
     if (following.current === f) following.current = null;
     if (!mounted.current || (f.ac.signal.aborted && !f.local)) return null;
@@ -502,9 +517,16 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   const attach = async (t) => {
     if (following.current) return;
     stick.current = true;
-    const finalText = await follow("a" + t.id, t.id, (h, signal) => attachChat(bot.id, t.id, h, signal));
+    let stalled = false;
+    const finalText = await follow("a" + t.id, t.id, (h, signal) => attachChat(bot.id, t.id, h, signal), undefined, {
+      onStalled: () => {
+        stalled = true;
+      },
+    });
     reloadAfter.current = false;
     if (finalText === null) return;
+    if (stalled) stallReattachCount.current += 1;
+    else stallReattachCount.current = 0;
     if (isError(finalText)) {
       setCue({ kind: "error", at: Date.now() });
       failed(errText(finalText));
@@ -629,6 +651,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       return steer(msg, imgs);
     }
     if (!hasContent || generating || following.current) return;
+    stallReattachCount.current = 0;
     const apiImages = serializePendingImagesForApi(imgs);
     if (raw === undefined) {
       setText("");
@@ -657,10 +680,21 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       },
       { kind: "msg", id: liveId, role: "assistant", text: "", at: Date.now(), live: true, startedAt: Date.now(), turn: liveId, ...(ob ? { outboxId: ob.id } : {}) },
     ]);
-    const finalText = await follow(liveId, liveId, (h, signal) => streamChat(bot.id, msg, h, signal, apiImages), ob?.id);
+    let stalled = false;
+    const finalText = await follow(
+      liveId,
+      liveId,
+      (h, signal) => streamChat(bot.id, msg, h, signal, apiImages),
+      ob?.id,
+      {
+        onStalled: () => {
+          stalled = true;
+        },
+      },
+    );
     if (finalText === null) return;
     const rawErr = isError(finalText) ? errText(finalText) : "";
-    const displayErr = rawErr ? (isTransientGatewayError(rawErr) ? t("chat.error.gatewayUnavailable") : rawErr) : "";
+    const displayErr = rawErr ? (stalled ? rawErr : isTransientGatewayError(rawErr) ? t("chat.error.gatewayUnavailable") : rawErr) : "";
     if (ob) {
       if (isError(finalText)) markChatOutboxFailed(bot.id, ob.id, displayErr);
       else removeChatOutbox(bot.id, ob.id);
@@ -709,6 +743,11 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       }
       return isReset && !isError(finalText) ? out.filter((x) => x.id === liveId) : out;
     });
+    if (stalled) {
+      stallReattachCount.current += 1;
+      void load();
+      return;
+    }
     if (/^\/model\s+\S/i.test(msg)) load();
   };
 

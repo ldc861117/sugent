@@ -5,6 +5,26 @@ export const CHAT_OUTBOX_KEY_PREFIX = "sugent:chat-outbox:";
 export const TRANSIENT_GATEWAY_STATUSES = Object.freeze([502, 503, 504]);
 export const DEFAULT_STREAM_RETRY_DELAYS_MS = Object.freeze([1500, 2500, 4000, 5000, 5000, 5000, 5000, 5000]);
 export const DEFAULT_GET_RETRY_DELAYS_MS = Object.freeze([1200, 2500, 4000]);
+export const DEFAULT_SSE_IDLE_TIMEOUT_MS = 45_000;
+export const DEFAULT_STREAM_CONNECT_TIMEOUT_MS = 30_000;
+
+export class SseStreamStalledError extends Error {
+  constructor(message = "SSE stream stalled without heartbeat", meta = {}) {
+    super(message);
+    this.name = "SseStreamStalledError";
+    this.code = "SSE_STREAM_STALLED";
+    this.phase = meta.phase || "read";
+    this.timeoutMs = meta.timeoutMs || 0;
+  }
+}
+
+export function isSseStreamStalledError(err) {
+  return Boolean(
+    err &&
+      typeof err === "object" &&
+      (err instanceof SseStreamStalledError || err.code === "SSE_STREAM_STALLED" || err.name === "SseStreamStalledError"),
+  );
+}
 
 const MAX_OUTBOX_ENTRIES = 10;
 const OUTBOX_TTL_MS = 7 * 86_400_000;
@@ -54,6 +74,7 @@ export function isTransientGatewayError(statusOrErr) {
     return /\b(?:HTTP\s*)?(502|503|504)\b/i.test(statusOrErr) || /failed to fetch|networkerror|load failed/i.test(statusOrErr);
   }
   if (typeof statusOrErr === "object") {
+    if (isSseStreamStalledError(statusOrErr)) return true;
     if (statusOrErr.name === "AbortError") return false;
     if (typeof statusOrErr.status === "number" && TRANSIENT_SET.has(statusOrErr.status)) return true;
     if (statusOrErr.name === "TypeError") return true;
@@ -110,6 +131,66 @@ export async function fetchWithGatewayRetry(doFetch, opts = {}) {
     await sleep(delays[i], signal);
   }
   return doFetch();
+}
+
+export async function fetchWithTimeout(doFetch, opts = {}) {
+  const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : DEFAULT_STREAM_CONNECT_TIMEOUT_MS;
+  const parentSignal = opts.signal;
+  if (parentSignal?.aborted) throw abortErr();
+  const ac = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => ac.abort();
+  parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ac.abort();
+  }, timeoutMs);
+  try {
+    return await doFetch(ac.signal);
+  } catch (e) {
+    if (timedOut && !parentSignal?.aborted) {
+      throw new SseStreamStalledError(`Stream header timed out after ${timeoutMs}ms`, { phase: "connect", timeoutMs });
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    parentSignal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
+export async function readStreamWithIdleTimeout(reader, onChunk, opts = {}) {
+  const idleTimeoutMs = Number(opts.idleTimeoutMs) > 0 ? Number(opts.idleTimeoutMs) : DEFAULT_SSE_IDLE_TIMEOUT_MS;
+  const signal = opts.signal;
+  if (signal?.aborted) {
+    await reader.cancel?.().catch(() => {});
+    throw abortErr();
+  }
+  for (;;) {
+    let timer;
+    let onAbort;
+    const guard = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new SseStreamStalledError(`SSE stream idle for ${idleTimeoutMs}ms`, { phase: "read", timeoutMs: idleTimeoutMs }));
+      }, idleTimeoutMs);
+      onAbort = () => reject(abortErr());
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    let result;
+    try {
+      result = await Promise.race([reader.read(), guard]);
+    } catch (e) {
+      await reader.cancel?.().catch(() => {});
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+    }
+    if (result?.done) break;
+    if (result?.value !== undefined && onChunk(result.value) === false) {
+      await reader.cancel?.().catch(() => {});
+      break;
+    }
+  }
 }
 
 export function readChatDraft(botId, storage) {
