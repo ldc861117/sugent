@@ -219,10 +219,13 @@ export async function runEdgeTentacleMain(
   }
 
   const ledgerDir = path.join(homeDir, ".config", "sugent", "edge-ledger");
+  const fileVars = cfg.envFile ? loadDotEnvFile(cfg.envFile) : {};
+  const runtimeEnv: NodeJS.ProcessEnv = { ...fileVars, ...env };
   const dispatcher = new AntigravityDispatcher({
     causalLedger: new CausalLedger(ledgerDir),
     sidecarsDir: path.join(homeDir, ".gemini", "config", "sidecars"),
     allowedWorkspaceRoots: cfg.projectsDirs,
+    env: runtimeEnv,
   });
 
   const postRemoteSessionStop = async (cmd: EdgeQueuedCommand, bg: {
@@ -284,27 +287,32 @@ export async function runEdgeTentacleMain(
         dispatchAntigravity: async (cmd) => {
           const prompt = cmd.prompt || cmd.summary || cmd.title;
           const isRemote = cmd.executionTarget === "antigravity_remote_sandbox";
-          const executionMode = cmd.delegationMode === "native_plan" ? "plan" : undefined;
+          const executionMode = cmd.delegationMode === "native_plan" ? "plan" : "accept-edits";
+          const ws = resolveWorkspacePathForCommand(cmd, cfg.projectsDirs);
           if (cmd.action === "dispatch_antigravity_resume" && cmd.conversationId) {
             const res = await dispatcher.resumeSession({
               conversationId: cmd.conversationId,
               content: prompt,
               title: cmd.title,
-              ...(isRemote ? { remoteAgent: true, backgroundStream: true, onBackgroundComplete: (bg) => postRemoteSessionStop(cmd, bg) } : {}),
+              ...(!isRemote && ws ? { workspacePath: ws } : {}),
+              ...(cmd.projectKey ? { projectKey: cmd.projectKey } : {}),
+              ...(cmd.workspaceHint ? { workspaceHint: cmd.workspaceHint } : {}),
+              ...(isRemote ? { remoteAgent: true } : {}),
               ...(cmd.remoteProject ? { remoteProject: cmd.remoteProject } : {}),
-              ...(executionMode ? { executionMode } : {}),
+              executionMode,
+              backgroundStream: true,
+              onBackgroundComplete: (bg) => postRemoteSessionStop(cmd, bg),
             });
             return {
               ok: res.ok,
               summary: res.ok
                 ? res.launchedAsync
-                  ? `已在云端沙盒续传会话 ${res.conversationId ?? cmd.conversationId}`
+                  ? `已在${isRemote ? "云端沙盒" : `${cfg.nodeId} 本地 Antigravity `}续传会话 ${res.conversationId ?? cmd.conversationId}`
                   : `已唤醒会话 ${cmd.conversationId.slice(0, 8)}`
                 : (res.message ?? res.errorCode ?? "resume_failed"),
               conversationId: res.conversationId ?? cmd.conversationId,
             };
           }
-          const ws = resolveWorkspacePathForCommand(cmd, cfg.projectsDirs);
           const additionalWorkspacePaths = (cmd.additionalWorkspaceHints ?? [])
             .map((h) => resolveHintPath(h, cfg.projectsDirs))
             .filter((p): p is string => Boolean(p) && p !== ws);
@@ -313,15 +321,19 @@ export async function runEdgeTentacleMain(
             title: cmd.title,
             ...(ws ? { workspacePath: ws } : {}),
             ...(additionalWorkspacePaths.length > 0 ? { additionalWorkspacePaths } : {}),
-            ...(executionMode ? { executionMode } : {}),
-            ...(isRemote ? { remoteAgent: true, backgroundStream: true, onBackgroundComplete: (bg) => postRemoteSessionStop(cmd, bg) } : {}),
+            ...(cmd.projectKey ? { projectKey: cmd.projectKey } : {}),
+            ...(cmd.workspaceHint ? { workspaceHint: cmd.workspaceHint } : {}),
+            executionMode,
+            ...(isRemote ? { remoteAgent: true } : {}),
+            backgroundStream: true,
+            onBackgroundComplete: (bg) => postRemoteSessionStop(cmd, bg),
             ...(cmd.remoteProject ? { remoteProject: cmd.remoteProject } : {}),
           });
           return {
             ok: res.ok,
             summary: res.ok
               ? res.launchedAsync
-                ? `已在 Antigravity Remote 云端沙盒拉起异步执行`
+                ? `已在 ${isRemote ? "Antigravity Remote 云端沙盒" : `${cfg.nodeId} 本地 Antigravity`} 拉起后台异步执行`
                 : `已在 ${isRemote ? "Antigravity Remote" : cfg.nodeId} 启动新会话`
               : (res.message ?? res.errorCode ?? "start_failed"),
             ...(res.conversationId ? { conversationId: res.conversationId } : {}),

@@ -238,12 +238,38 @@ export class AgentBridge {
     if (!r.body) return void res.end();
     const stream = Readable.fromWeb(r.body as any);
     let bytes = 0;
+    const rawBodyIdleMs = Number(process.env.SUGENT_LLM_BODY_IDLE_TIMEOUT_MS ?? 180_000);
+    const bodyIdleMs = Number.isFinite(rawBodyIdleMs) && rawBodyIdleMs > 0 ? Math.min(900_000, Math.max(15_000, Math.trunc(rawBodyIdleMs))) : 180_000;
+    let bodyIdleTimer: NodeJS.Timeout | undefined;
+    const clearBodyIdle = () => {
+      if (bodyIdleTimer) {
+        clearTimeout(bodyIdleTimer);
+        bodyIdleTimer = undefined;
+      }
+    };
+    const armBodyIdle = () => {
+      clearBodyIdle();
+      bodyIdleTimer = setTimeout(() => {
+        log.warn("model response body idle timed out, aborting stream", { path: p, bodyIdleMs, bytes, waitedMs: Date.now() - t0 });
+        ac.abort(new Error(`upstream body idle timeout after ${Math.round(bodyIdleMs / 1000)}s`));
+        stream.destroy(new Error(`upstream body idle timeout after ${Math.round(bodyIdleMs / 1000)}s`));
+        res.destroy();
+      }, bodyIdleMs);
+      bodyIdleTimer.unref?.();
+    };
+    armBodyIdle();
+    res.on("close", clearBodyIdle);
     stream.on("data", (c: Buffer) => {
+      armBodyIdle();
       bytes += c.length;
       plan?.observe(c);
     });
-    stream.on("end", () => log.info("model request done", { path: p, status: r.status, headersMs, totalMs: Date.now() - t0, bytes }));
+    stream.on("end", () => {
+      clearBodyIdle();
+      log.info("model request done", { path: p, status: r.status, headersMs, totalMs: Date.now() - t0, bytes });
+    });
     stream.on("error", (e) => {
+      clearBodyIdle();
       // 子进程读完 [DONE] 就断开时上游流会被中止（res close → abort），这不是错误
       if (ac.signal.aborted) log.debug("model response closed by the agent", { path: p, ms: Date.now() - t0, bytes });
       else log.warn("model response stream failed", { path: p, ms: Date.now() - t0, bytes, error: e.message });

@@ -347,6 +347,26 @@ export function auditMultiRepoCloseout(
 
 const DEPARTURE_CUE_RE =
   /(?:出门|外出|上车|高铁|登机|飞机|去开会|合盖|合上电脑|在路上|通勤|马上走|准备走|快没电|离开电脑)/;
+const EXPLICIT_CLOUD_CUE_RE =
+  /(?:云端(?:任务|沙盒|执行|跑|派单|施工|代理|模式|直发)|antigravity\s*remote|remote[\s_-]?agent|云沙盒|远端沙盒|改走云端|切到云端|用云端|在云端)/i;
+const NEGATED_CLOUD_CUE_RE = /(?:不要|别|勿|无需|不用)(?:走|用|跑|派到|切到|在)?云端/;
+const CLOUD_TARGET_NODE_RE = /^(?:cloud-hub|gce-remote|gce-hub|antigravity-remote|remote|cloud|remote-sandbox)$/i;
+
+export function isCloudTargetNodeId(nodeId?: string): boolean {
+  const clean = String(nodeId ?? "").trim();
+  return Boolean(clean && CLOUD_TARGET_NODE_RE.test(clean));
+}
+
+function isRemoteBackedProjectKey(projectKey: string): boolean {
+  return projectKey.startsWith("repo:") || projectKey.startsWith("github:");
+}
+
+function extractRemoteProjectSlug(project?: Pick<OpsStewardProjectItem, "projectKey" | "displayName">): string | undefined {
+  if (!project) return undefined;
+  if (project.projectKey.startsWith("repo:")) return project.projectKey.slice("repo:".length);
+  if (project.projectKey.startsWith("github:")) return project.projectKey.slice("github:".length);
+  return project.displayName;
+}
 
 export function detectImminentOfflineSignal(input: {
   requestText: string;
@@ -393,12 +413,20 @@ export function decideExecutionEnvironment(input: {
   recentOwnerTurns?: readonly string[];
   nowIso: string;
   cloudUnmountedProjectKeys?: readonly string[];
+  targetNodeId?: string;
+  explicitTarget?: "local" | "cloud" | "auto";
 }): ExecutionEnvironmentDecision {
   const offlineSignal = detectImminentOfflineSignal(input);
   const imminentOffline = offlineSignal.imminent;
   const projects = input.matchedProjects;
+  const explicitCloud =
+    input.explicitTarget === "cloud" ||
+    isCloudTargetNodeId(input.targetNodeId) ||
+    (input.explicitTarget !== "local" &&
+      EXPLICIT_CLOUD_CUE_RE.test(input.requestText) &&
+      !NEGATED_CLOUD_CUE_RE.test(input.requestText));
 
-  if (input.localNodeOnline && !imminentOffline) {
+  if (input.explicitTarget === "local" || (input.localNodeOnline && !imminentOffline && !explicitCloud)) {
     return {
       target: "local_antigravity",
       reasonCode: "local_node_online_at_desk",
@@ -412,7 +440,7 @@ export function decideExecutionEnvironment(input: {
     (p) =>
       p.tier === 0 ||
       p.privacyTier === 0 ||
-      !p.projectKey.startsWith("repo:") ||
+      !isRemoteBackedProjectKey(p.projectKey) ||
       unmountedSet.has(p.projectKey.toLowerCase()),
   );
   if (unmountedOrLocalOnly.length > 0) {
@@ -441,15 +469,19 @@ export function decideExecutionEnvironment(input: {
   }
 
   const primary = projects[0];
-  const remoteProject = primary?.projectKey.startsWith("repo:")
-    ? primary.projectKey.slice("repo:".length)
-    : primary?.displayName;
+  const remoteProject = extractRemoteProjectSlug(primary);
   return {
     target: "antigravity_remote_sandbox",
-    reasonCode: input.localNodeOnline ? "imminent_departure_preempt" : "local_offline_remote_sandbox",
-    reasonText: input.localNodeOnline
-      ? `${offlineSignal.reason ?? "行程临近离开电脑"}，提前分流至 Antigravity Remote 云端沙盒，合盖不断线且零占 GCE 内存。`
-      : "本机已合盖离线且远端代码干净，自动切换 Antigravity Remote 云端沙盒独立施工。",
+    reasonCode: explicitCloud
+      ? "explicit_cloud_request"
+      : input.localNodeOnline
+        ? "imminent_departure_preempt"
+        : "local_offline_remote_sandbox",
+    reasonText: explicitCloud
+      ? "主理人明确要求走云端执行，直接路由至 Antigravity Remote 云端沙盒。"
+      : input.localNodeOnline
+        ? `${offlineSignal.reason ?? "行程临近离开电脑"}，提前分流至 Antigravity Remote 云端沙盒，合盖不断线且零占 GCE 内存。`
+        : "本机已合盖离线且远端代码干净，自动切换 Antigravity Remote 云端沙盒独立施工。",
     imminentOffline,
     ...(remoteProject ? { remoteProject } : {}),
   };

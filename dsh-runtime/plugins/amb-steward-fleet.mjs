@@ -105,7 +105,16 @@ export function apply(ctx) {
       },
       targetNodeId: {
         type: 'string',
-        description: 'Optional edge node id for dispatch_coding (e.g. local-mac, gce-remote).',
+        description: 'Optional target node id for dispatch_coding (e.g. local-mac for local Antigravity, cloud-hub or antigravity-remote for cloud Antigravity Remote sandbox).',
+      },
+      executionTarget: {
+        type: 'string',
+        enum: ['auto', 'local', 'cloud'],
+        description: 'Optional explicit execution target for dispatch_coding: local (local Antigravity), cloud (Antigravity Remote cloud sandbox), or auto.',
+      },
+      remoteProject: {
+        type: 'string',
+        description: 'Optional exact Antigravity Cloud project Name or UUID for cloud dispatch_coding (prevents falling back into a blank CLI Project).',
       },
     },
     output: {

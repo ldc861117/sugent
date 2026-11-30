@@ -5,6 +5,8 @@ export const DEFAULT_STREAM_RETRY_DELAYS_MS: readonly number[];
 export const DEFAULT_GET_RETRY_DELAYS_MS: readonly number[];
 export const DEFAULT_SSE_IDLE_TIMEOUT_MS: number;
 export const DEFAULT_STREAM_CONNECT_TIMEOUT_MS: number;
+export const DEFAULT_STOP_REQUEST_TIMEOUT_MS: number;
+export const DEFAULT_STOP_SETTLE_TIMEOUT_MS: number;
 
 export class SseStreamStalledError extends Error {
   code: "SSE_STREAM_STALLED";

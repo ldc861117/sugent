@@ -1013,6 +1013,10 @@ const GEMINI_MCP_TOOLS: readonly GeminiConnectedMcpToolDef[] = [
           type: "string",
           description: "Optional target execution node (e.g. local-mac or antigravity_remote).",
         },
+        remote_project: {
+          type: "string",
+          description: "Optional exact Antigravity Cloud project Name or UUID when dispatching to cloud.",
+        },
       },
       required: ["title", "prompt"],
     },
@@ -1032,6 +1036,7 @@ export interface GeminiConnectedMcpServerOptions {
     prompt: string;
     projectQuery?: string;
     nodeId?: string;
+    remoteProject?: string;
   }) => Promise<Record<string, unknown>>;
   onConversationDigest?: (input: {
     conversationId: string;
@@ -1474,6 +1479,7 @@ export class GeminiConnectedMcpServer {
         prompt,
         ...(typeof args.project_key === "string" && args.project_key.trim() ? { projectQuery: args.project_key.trim() } : {}),
         ...(typeof args.node_id === "string" && args.node_id.trim() ? { nodeId: args.node_id.trim() } : {}),
+        ...(typeof args.remote_project === "string" && args.remote_project.trim() ? { remoteProject: args.remote_project.trim() } : {}),
       });
     }
 

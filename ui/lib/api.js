@@ -20,14 +20,15 @@ export class ApiError extends Error {
 
 export async function api(path, opts = {}) {
   const method = (opts.method || "GET").toUpperCase();
+  const doReq = (reqSignal) =>
+    fetch("/amb/api" + path, {
+      method: opts.method || "GET",
+      headers: { "x-amb-lang": getLang(), ...(opts.body !== undefined ? { "content-type": "application/json" } : {}) },
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal: reqSignal,
+    });
   const res = await fetchWithGatewayRetry(
-    () =>
-      fetch("/amb/api" + path, {
-        method: opts.method || "GET",
-        headers: { "x-amb-lang": getLang(), ...(opts.body !== undefined ? { "content-type": "application/json" } : {}) },
-        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-        signal: opts.signal,
-      }),
+    () => (Number(opts.timeoutMs) > 0 ? fetchWithTimeout(doReq, { timeoutMs: opts.timeoutMs, signal: opts.signal }) : doReq(opts.signal)),
     {
       delaysMs: method === "GET" && !opts.noRetry ? DEFAULT_GET_RETRY_DELAYS_MS : [],
       signal: opts.signal,

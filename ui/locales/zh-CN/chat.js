@@ -62,6 +62,7 @@ export default {
     interruptedRetry: "刚才连接中断或服务正在重启，消息已保存在本地，点重试即可继续发送。",
     gatewayUnavailable: "服务暂时不可达（可能正在重启升级），消息已保存在本地，稍后点重试即可。",
     streamStalled: "连接长时间无响应，正在核对服务端状态；如未收到回复请点重试。",
+    stopTimedOut: "服务端未及时完成停止，已解除界面锁定，可直接继续交互。",
   },
   menu: {
     more: "更多操作",
@@ -89,7 +90,8 @@ export default {
   composer: {
     steer: "补充给正在进行的回复",
     steerTitle: "补充给正在进行的回复（{key}）",
-    stopping: "正在停止…",
+    stopping: "正在停止…（再点一次立即解除锁定）",
+    forceStopTitle: "再次点击或按 Esc 立即强制解除锁定",
     placeholder: "给「{name}」发消息（支持粘贴截图），/ 查看命令",
     label: "消息",
     currentModel: "当前模型：{model}",

@@ -482,7 +482,21 @@ export class AgentManager {
   private async runTurnInner(botId: string, input: TurnInput) {
     const conv = input.conversationId;
     const gate = this.gates.get(conv);
-    if (gate) await withTimeout(gate, 240_000, undefined);
+    if (gate) {
+      if (input.signal?.aborted) throw input.signal.reason instanceof TurnStopped ? input.signal.reason : new TurnStopped("user", 0);
+      let onAbort: (() => void) | undefined;
+      const aborted = input.signal
+        ? new Promise<never>((_, reject) => {
+            onAbort = () => reject(input.signal!.reason instanceof TurnStopped ? input.signal!.reason : new TurnStopped("user", 0));
+            input.signal!.addEventListener("abort", onAbort, { once: true });
+          })
+        : undefined;
+      try {
+        await (aborted ? Promise.race([withTimeout(gate, 240_000, undefined), aborted]) : withTimeout(gate, 240_000, undefined));
+      } finally {
+        if (onAbort) input.signal?.removeEventListener("abort", onAbort);
+      }
+    }
     const set = this.activeConvs.get(botId) ?? new Set<string>();
     this.activeConvs.set(botId, set);
     set.add(conv);
