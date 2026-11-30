@@ -2,25 +2,24 @@
 status_version: 1
 project: sugent
 review_state: pending_review
-updated_by: agent@remote-devbox
-updated_at: "2026-11-30T09:05:00+08:00"
+updated_by: agent@local-mac
+updated_at: "2026-11-30T12:41:00+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
 
 ## 阶段目标
 
-Wave P9.5 双人回流加固完成，待上线接通
+Wave P10 环境探索与五维评测合龙，待发布线上
 
 ## 最近完成
 
-- 完成并合龙 [`Wave P9.5`](./docs/plans/2026-11-29-p9-5-duo-backflow-hardening-and-sync.md) 双人空间生产回流加固与幂等存量同步（[`test/sugent-p9-5-duo-backflow-hardening.unit.test.ts`](./test/sugent-p9-5-duo-backflow-hardening.unit.test.ts) 与 `verify:sugent` 第 46 节全绿）：
-  - 修复 P9.1 `partnerLabels` 误触 `MEMBRANE_CANARY_LEAK` 崩溃与 `/duo/converse` SSE 先发响应头遇错挂死问题；
-  - 独立校验 `X-Sugent-Duo-Token` 与 `Authorization: Bearer`，消除反代 `Authorization` 头遮蔽，并记录脱敏 401/500 原因；
-  - 新增 [`looksDuoSecret`](./src/sugent/policy-and-preflight-kernel.ts) 豁免中文情感隐喻（如“情绪密码：……”）同时保持真密钥 100% 拦截，全链路贯通 `DuoStewardCrystallizer` / `CognitiveMembrane` / `PanoramicConfidant` / `StereoscopicAtlas`；
-  - 放通 `W` 对话共享 `synastrySummary` 入库（仍物理隔离 `W` 对话与单方日记），新增零 LLM 幂等 `POST /amb/api/steward/duo/sync` 存量回填接口与 `onVaultUpdated` 后台自动投影；
-  - 在 `steward_fleet(action='panoramic_portrait')` 与工作台 `duoSummary.bridge` 暴露脱敏 [`DuoBridgeDiagnostics`](./src/sugent/duo-steward-crystallizer.ts)。
-- 推送 [`Wave P9.4`](./docs/plans/2026-11-29-p9-4-live-friction-and-web-image-paste.md)（`49d0ebd`）至 `origin/main`，GitHub Actions `Sugent Image`（`46330565889`）已成功发包；同时查明 Cloud Run `bigfive-duo`（`asia-east1`）当前缺失 `SUGENT_DUO_*` 环境变量导致线上 `hasDuoMemory: false`。
+- 完成并验收 [`Wave P10`](./docs/plans/2026-11-30-p10-situated-exploration-and-delegated-rbac.md)（`P10.0–P10.4`）全部核心框架与跨仓 Stage-1 MVP（分支 `feat/wave-p10-situated-exploration`，`typecheck`、`verify:sugent` 第 1–47 节、`docs:check`、`eval:p10` 五维、`eval:memory` 与 `test:sugent` `101/101` 文件 `436/436` 用例全绿）：
+  - 落地零依赖 Ed25519 离线缩权/`seal()` 委派能力票据、`dev_ops ⊥ personal_memory` 物理分舱、`DevOpsScratchStore`（72h TTL）与 `dev_ops → domain_work` 硬脱敏教训通道（[`scoped-capability-ifc.ts`](./src/sugent/scoped-capability-ifc.ts)）；
+  - 落地统一 `SourceManifest`（`ETag -> 304`）、`source_episodes` FTS5 零堆冷索引、`blob_ref` 去 Base64 + 感知去重、EIG 认识论路由器及 Web / Git 舰队 / NotebookLM 三适配器（[`environment-source-manifest.ts`](./src/sugent/environment-source-manifest.ts)）；
+  - 落地 SQLite 多目标租约并发调度（`<250ms` 交互抢占）、`BEGIN IMMEDIATE` 单写者规范排序双时态归并、全量静默派生回写与 4 重防回音室短路（[`parallel-goal-reconciler.ts`](./src/sugent/parallel-goal-reconciler.ts)），并接通宿主、`/amb/api/steward/duo/*` Ed25519 鉴权、`#/steward` 进度面板与 `npm run eval:p10` 五维诚实评测；
+  - 联动 `bigfive-duo-site`（分支 `feat/sugent-p10-agent-api`）落地 `/api/agent/v1/manifest`、全量 `M` RBAC 7 集合 `/changes` 与碰原文返 `422` 的 `PATCH /derived` 并跑通真实跨仓端到端实测。
+- 完成 `Wave P9.5`（`a14cff4`）线上 GCE 与 Cloud Run `bigfive-duo-00189-9jr` 三端共享 Token 配置及公网 `401/200` + `DuoBridgeDiagnostics` 核验。
 
 ## 在途
 
@@ -28,9 +27,8 @@ Wave P9.5 双人回流加固完成，待上线接通
 
 ## 下一步
 
-1. [AI] 获主理人确认后推送 `Wave P9.5` 至 `origin/main` 触发 Watchtower 自动滚动更新 `sugent-gce-hub`
-2. [我] 在 GCE（`airtoken-micro`）`~/sugent-hub/.env` 与 Cloud Run `bigfive-duo`（`asia-east1`）配齐一致的 `SUGENT_DUO_BRIDGE_TOKEN` 与 `SUGENT_DUO_HUB_URL=https://sugent.metamirror.club`，并验收双人空间回流与 `Wave P9.4/P9.5` 实盘体验
-3. [我·2026-12-02] 养号满期当天拿备用手机扫一次二维码确认登录助理微信号（关联 P3.7，外事撤回窗已由 `steward_pending_gates` SQLite 守护）
+1. [AI] 获主理人确认后将 `sugent`（`feat/wave-p10-situated-exploration`）与 `bigfive-duo-site`（`feat/sugent-p10-agent-api`）分别提 PR 合入主干，部署 Cloud Run `bigfive-duo` 并配置 `SUGENT_CAPABILITY_PUBLIC_KEY` 后触发首次全量历史 Post/Diary/Chat 盘点验收
+2. [我·2026-12-02] 养号满期当天拿备用手机扫一次二维码确认登录助理微信号（关联 P3.7）
 
 ## 卡点
 

@@ -292,6 +292,9 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
     return app.runtime.interceptReply(ev);
   }
 
+  const duoAuthModes = new WeakMap<http.IncomingMessage, "capability_ed25519" | "bridge_token">();
+  const DUO_ALLOWED_COMPARTMENTS = new Set(["life_steward", "personal_memory"]);
+
   function authorized(req: http.IncomingMessage, url: URL, res: http.ServerResponse): boolean {
     const pids = app.agent.childPids();
     if (pids.length && connectionFromPids(req.socket.remotePort, req.socket.localPort, pids)) {
@@ -311,13 +314,44 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         return true;
       }
     }
+    let duoCapFailureReason: string | undefined;
     if (url.pathname.startsWith("/amb/api/steward/duo/")) {
+      const capHdr = String(req.headers["x-sugent-capability"] || "").trim();
       const duoHdr = String(req.headers["x-sugent-duo-token"] || "").trim();
       const authRaw = String(req.headers.authorization || "").trim();
       const bearer = /^Bearer\s+/i.test(authRaw) ? authRaw.replace(/^Bearer\s+/i, "").trim() : "";
-      const candidates = [duoHdr, bearer].filter(Boolean);
-      if (candidates.some((c) => app.stewardService.duoCrystallizer.verifyBridgeToken(c))) {
+      const capCandidates = [capHdr, bearer.startsWith("sgcap_v1.") ? bearer : ""].filter(Boolean);
+      let capCompartmentDenied = false;
+      for (const cand of capCandidates) {
+        const verified = app.stewardService.capabilityIssuer.verify({
+          token: cand,
+          requireSealed: true,
+        });
+        if (verified.valid && verified.claims) {
+          if (DUO_ALLOWED_COMPARTMENTS.has(verified.claims.compartment)) {
+            duoAuthModes.set(req, "capability_ed25519");
+            return true;
+          }
+          capCompartmentDenied = true;
+          duoCapFailureReason = `capability_compartment_denied:${verified.claims.compartment}`;
+        } else {
+          duoCapFailureReason = verified.reasonCode;
+        }
+      }
+      const bridgeCandidates = [duoHdr, bearer && !bearer.startsWith("sgcap_v1.") ? bearer : ""].filter(Boolean);
+      if (bridgeCandidates.some((c) => app.stewardService.duoCrystallizer.verifyBridgeToken(c))) {
+        duoAuthModes.set(req, "bridge_token");
         return true;
+      }
+      if (capCompartmentDenied) {
+        app.stewardService.duoCrystallizer.recordBridgeEvent({
+          route: url.pathname,
+          ok: false,
+          authMode: "capability_ed25519",
+          reason: duoCapFailureReason,
+        });
+        send(res, 403, { error: "Capability compartment denied", reasonCode: "CAPABILITY_COMPARTMENT_DENIED" });
+        return false;
       }
     }
     if (!token) return true;
@@ -337,17 +371,27 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       return false;
     }
     if (url.pathname.startsWith("/amb/api/steward/duo/")) {
-      const hasAnyCred = Boolean(
-        String(req.headers["x-sugent-duo-token"] || "").trim() ||
-          String(req.headers.authorization || "").trim(),
-      );
-      app.stewardService.duoCrystallizer.recordBridgeEvent({
-        route: url.pathname,
-        ok: false,
-        reason: app.stewardService.duoCrystallizer.isBridgeTokenConfigured()
-          ? (hasAnyCred ? "auth_token_mismatch" : "auth_token_missing")
-          : "bridge_token_not_configured",
-      });
+      if (duoCapFailureReason) {
+        app.stewardService.duoCrystallizer.recordBridgeEvent({
+          route: url.pathname,
+          ok: false,
+          authMode: "capability_ed25519",
+          reason: duoCapFailureReason,
+        });
+      } else {
+        const hasAnyCred = Boolean(
+          String(req.headers["x-sugent-duo-token"] || "").trim() ||
+            String(req.headers.authorization || "").trim(),
+        );
+        app.stewardService.duoCrystallizer.recordBridgeEvent({
+          route: url.pathname,
+          ok: false,
+          authMode: "bridge_token",
+          reason: app.stewardService.duoCrystallizer.isBridgeTokenConfigured()
+            ? (hasAnyCred ? "auth_token_mismatch" : "auth_token_missing")
+            : "bridge_token_not_configured",
+        });
+      }
     }
     res.writeHead(401, { "content-type": "text/plain; charset=utf-8" }).end(t("web.needToken"));
     return false;
@@ -651,6 +695,9 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       if ((sub === "" || sub === "workbench") && m === "GET") {
         return send(res, 200, app.stewardService.getWorkbench(domain));
       }
+      if (sub === "p10/status" && m === "GET") {
+        return send(res, 200, app.stewardService.getP10ExplorationSummary());
+      }
       if (sub === "converse" && m === "POST") {
         const b = await readJson(req);
         const userText = typeof b?.text === "string" ? b.text.trim() : "";
@@ -838,6 +885,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           }),
         );
       }
+      const duoAuthMode = duoAuthModes.get(req);
       if (sub === "duo/vault" && m === "GET") {
         const spaceId = url.searchParams.get("spaceId") ?? undefined;
         const q = url.searchParams.get("q") ?? "";
@@ -846,6 +894,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           route: "/amb/api/steward/duo/vault",
           ok: true,
           spaceId: vault.spaceId,
+          ...(duoAuthMode ? { authMode: duoAuthMode } : {}),
         });
         return send(res, 200, {
           ok: true,
@@ -854,7 +903,10 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       }
       if (sub === "duo/sync" && m === "POST") {
         const b = await readJson(req, 2_000_000);
-        const result = app.stewardService.duoCrystallizer.syncBackfillSnapshot(b ?? {});
+        const result = app.stewardService.duoCrystallizer.syncBackfillSnapshot(
+          b ?? {},
+          duoAuthMode ? { authMode: duoAuthMode } : undefined,
+        );
         app.stewardService.syncDuoMembraneToAtlas(result.spaceId);
         return send(res, 200, result);
       }
@@ -865,6 +917,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           route: "/amb/api/steward/duo/crystallize",
           ok: true,
           spaceId: result.vault.spaceId,
+          ...(duoAuthMode ? { authMode: duoAuthMode } : {}),
         });
         app.stewardService.syncDuoMembraneToAtlas(b?.spaceId);
         return send(res, 200, { ok: true, ...result });
@@ -887,6 +940,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           route: "/amb/api/steward/duo/crystals/review",
           ok: true,
           spaceId: crystal.spaceId,
+          ...(duoAuthMode ? { authMode: duoAuthMode } : {}),
         });
         app.stewardService.syncDuoMembraneToAtlas(b?.spaceId);
         return send(res, 200, {
@@ -911,6 +965,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           route: "/amb/api/steward/duo/commitments/echo",
           ok: true,
           spaceId: commitment.spaceId,
+          ...(duoAuthMode ? { authMode: duoAuthMode } : {}),
         });
         app.stewardService.syncDuoMembraneToAtlas(b?.spaceId);
         return send(res, 200, {
@@ -957,6 +1012,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
             route: "/amb/api/steward/duo/converse",
             ok: true,
             ...(typeof b.spaceId === "string" ? { spaceId: b.spaceId } : {}),
+            ...(duoAuthMode ? { authMode: duoAuthMode } : {}),
           });
           ensureSseHeaders();
           res.write(`data: ${JSON.stringify({ type: "done", ...out })}\n\ndata: [DONE]\n\n`);
@@ -968,6 +1024,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           route: "/amb/api/steward/duo/converse",
           ok: true,
           ...(typeof b.spaceId === "string" ? { spaceId: b.spaceId } : {}),
+          ...(duoAuthMode ? { authMode: duoAuthMode } : {}),
         });
         return send(res, 200, out);
       }
@@ -987,6 +1044,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
             route: "/amb/api/steward/duo/pockets",
             ok: true,
             ...(spaceId ? { spaceId } : {}),
+            ...(duoAuthMode ? { authMode: duoAuthMode } : {}),
           });
           return send(res, 200, { ok: true, viewer, notes });
         } catch (err) {
@@ -1012,6 +1070,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
               route: "/amb/api/steward/duo/pockets",
               ok: true,
               ...(typeof b.spaceId === "string" ? { spaceId: b.spaceId } : {}),
+              ...(duoAuthMode ? { authMode: duoAuthMode } : {}),
             });
             app.stewardService.syncDuoMembraneToAtlas(b?.spaceId);
             return send(res, 200, { ok: true, ...promoted });
@@ -1030,6 +1089,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
             route: "/amb/api/steward/duo/pockets",
             ok: true,
             ...(typeof b.spaceId === "string" ? { spaceId: b.spaceId } : {}),
+            ...(duoAuthMode ? { authMode: duoAuthMode } : {}),
           });
           if (actor === "M" && !note.encrypted) {
             app.stewardService.syncDuoMembraneToAtlas(b?.spaceId);
@@ -1055,6 +1115,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           route: "/amb/api/steward/duo/envoy-group",
           ok: true,
           ...(typeof b.spaceId === "string" ? { spaceId: b.spaceId } : {}),
+          ...(duoAuthMode ? { authMode: duoAuthMode } : {}),
         });
         if (out.accepted && out.ingestedCount > 0) {
           app.stewardService.syncDuoMembraneToAtlas(b?.spaceId);
@@ -2634,9 +2695,11 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         const message = (e as Error).message;
         if (status === 500) log.error("api error", { path: url.pathname, message });
         if (url.pathname.startsWith("/amb/api/steward/duo/")) {
+          const mode = duoAuthModes.get(req);
           app.stewardService.duoCrystallizer.recordBridgeEvent({
             route: url.pathname,
             ok: false,
+            ...(mode ? { authMode: mode } : {}),
             reason: `http_${status}:${message.slice(0, 80)}`,
           });
         }

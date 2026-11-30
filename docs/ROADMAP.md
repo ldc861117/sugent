@@ -200,6 +200,18 @@ Sugent 按「外环私人幕僚（[`docs/PHILOSOPHY.md`](./PHILOSOPHY.md)）× �
 
 ---
 
+### Wave P10（第 22 周 · ✅ 核心框架与 Stage-1 MVP 合龙）：环境自感知、委托作用域 RBAC × 跨舱 IFC、硅基多目标并行归并与五维诚实评测
+
+**战役目标**：将 Sugent 从“单槽被动等喂管家”升维为“有环境疆域感、支持委托作用域 RBAC 与硅基多目标并行探索/确定性扇入归并的主权生命体”，以五维框架级诚实评测（`eval:p10`）先立标尺，以 `bigfive-duo-site` 全量 RBAC 历史盘点 + 每日派生结晶静默回写为 Stage-1 MVP 验真，并顺延接入 Git 研发舰队、`andylyu.com` 智库与 NotebookLM。完整实施方案见 [`2026-11-30 Wave P10 实施方案`](./plans/2026-11-30-p10-situated-exploration-and-delegated-rbac.md)。
+
+- [x] **P10.0 [AI] 委派作用域能力票据（Ed25519 离线缩权 + `seal()`）与 `dev_ops ⊥ personal_memory` 物理分舱 IFC**：落地 [`scoped-capability-ifc.ts`](../src/sugent/scoped-capability-ifc.ts)、72h TTL `DevOpsScratchStore`、`dev_ops → domain_work` 硬脱敏纯技术教训通道与纯人类正文哈希/防回音室水印工具。
+- [x] **P10.1 [AI] 统一 `SourceManifest` 零 Token 环境感知协议与 FTS5 冷索引底座**：落地 [`environment-source-manifest.ts`](../src/sugent/environment-source-manifest.ts)（`ETag -> 304`、先提交后推游标、`410 Gone` 重置、`blob_ref` 懒多模态指针、成本归一化 EIG 路由器及一等 Web / Git 舰队 / NotebookLM 适配器）。
+- [x] **P10.2 [AI] 硅基多目标持久化租约调度器与单写者确定性双时态扇入归并**：落地 [`parallel-goal-reconciler.ts`](../src/sugent/parallel-goal-reconciler.ts)（2–4 异步有界 Worker + `<250ms` `AbortSignal` 实时抢占、`BEGIN IMMEDIATE` 规范全序归并器、全量静默派生回写与 4 重防回音室短路、按里程碑/冲突分级触达）。
+- [x] **P10.3 [AI] 宿主全链路接线、五维框架级诚实评测（`eval:p10`）与 `bigfive-duo-site` Stage-1 MVP 实弹验收**：接通 `policy-and-preflight-kernel`、`stereoscopic-atlas`、`steward-host-service`、`server.ts` 与 `#/steward` 进度面板；落地 `p10-framework-eval.ts` 五维门禁（含 $K=10$ 置换、$N=10$ 回写、NeuroTaint 四阶探针、真实子进程 `SIGKILL` 与 PPI++ 自切换）；在 `bigfive-duo-site` 落地 `/api/agent/v1/manifest`、`/changes` 与 `PATCH /derived` 并跑通跨仓端到端验收。
+- [x] **P10.4 [AI] Stage-2 环境扩展适配器底座（Git 研发舰队 + `andylyu.com` + NotebookLM）**：复用统一 `SourceManifest` 接入 `LocalGitFleetSourceAdapter`、`FirstPartyWebSourceAdapter` 与 `NotebookLmMcpSourceAdapter`，激活跨源认识论缺口主动探索并纳入 `eval:p10` E2E 验收。
+
+---
+
 ## 三、长期架构纪律（Permanent Guardrails）
 
 1. **不做低毛利算力二道贩子**：永久保留 `mode: "none"` 免登录离线主权模式与零门槛 BYOK 接入，商业化只向「跨端加密连续性、外出移动中继与高确定性垂直领域武器包」要溢价。

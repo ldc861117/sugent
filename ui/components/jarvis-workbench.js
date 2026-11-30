@@ -17,6 +17,14 @@ const GUARD_KIND_KEYS = {
   tombstone: "guardKindTombstone",
   soft_taste: "guardKindTaste",
 };
+const P10_GOAL_STATE_KEYS = {
+  PENDING: "p10StatePending",
+  ACTIVE: "p10StateActive",
+  PREEMPTED: "p10StatePreempted",
+  CONVERGED: "p10StateConverged",
+  BUDGET_EXCEEDED: "p10StateBudgetExceeded",
+  FAILED: "p10StateFailed",
+};
 const shortProj = (k) => String(k || "").replace(/^repo:[^/]+\//, "").replace(/^local:[^:]+:/, "");
 
 function isGoalStalled(g) {
@@ -626,6 +634,65 @@ export function StewardHubScreen() {
             </div>`)}
           </div>`}
         </${HubCard}>`;
+      })()}
+
+      ${wb?.p10Exploration && (() => {
+        const p10 = wb.p10Exploration;
+        const p10Sources = (p10.sources || []).slice(0, 6);
+        const p10Goals = (p10.goals || []).slice(0, 6);
+        const goalBadgeCls = (st) => (st === "CONVERGED" ? "badge ok" : st === "BUDGET_EXCEEDED" || st === "FAILED" ? "badge err" : st === "PREEMPTED" ? "badge warn" : "badge");
+        return html`<div data-section="p10-exploration">
+          <${HubCard}
+            title=${t("steward.hub.p10Title")}
+            hint=${t("steward.hub.p10Hint", {
+              sources: p10.connectedSources ?? p10Sources.length,
+              unread: p10.totalUnreadDelta ?? 0,
+            })}>
+            <div class="sg-card-hint">
+              ${t("steward.hub.p10MetaLine", {
+                active: p10.activeGoals ?? 0,
+                converged: p10.convergedGoals ?? 0,
+                preempted: p10.preemptedGoals ?? 0,
+                budget: p10.budgetExceededGoals ?? 0,
+              })}
+            </div>
+            ${p10Sources.length === 0 && p10Goals.length === 0 && html`<div class="sg-card-hint">${t("steward.hub.p10Empty")}</div>`}
+            ${p10Sources.length > 0 && html`<div class="sg-item-block">
+              <div class="sg-card-head"><strong>${t("steward.hub.p10SourcesLabel")}</strong></div>
+              ${p10Sources.map((s) => html`<div key=${s.sourceId} class="sg-row">
+                <div>
+                  <strong>${s.sourceId}</strong> <span class="sg-card-hint">· ${s.compartment}</span>
+                  <div class="sg-card-hint">${t("steward.hub.p10SourceStats", {
+                    collections: s.collectionCount ?? 0,
+                    unread: s.unreadCount ?? 0,
+                    indexed: s.indexedEpisodeCount ?? 0,
+                  })}</div>
+                </div>
+                <span class=${s.status === "caught_up" ? "badge ok" : s.status === "error" || s.status === "reset_required_410" ? "badge err" : "badge"}>${s.status || "idle"}</span>
+              </div>`)}
+            </div>`}
+            ${p10Goals.length > 0 && html`<div class="sg-item-block">
+              <div class="sg-card-head"><strong>${t("steward.hub.p10GoalsLabel")}</strong></div>
+              ${p10Goals.map((g) => {
+                const pct = Math.min(100, Math.max(0, Number(g.progressPct ?? (g.state === "CONVERGED" ? 100 : g.totalEstimatedItems > 0 ? Math.round((g.processedItems / g.totalEstimatedItems) * 100) : 0))));
+                return html`<div key=${g.goalId} class="sg-item-block">
+                  <div class="sg-card-head">
+                    <strong>${g.title}</strong>
+                    <span class=${goalBadgeCls(g.state)}>${t(`steward.hub.${P10_GOAL_STATE_KEYS[g.state] || "p10StatePending"}`)}</span>
+                  </div>
+                  <div class="sg-card-hint">${t("steward.hub.p10GoalProgress", {
+                    processed: g.processedItems ?? 0,
+                    total: g.totalEstimatedItems ?? 0,
+                    pct,
+                  })}</div>
+                  <div class="sg-p10-bar" role="progressbar" aria-valuenow=${pct} aria-valuemin="0" aria-valuemax="100" style="height:6px;border-radius:999px;background:rgba(127,127,127,0.2);overflow:hidden;margin-top:4px;">
+                    <div style=${`height:100%;width:${pct}%;background:currentColor;opacity:0.75;`}></div>
+                  </div>
+                </div>`;
+              })}
+            </div>`}
+          </${HubCard}>
+        </div>`;
       })()}
 
       <div class="sg-footer-meta">

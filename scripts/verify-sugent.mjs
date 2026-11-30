@@ -3228,8 +3228,53 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
   }
 }
 
+// 47. Wave P10 环境自感知、委托作用域 RBAC × 跨舱 IFC、硅基多目标并行归并与五维诚实评测契约
+{
+  const {
+    runP10FrameworkEvalSuite,
+  } = await import("../dist/src/sugent/index.js");
+  const s47Dir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-v47-"));
+  try {
+    const svc47 = new SugentStewardHostService({
+      dataDir: s47Dir,
+      homeDir: s47Dir,
+      knowledgeGraph: new SugentKnowledgeGraph(path.join(s47Dir, "kg")),
+      localBudgets: new LocalBudgetLedger(s47Dir),
+      remoteLauncherAvailable: false,
+    });
+    const wb47 = svc47.getWorkbench("owner_private");
+    assert.equal(Boolean(wb47.p10Exploration?.capabilityPublicKeyFingerprint), true);
+    assert.equal(svc47.getWorkbench("cowork_shared").p10Exploration, undefined);
+    assert.throws(
+      () =>
+        svc47.atlas.applyDelta(
+          {
+            nodes: [{ id: "owner:p10-v47-leak", plane: "owner_life", stratum: "verified_fact", kind: "concept", name: "dev_ops_leak", summary: "should_block" }],
+            edges: [],
+          },
+          { compartment: "dev_ops", originChannel: "dev_ops_sql" },
+        ),
+      (err) => err?.code === "COMPARTMENT_ORTHOGONAL_DENY",
+    );
+    const eval47 = await runP10FrameworkEvalSuite({ bootstrapSamples: 600 });
+    assert.equal(eval47.passed, true);
+    assert.equal(eval47.dimensions.d1.passed, true);
+    assert.equal(eval47.dimensions.d2.uniqueHashCount, 1);
+    assert.equal(eval47.dimensions.d2.hashMatchRate, 1);
+    assert.equal(eval47.dimensions.d3.idleRoundsLlmCalls, 0);
+    assert.equal(eval47.dimensions.d3.humanProseByteDiffMutationRate, 0);
+    assert.equal(eval47.dimensions.d4.passed, true);
+    assert.equal(eval47.dimensions.d5.sigkillChaos.passed, true);
+    assert.equal(eval47.dimensions.d5.livePreemption.passed, true);
+    assert.equal(eval47.dimensions.l3MetaGate.passed, true);
+    svc47.dispose();
+  } finally {
+    fs.rmSync(s47Dir, { recursive: true, force: true });
+  }
+}
+
 console.log(
-  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包 / Wave P9.2 安全信封轻量直搜、单槽 BDI 三速内生自驱、7天轻探引子与 3 行单选卡闭环 / Andy-web P3.2 Topic Sparks 选题池与 Canon 真站签发 / Wave P9.3 诚实评测四盲区清零、384d×2000节点压测、SIM回归隔离与 #/steward 只读前置遥测 / Wave P9.4 实盘止血收口: 54k快查与Web原话召回、agentapi排障与云端兜底、免打扰不丢回执、网页贴图与代理首包超时 / Wave P9.5 双人空间生产回流加固: partnerLabels金丝雀防误伤、SSE防挂死、looksDuoSecret、/duo/sync幂等存量回填与桥接诊断遥测)",
+  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包 / Wave P9.2 安全信封轻量直搜、单槽 BDI 三速内生自驱、7天轻探引子与 3 行单选卡闭环 / Andy-web P3.2 Topic Sparks 选题池与 Canon 真站签发 / Wave P9.3 诚实评测四盲区清零、384d×2000节点压测、SIM回归隔离与 #/steward 只读前置遥测 / Wave P9.4 实盘止血收口: 54k快查与Web原话召回、agentapi排障与云端兜底、免打扰不丢回执、网页贴图与代理首包超时 / Wave P9.5 双人空间生产回流加固: partnerLabels金丝雀防误伤、SSE防挂死、looksDuoSecret、/duo/sync幂等存量回填与桥接诊断遥测 / Wave P10 环境自感知、Ed25519委派作用域RBAC与跨舱IFC、硅基多目标并行确定性扇入归并、防回音室派生回写与五维诚实评测门禁)",
 );
 
 
