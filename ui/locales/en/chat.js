@@ -60,6 +60,7 @@ export default {
     loadHistory: "Couldn't load message history: {error}",
     interruptedRetry: "Connection interrupted while sending. Your message is saved locally — click Retry to send.",
     gatewayUnavailable: "Service temporarily unavailable (likely restarting). Your message is saved locally — click Retry shortly.",
+    streamStalled: "Connection went silent. Checking server status — click Retry if no reply arrived.",
   },
   menu: {
     more: "More actions",

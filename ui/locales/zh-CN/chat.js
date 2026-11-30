@@ -61,6 +61,7 @@ export default {
     loadHistory: "读取历史消息失败：{error}",
     interruptedRetry: "刚才连接中断或服务正在重启，消息已保存在本地，点重试即可继续发送。",
     gatewayUnavailable: "服务暂时不可达（可能正在重启升级），消息已保存在本地，稍后点重试即可。",
+    streamStalled: "连接长时间无响应，正在核对服务端状态；如未收到回复请点重试。",
   },
   menu: {
     more: "更多操作",

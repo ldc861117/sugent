@@ -3,6 +3,33 @@ export const CHAT_OUTBOX_KEY_PREFIX: string;
 export const TRANSIENT_GATEWAY_STATUSES: readonly number[];
 export const DEFAULT_STREAM_RETRY_DELAYS_MS: readonly number[];
 export const DEFAULT_GET_RETRY_DELAYS_MS: readonly number[];
+export const DEFAULT_SSE_IDLE_TIMEOUT_MS: number;
+export const DEFAULT_STREAM_CONNECT_TIMEOUT_MS: number;
+
+export class SseStreamStalledError extends Error {
+  code: "SSE_STREAM_STALLED";
+  phase: string;
+  timeoutMs: number;
+  constructor(message?: string, meta?: { phase?: string; timeoutMs?: number });
+}
+
+export function isSseStreamStalledError(err: unknown): boolean;
+
+export interface StreamReaderLike<T = Uint8Array> {
+  read(): Promise<{ value?: T; done: boolean }>;
+  cancel?(reason?: unknown): Promise<void>;
+}
+
+export function fetchWithTimeout(
+  doFetch: (signal: AbortSignal) => Promise<Response>,
+  opts?: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<Response>;
+
+export function readStreamWithIdleTimeout<T = Uint8Array>(
+  reader: StreamReaderLike<T>,
+  onChunk: (value: T) => unknown,
+  opts?: { idleTimeoutMs?: number; signal?: AbortSignal },
+): Promise<void>;
 
 export interface ChatOutboxEntry {
   id: string;
