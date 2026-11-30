@@ -254,3 +254,11 @@
 3. **网页对话框粘贴图片与 LLM 代理首包超时**：
    - 后端新增 [`web-chat-images.ts`](../../src/sugent/web-chat-images.ts)（MIME 白名单 + PNG/JPEG/GIF/WebP 魔数校验 + 4 张 / 10 MB 限额）复用 `BotRuntime` 既有 `storeInbound` + `inboundImages` + `steer` 全链路，前端 [`ui/lib/chat-images.js`](../../ui/lib/chat-images.js) 与 [`ui/screens/chat.js`](../../ui/screens/chat.js) 支持 `Cmd/Ctrl+V` 贴图、拖拽、选图及刷新后从 `workspace/inbox/...` 回显缩略图；[`src/agent/bridge.ts`](../../src/agent/bridge.ts) 增加可配置首包超时 `SUGENT_LLM_HEADERS_TIMEOUT_MS`（默认 120s，收到响应头即清计时器），避免坏连接白等 5 分钟。
 
+## 2026-11-29 · Wave P9.5 双人空间生产回流加固与幂等存量同步避坑
+
+1. **P9.1 声明式标签去硬编码引发的 `partnerLabels` 金丝雀自杀与 SSE 挂死**：
+   - P9.1 将 `config/packs/rel-duo.json` 默认昵称改为 `"主理人"` / `"伴侣"` 后，[`collectConfidentialCanaryTokens`](../../src/sugent/steward-host-service.ts) 不再豁免调用方传入的 `partnerLabels.M/W`，导致主理人账本若含自身昵称待办，[`renderWeatherCapsuleForDuoPrompt`](../../src/sugent/cognitive-membrane.ts) 会自触 `MEMBRANE_CANARY_LEAK`；且 `/duo/converse` SSE 先发 `200` 响应头后抛错时未调 `res.end()` 造成连接挂死。现改为豁免调用方 `partnerLabels`（保留全部真实商业/项目金丝雀）、SSE 延迟至首帧发头并在 `api().catch` 兜底 `res.end()`。
+2. **双头独立鉴权、中文情感隐喻防误杀与零 LLM 幂等 `POST /amb/api/steward/duo/sync`**：
+   - [`src/web/server.ts`](../../src/web/server.ts) 改为独立校验 `X-Sugent-Duo-Token` 与 `Authorization: Bearer ...` 避免代理层附带 `Authorization` 遮蔽 Duo 令牌；[`policy-and-preflight-kernel.ts`](../../src/sugent/policy-and-preflight-kernel.ts) 新增 `looksDuoSecret` 仅豁免中文情感隐喻短语（如“情绪密码：……”）并二次过全量 `containsHighCoverageSecret`；[`DuoStewardCrystallizer`](../../src/sugent/duo-steward-crystallizer.ts) 放通 `W` 对话共享 `synastrySummary` 入库（仍死锁 `W` 对话与单方日记），新增零 LLM 幂等 `syncBackfillSnapshot`（重复调用不递增候选星晶 `reinforcements`、仅双人共鸣才转正）与 `onVaultUpdated` 自动投影，并在 `panoramic_portrait` 与工作台暴露脱敏 `DuoBridgeDiagnostics`。
+
+

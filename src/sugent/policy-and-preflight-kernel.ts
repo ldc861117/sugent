@@ -123,6 +123,23 @@ export function containsHighCoverageSecret(text: string): boolean {
   return EXTRA_SECRET_LITERAL_PATTERNS.some((re) => re.test(raw));
 }
 
+const BENIGN_CHINESE_METAPHOR_SECRET_WORD_RE =
+  /((?:情绪|情感|亲密|相处|沟通|默契|关系|性格|人格|灵魂|心灵|爱意|星轨|宇宙|生命|幸福|成长|安心|治愈|双星|共振|陪伴|吸引|通关|财富|流量|长寿|审美)(?:的)?)(?:密码|口令)(?=\s*(?:是|为|[:：=])\s*(?:(?:\d+[.、]\s*)?[\u4e00-\u9fff「《（]|[A-Za-z]{2,24}\s*[\u4e00-\u9fff「《（]))/g;
+
+/**
+ * 面向自然语言记忆/双人关系文本的防误杀密钥检测：
+ * - 100% 保持对 API Key / JWT / 私钥 / 高熵凭据 / 15 位数字 / 身份证 / 真实登录或 WiFi 密码与纯数字口令的硬拦截；
+ * - 仅豁免“情绪密码：先给安心信号”“相处密码是留白”等中文情感隐喻短语，避免关系合盘与日笺被静默误删。
+ */
+export function looksDuoSecret(text: string): boolean {
+  const raw = String(text ?? "");
+  if (!raw.trim()) return false;
+  if (!containsHighCoverageSecret(raw)) return false;
+  const masked = raw.replace(BENIGN_CHINESE_METAPHOR_SECRET_WORD_RE, "$1规律");
+  if (masked === raw) return true;
+  return containsHighCoverageSecret(masked);
+}
+
 // ============================================================================
 // 2. 泛化主体代数与最小权限交集策略微内核（Unified Policy Kernel / PDP）
 // ============================================================================

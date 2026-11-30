@@ -21,6 +21,7 @@ import type {
 import {
   containsHighCoverageSecret,
   evaluatePolicyDecision,
+  looksDuoSecret,
   RIGID_MEMBRANE_OPERATOR_IDS,
   type PolicyActorPrincipal,
   type RigidMembraneOperatorId,
@@ -362,7 +363,7 @@ export class SymmetricPrivatePocketVault {
     if (!content) {
       throw new MembraneError("MEMBRANE_SECRET_REJECTED", "Private note content cannot be empty");
     }
-    if (looksSecret(content) || looksSecret(topicHint)) {
+    if (looksDuoSecret(content) || looksDuoSecret(topicHint)) {
       throw new MembraneError("MEMBRANE_SECRET_REJECTED", "Refused secret-like content in private pocket note");
     }
 
@@ -636,7 +637,7 @@ export function projectDuoOwnerPanoramicToAtlas(params: {
   const nodes: AtlasNodeInput[] = [];
 
   const cleanSyn = String(params.synastrySummary ?? "").trim();
-  if (cleanSyn && !looksSecret(cleanSyn)) {
+  if (cleanSyn && !looksDuoSecret(cleanSyn)) {
     nodes.push({
       id: `duo-synastry:${safeSpace}`,
       plane: "owner_life",
@@ -652,7 +653,7 @@ export function projectDuoOwnerPanoramicToAtlas(params: {
 
   for (const ref of (params.ownerReflections ?? []).slice(0, 12)) {
     const clean = String(ref.summary ?? "").trim();
-    if (!clean || looksSecret(clean)) continue;
+    if (!clean || looksDuoSecret(clean)) continue;
     nodes.push({
       id: `duo-m-ref:${safeSpace}:${ref.id}`,
       plane: "owner_life",
@@ -669,7 +670,7 @@ export function projectDuoOwnerPanoramicToAtlas(params: {
   for (const note of (params.ownerSidePocketNotes ?? []).slice(0, 8)) {
     if (note.owner !== "M" || note.encrypted || !note.text) continue;
     const clean = note.text.trim();
-    if (!clean || looksSecret(clean)) continue;
+    if (!clean || looksDuoSecret(clean)) continue;
     nodes.push({
       id: `duo-m-pocket:${safeSpace}:${note.id}`,
       plane: "owner_life",

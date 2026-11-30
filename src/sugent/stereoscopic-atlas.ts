@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { looksSecret } from "../agent/memory.js";
+import { looksDuoSecret as looksSecret } from "./policy-and-preflight-kernel.js";
 import {
   ensureTranscriptTurnsSchema,
   streamMigrateWebTurnsJsonlToSqlite,

@@ -3143,8 +3143,93 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
   }
 }
 
+// ---------------------------------------------------------------------------
+// 46. Wave P9.5：双人空间生产回流加固（partnerLabels 金丝雀防误伤、looksDuoSecret、W 共享合盘、/duo/sync 幂等与桥接遥测）
+// ---------------------------------------------------------------------------
+{
+  const {
+    LocalBudgetLedger,
+    SugentKnowledgeGraph,
+    SugentStewardHostService,
+    looksDuoSecret,
+  } = await import("../dist/src/sugent/index.js");
+  const s46Dir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-v46-"));
+  try {
+    assert.equal(looksDuoSecret("两人的情绪密码：先给安心信号再展开讨论"), false);
+    assert.equal(looksDuoSecret("我们的相处密码是周五晚留白"), false);
+    assert.equal(looksDuoSecret("sk-proj-1234567890abcdefghijklmnop"), true);
+    assert.equal(looksDuoSecret("情绪密码：123456"), true);
+    assert.equal(looksDuoSecret("登录密码是 Abc12345!"), true);
+
+    const svc46 = new SugentStewardHostService({
+      dataDir: s46Dir,
+      homeDir: s46Dir,
+      knowledgeGraph: new SugentKnowledgeGraph(path.join(s46Dir, "kg")),
+      localBudgets: new LocalBudgetLedger(s46Dir),
+      duoBridgeTokens: ["duo-v46-verify-bridge-token-01"],
+    });
+    svc46.ledger.upsertCommitment({
+      partition: "work_project",
+      direction: "i_owe",
+      counterpartyOrRef: "Andy",
+      summary: "个人架构笔记",
+    });
+    svc46.ledger.upsertCommitment({
+      partition: "work_project",
+      direction: "i_owe",
+      counterpartyOrRef: "ConfidentialApollo",
+      summary: "报价 ¥660000",
+    });
+
+    const wTurn = await svc46.converseDuoWithMembrane({
+      spaceId: "andy-gillna",
+      speaker: "W",
+      partnerLabels: { M: "Andy", W: "Gillna" },
+      baselineContext: "双星情绪密码：压缩自稳核与敏锐感知核的温柔共振",
+      messages: [{ role: "user", content: "W_PRIVATE_CHAT_TURN_46_ISOLATED" }],
+    });
+    assert.equal(wTurn.ok, true);
+    assert.equal(wTurn.reply.includes("ConfidentialApollo"), false);
+    const panoAfterW = svc46.getOwnerDuoPanoramicView();
+    assert.equal(String(panoAfterW.synastrySummary).includes("双星情绪密码"), true);
+    assert.equal(JSON.stringify(panoAfterW.ownerReflections).includes("W_PRIVATE_CHAT_TURN_46_ISOLATED"), false);
+
+    const syncRes1 = svc46.duoCrystallizer.syncBackfillSnapshot({
+      spaceId: "andy-gillna",
+      synastrySummary: "双星相处密码：理性与温柔同频",
+      diaries: [
+        { id: "m46", date: "2026-11-29", author: "M", title: "散步", content: "安心口令：先收手机再聊天" },
+        { id: "w46", date: "2026-11-29", author: "W", title: "W日记", content: "W_UNSHARED_DIARY_V46_CANARY" },
+      ],
+      crystals: [
+        { id: "c46-ok", topicKey: "walk", kind: "consensus_tacit", status: "crystallized", title: "周末散步", summary: "每周五晚散步", endorsedBy: ["M", "W"] },
+        { id: "c46-one", topicKey: "coffee", kind: "consensus_tacit", status: "crystallized", title: "早安咖啡", summary: "周日早间咖啡", endorsedBy: ["M"] },
+      ],
+    });
+    svc46.duoCrystallizer.syncBackfillSnapshot({
+      spaceId: "andy-gillna",
+      crystals: [
+        { id: "c46-one", topicKey: "coffee", kind: "consensus_tacit", status: "crystallized", title: "早安咖啡", summary: "周日早间咖啡", endorsedBy: ["M"] },
+      ],
+    });
+    assert.equal(syncRes1.ok, true);
+    assert.equal(syncRes1.vault.crystals.crystallized.some((c) => c.id === "c46-ok"), true);
+    assert.equal(syncRes1.vault.crystals.candidates.some((c) => c.id === "c46-one"), true);
+
+    const dshPano46 = await svc46.executeDshStewardFleetOp({ op: "panoramic_portrait", isGroup: false });
+    assert.equal(dshPano46.ok, true);
+    assert.equal(JSON.stringify(dshPano46).includes("W_UNSHARED_DIARY_V46_CANARY"), false);
+    assert.equal(dshPano46.portrait.tier2AbductivePortrait.relationalGrounding.hasDuoMemory, true);
+    assert.equal(dshPano46.duoBridge.bridgeTokenConfigured, true);
+    assert.equal(dshPano46.duoBridge.storedSpaceIds.includes("andy-gillna"), true);
+    svc46.dispose();
+  } finally {
+    fs.rmSync(s46Dir, { recursive: true, force: true });
+  }
+}
+
 console.log(
-  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包 / Wave P9.2 安全信封轻量直搜、单槽 BDI 三速内生自驱、7天轻探引子与 3 行单选卡闭环 / Andy-web P3.2 Topic Sparks 选题池与 Canon 真站签发 / Wave P9.3 诚实评测四盲区清零、384d×2000节点压测、SIM回归隔离与 #/steward 只读前置遥测 / Wave P9.4 实盘止血收口: 54k快查与Web原话召回、agentapi排障与云端兜底、免打扰不丢回执、网页贴图与代理首包超时)",
+  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包 / Wave P9.2 安全信封轻量直搜、单槽 BDI 三速内生自驱、7天轻探引子与 3 行单选卡闭环 / Andy-web P3.2 Topic Sparks 选题池与 Canon 真站签发 / Wave P9.3 诚实评测四盲区清零、384d×2000节点压测、SIM回归隔离与 #/steward 只读前置遥测 / Wave P9.4 实盘止血收口: 54k快查与Web原话召回、agentapi排障与云端兜底、免打扰不丢回执、网页贴图与代理首包超时 / Wave P9.5 双人空间生产回流加固: partnerLabels金丝雀防误伤、SSE防挂死、looksDuoSecret、/duo/sync幂等存量回填与桥接诊断遥测)",
 );
 
 

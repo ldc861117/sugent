@@ -163,7 +163,11 @@ import { SugentModelCatalog, type ModelTier } from "./model-catalog.js";
 import { ModelPoolSyncer, type ProviderSyncResult } from "./model-pool-sync.js";
 import { RoutingExperienceStore, type RoutingOperatingMode, type RoutingPolicyState, type RoutingStrategyPreset, type TaskArchetype } from "./routing-experience-store.js";
 import { AdaptiveModelRouter, type AdaptiveRoutingDashboardSnapshot } from "./adaptive-router.js";
-import { DuoStewardCrystallizer, type DuoPocketPartnerSummary } from "./duo-steward-crystallizer.js";
+import {
+  DuoStewardCrystallizer,
+  type DuoBridgeDiagnostics,
+  type DuoPocketPartnerSummary,
+} from "./duo-steward-crystallizer.js";
 import {
   OpsBridgeClient,
   type OpsCommitmentStatusUpdate,
@@ -390,6 +394,7 @@ export interface StewardWorkbenchSnapshot {
       M: DuoPocketPartnerSummary;
       W: DuoPocketPartnerSummary;
     };
+    bridge?: DuoBridgeDiagnostics;
   };
   autonomousInitiative?: AutonomousInitiativeSnapshot;
 }
@@ -978,6 +983,13 @@ export class SugentStewardHostService {
       fetchImpl: opts.llmFetch,
       ...(opts.duoBridgeTokens ? { bridgeTokens: opts.duoBridgeTokens } : {}),
       ...(opts.allowedDuoEnvoyGroupIds ? { allowedEnvoyGroupIds: opts.allowedDuoEnvoyGroupIds } : {}),
+      onVaultUpdated: (sid) => {
+        try {
+          this.syncDuoMembraneToAtlas(sid);
+        } catch {
+          /* keep background duo distillation resilient */
+        }
+      },
       nowIso: this.nowIsoFn,
     });
     this.gardenerStore = new GardenerStateStore({
@@ -1880,6 +1892,7 @@ export class SugentStewardHostService {
                 commitmentCount: vault.commitments.filter((c) => c.status === "active" || c.status === "echoed").length,
                 weather: this.getDuoWeatherCapsule(vault.spaceId),
                 ...(vault.pocketSummary ? { pocketSummary: vault.pocketSummary } : {}),
+                bridge: this.duoCrystallizer.getBridgeDiagnostics(),
               };
             })(),
           }
@@ -4201,7 +4214,7 @@ export class SugentStewardHostService {
     });
   }
 
-  private collectConfidentialCanaryTokens(): string[] {
+  private collectConfidentialCanaryTokens(partnerLabels?: { M?: string; W?: string }): string[] {
     const snap = this.ledger.snapshotForCaller("owner_private");
     const relDefaults = this.domainPacks.getRelationalDefaults();
     const excludedRefs = new Set(
@@ -4209,21 +4222,33 @@ export class SugentStewardHostService {
         "待办",
         relDefaults.participantLabels.M,
         relDefaults.participantLabels.W,
+        partnerLabels?.M,
+        partnerLabels?.W,
         ...relDefaults.deidentifyTokens,
       ]
         .filter(Boolean)
         .map((s) => String(s).trim().toLowerCase()),
     );
+    const labelLowers = [partnerLabels?.M, partnerLabels?.W]
+      .map((s) => String(s ?? "").trim().toLowerCase())
+      .filter((s) => s.length >= 2);
+    const isPartnerSelfLabel = (candidate: string): boolean => {
+      const lower = candidate.trim().toLowerCase();
+      if (!lower || excludedRefs.has(lower)) return true;
+      return labelLowers.some((lbl) => lbl === lower || lbl.includes(lower));
+    };
     const tokens = new Set<string>();
     for (const b of this.repoBindings.listBindings()) {
-      if (b.alias.trim().length >= 3) tokens.add(b.alias.trim());
+      const alias = b.alias.trim();
+      if (alias.length >= 3 && !isPartnerSelfLabel(alias)) tokens.add(alias);
     }
     for (const g of snap.goals) {
-      if (g.title.trim().length >= 4) tokens.add(g.title.trim());
+      const title = g.title.trim();
+      if (title.length >= 4 && !isPartnerSelfLabel(title)) tokens.add(title);
     }
     for (const c of snap.commitments) {
       const ref = c.counterpartyOrRef.trim();
-      if (ref.length >= 3 && !excludedRefs.has(ref.toLowerCase())) tokens.add(ref);
+      if (ref.length >= 3 && !isPartnerSelfLabel(ref)) tokens.add(ref);
     }
     return Array.from(tokens);
   }
@@ -4235,8 +4260,19 @@ export class SugentStewardHostService {
       W: relDefaults.participantLabels.W || "伴侣",
     };
     const weather = this.getDuoWeatherCapsule(spaceId);
-    const canaries = this.collectConfidentialCanaryTokens();
-    const weatherCapsuleContext = renderWeatherCapsuleForDuoPrompt(weather, labels.M, canaries);
+    const canaries = this.collectConfidentialCanaryTokens(labels);
+    let weatherCapsuleContext: string;
+    try {
+      weatherCapsuleContext = renderWeatherCapsuleForDuoPrompt(weather, labels.M, canaries);
+    } catch (err) {
+      this.duoCrystallizer.recordBridgeEvent({
+        route: "/amb/api/steward/duo/converse",
+        ok: false,
+        ...(spaceId ? { spaceId } : {}),
+        reason: err instanceof Error ? err.message : "membrane_canary_leak",
+      });
+      throw err;
+    }
     const anchors = this.getOwnerDuoAnchors(spaceId);
     const duoLessons = this.mindLoop
       .getCalibratedLessons(4, { surfaces: ["duo_mediator"] })
@@ -4518,6 +4554,7 @@ export class SugentStewardHostService {
       return {
         ok: true,
         portrait,
+        duoBridge: this.duoCrystallizer.getBridgeDiagnostics(),
       };
     }
     if (op === "recall_memory") {

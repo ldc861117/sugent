@@ -312,10 +312,11 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       }
     }
     if (url.pathname.startsWith("/amb/api/steward/duo/")) {
-      const bearer = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
       const duoHdr = String(req.headers["x-sugent-duo-token"] || "").trim();
-      const candidate = bearer || duoHdr;
-      if (candidate && app.stewardService.duoCrystallizer.verifyBridgeToken(candidate)) {
+      const authRaw = String(req.headers.authorization || "").trim();
+      const bearer = /^Bearer\s+/i.test(authRaw) ? authRaw.replace(/^Bearer\s+/i, "").trim() : "";
+      const candidates = [duoHdr, bearer].filter(Boolean);
+      if (candidates.some((c) => app.stewardService.duoCrystallizer.verifyBridgeToken(c))) {
         return true;
       }
     }
@@ -334,6 +335,19 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       });
       res.end();
       return false;
+    }
+    if (url.pathname.startsWith("/amb/api/steward/duo/")) {
+      const hasAnyCred = Boolean(
+        String(req.headers["x-sugent-duo-token"] || "").trim() ||
+          String(req.headers.authorization || "").trim(),
+      );
+      app.stewardService.duoCrystallizer.recordBridgeEvent({
+        route: url.pathname,
+        ok: false,
+        reason: app.stewardService.duoCrystallizer.isBridgeTokenConfigured()
+          ? (hasAnyCred ? "auth_token_mismatch" : "auth_token_missing")
+          : "bridge_token_not_configured",
+      });
     }
     res.writeHead(401, { "content-type": "text/plain; charset=utf-8" }).end(t("web.needToken"));
     return false;
@@ -827,14 +841,31 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       if (sub === "duo/vault" && m === "GET") {
         const spaceId = url.searchParams.get("spaceId") ?? undefined;
         const q = url.searchParams.get("q") ?? "";
+        const vault = app.stewardService.duoCrystallizer.getVaultSnapshot(spaceId, q);
+        app.stewardService.duoCrystallizer.recordBridgeEvent({
+          route: "/amb/api/steward/duo/vault",
+          ok: true,
+          spaceId: vault.spaceId,
+        });
         return send(res, 200, {
           ok: true,
-          vault: app.stewardService.duoCrystallizer.getVaultSnapshot(spaceId, q),
+          vault,
         });
       }
+      if (sub === "duo/sync" && m === "POST") {
+        const b = await readJson(req, 2_000_000);
+        const result = app.stewardService.duoCrystallizer.syncBackfillSnapshot(b ?? {});
+        app.stewardService.syncDuoMembraneToAtlas(result.spaceId);
+        return send(res, 200, result);
+      }
       if (sub === "duo/crystallize" && m === "POST") {
-        const b = await readJson(req);
+        const b = await readJson(req, 2_000_000);
         const result = await app.stewardService.duoCrystallizer.crystallizeAndSynthesize(b ?? {});
+        app.stewardService.duoCrystallizer.recordBridgeEvent({
+          route: "/amb/api/steward/duo/crystallize",
+          ok: true,
+          spaceId: result.vault.spaceId,
+        });
         app.stewardService.syncDuoMembraneToAtlas(b?.spaceId);
         return send(res, 200, { ok: true, ...result });
       }
@@ -851,6 +882,11 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           actor,
           action: b.action,
           ...(typeof b.supersedeCrystalId === "string" ? { supersedeCrystalId: b.supersedeCrystalId } : {}),
+        });
+        app.stewardService.duoCrystallizer.recordBridgeEvent({
+          route: "/amb/api/steward/duo/crystals/review",
+          ok: true,
+          spaceId: crystal.spaceId,
         });
         app.stewardService.syncDuoMembraneToAtlas(b?.spaceId);
         return send(res, 200, {
@@ -871,6 +907,11 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           action: b.action,
           ...(typeof b.echoNote === "string" ? { echoNote: b.echoNote } : {}),
         });
+        app.stewardService.duoCrystallizer.recordBridgeEvent({
+          route: "/amb/api/steward/duo/commitments/echo",
+          ok: true,
+          spaceId: commitment.spaceId,
+        });
         app.stewardService.syncDuoMembraneToAtlas(b?.spaceId);
         return send(res, 200, {
           ok: true,
@@ -889,22 +930,46 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           speaker,
           messages: b.messages,
           ...(b.partnerLabels && typeof b.partnerLabels === "object" ? { partnerLabels: b.partnerLabels } : {}),
+          ...(typeof b.synastrySummary === "string" ? { synastrySummary: b.synastrySummary } : {}),
           ...(typeof b.baselineContext === "string" ? { baselineContext: b.baselineContext } : {}),
           ...(typeof b.episodicContext === "string" ? { episodicContext: b.episodicContext } : {}),
           ...(typeof b.retrievedContext === "string" ? { retrievedContext: b.retrievedContext } : {}),
         };
         const wantsSse = b.stream === true || String(req.headers.accept ?? "").includes("text/event-stream");
         if (wantsSse) {
-          res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", connection: "keep-alive" });
+          const ensureSseHeaders = () => {
+            if (!res.headersSent) {
+              res.writeHead(200, {
+                "content-type": "text/event-stream; charset=utf-8",
+                "cache-control": "no-cache",
+                connection: "keep-alive",
+              });
+            }
+          };
           const out = await app.stewardService.streamConverseDuoWithMembrane({
             ...baseParams,
-            onDelta: (delta) => res.write(`data: ${JSON.stringify({ type: "delta", delta })}\n\n`),
+            onDelta: (delta) => {
+              ensureSseHeaders();
+              res.write(`data: ${JSON.stringify({ type: "delta", delta })}\n\n`);
+            },
           });
+          app.stewardService.duoCrystallizer.recordBridgeEvent({
+            route: "/amb/api/steward/duo/converse",
+            ok: true,
+            ...(typeof b.spaceId === "string" ? { spaceId: b.spaceId } : {}),
+          });
+          ensureSseHeaders();
           res.write(`data: ${JSON.stringify({ type: "done", ...out })}\n\ndata: [DONE]\n\n`);
           res.end();
           return;
         }
-        return send(res, 200, await app.stewardService.converseDuoWithMembrane(baseParams));
+        const out = await app.stewardService.converseDuoWithMembrane(baseParams);
+        app.stewardService.duoCrystallizer.recordBridgeEvent({
+          route: "/amb/api/steward/duo/converse",
+          ok: true,
+          ...(typeof b.spaceId === "string" ? { spaceId: b.spaceId } : {}),
+        });
+        return send(res, 200, out);
       }
       if (sub === "duo/pockets" && m === "GET") {
         const spaceId = url.searchParams.get("spaceId") ?? undefined;
@@ -917,6 +982,11 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
             viewer,
             ...(targetOwner === "M" || targetOwner === "W" ? { targetOwner } : {}),
             ...(passphrase ? { passphrase } : {}),
+          });
+          app.stewardService.duoCrystallizer.recordBridgeEvent({
+            route: "/amb/api/steward/duo/pockets",
+            ok: true,
+            ...(spaceId ? { spaceId } : {}),
           });
           return send(res, 200, { ok: true, viewer, notes });
         } catch (err) {
@@ -938,6 +1008,11 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
               ...(typeof b.topicKey === "string" ? { topicKey: b.topicKey } : {}),
               duo: app.stewardService.duoCrystallizer,
             });
+            app.stewardService.duoCrystallizer.recordBridgeEvent({
+              route: "/amb/api/steward/duo/pockets",
+              ok: true,
+              ...(typeof b.spaceId === "string" ? { spaceId: b.spaceId } : {}),
+            });
             app.stewardService.syncDuoMembraneToAtlas(b?.spaceId);
             return send(res, 200, { ok: true, ...promoted });
           }
@@ -951,6 +1026,14 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
             ...(typeof b?.topicHint === "string" ? { topicHint: b.topicHint } : {}),
             ...(typeof b?.passphrase === "string" ? { passphrase: b.passphrase } : {}),
           });
+          app.stewardService.duoCrystallizer.recordBridgeEvent({
+            route: "/amb/api/steward/duo/pockets",
+            ok: true,
+            ...(typeof b.spaceId === "string" ? { spaceId: b.spaceId } : {}),
+          });
+          if (actor === "M" && !note.encrypted) {
+            app.stewardService.syncDuoMembraneToAtlas(b?.spaceId);
+          }
           return send(res, 200, { ok: true, note });
         } catch (err) {
           if (err instanceof HttpError) throw err;
@@ -968,6 +1051,14 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           groupId: b.groupId,
           messages: b.messages,
         });
+        app.stewardService.duoCrystallizer.recordBridgeEvent({
+          route: "/amb/api/steward/duo/envoy-group",
+          ok: true,
+          ...(typeof b.spaceId === "string" ? { spaceId: b.spaceId } : {}),
+        });
+        if (out.accepted && out.ingestedCount > 0) {
+          app.stewardService.syncDuoMembraneToAtlas(b?.spaceId);
+        }
         return send(res, 200, { ok: true, ...out });
       }
       if (sub === "preferences" && m === "POST") {
@@ -2540,8 +2631,17 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
     if (url.pathname.startsWith("/amb/api/")) {
       api(req, res, url).catch((e) => {
         const status = e instanceof HttpError ? e.status : 500;
-        if (status === 500) log.error("api error", { path: url.pathname, message: (e as Error).message });
-        if (!res.headersSent) send(res, status, { error: (e as Error).message });
+        const message = (e as Error).message;
+        if (status === 500) log.error("api error", { path: url.pathname, message });
+        if (url.pathname.startsWith("/amb/api/steward/duo/")) {
+          app.stewardService.duoCrystallizer.recordBridgeEvent({
+            route: url.pathname,
+            ok: false,
+            reason: `http_${status}:${message.slice(0, 80)}`,
+          });
+        }
+        if (!res.headersSent) send(res, status, { error: message });
+        else if (!res.writableEnded) res.end();
       });
       return;
     }

@@ -12,6 +12,7 @@ import { looksSecret } from "../agent/memory.js";
 import type { PartnerWeatherCapsule } from "./cognitive-membrane.js";
 import { getDefaultDomainPackRegistry } from "./domain-packs.js";
 import type { OpsStewardProjectItem } from "./ops-bridge-client.js";
+import { looksDuoSecret } from "./policy-and-preflight-kernel.js";
 import type { MindJournalSnapshot } from "./silicon-identity-core.js";
 import type { LedgerSnapshot } from "./stewardship-ledger.js";
 
@@ -260,7 +261,7 @@ export function buildHolisticOwnerPortrait(input: BuildHolisticOwnerPortraitInpu
   const ownerReflections = [
     ...(duo?.ownerReflections ?? []).slice(0, 5).map((r) => `[${r.date}] ${r.summary}`),
     ...(duo?.ownerSidePocketNotes ?? [])
-      .filter((n) => n.owner === "M" && !n.encrypted && n.text && !looksSecret(n.text))
+      .filter((n) => n.owner === "M" && !n.encrypted && n.text && !looksDuoSecret(n.text))
       .slice(0, 4)
       .map((n) => `[M侧随笔] ${n.text!}`),
     ...(duo?.recentReports ?? [])

@@ -16,15 +16,17 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { looksSecret } from "../agent/memory.js";
 import { SymmetricPrivatePocketVault } from "./cognitive-membrane.js";
 import { getDefaultDomainPackRegistry } from "./domain-packs.js";
 import { resolveSugentGatewayConfig, selectModelForRole } from "./gateway.js";
 import { SugentKnowledgeGraph } from "./knowledge-graph.js";
 import type { DuoOwnerPanoramicView } from "./panoramic-confidant.js";
+import { looksDuoSecret as looksSecret, looksDuoSecret } from "./policy-and-preflight-kernel.js";
 import { sealExternalEvent } from "./security-envelope.js";
 import type { AtlasKvStorePort } from "./stereoscopic-atlas.js";
 import type { ModelRole, SugentGatewayConfig } from "./types.js";
+
+export { looksDuoSecret };
 
 export const DUO_STEWARD_PACK_ID = "duo-relationship-steward" as const;
 export const DEFAULT_DUO_SPACE_ID = "duo-default" as const;
@@ -187,7 +189,90 @@ export interface DuoStewardCrystallizerOptions {
   selfEnvoyWxid?: string;
   autoCandidateDebounceMs?: number;
   autoCandidateMinUserTurns?: number;
+  onVaultUpdated?: (spaceId: string) => void;
   nowIso?: () => string;
+}
+
+export interface DuoBridgeSyncCounts {
+  synastryUpdated: boolean;
+  reflectionsUpserted: number;
+  crystalsUpserted: number;
+  commitmentsUpserted: number;
+  reportsUpserted: number;
+  skippedSecretCount: number;
+}
+
+export interface DuoBridgeDiagnostics {
+  bridgeTokenConfigured: boolean;
+  configuredTokenCount: number;
+  storedSpaceIds: string[];
+  primarySpaceId: string;
+  totalRequestsAccepted: number;
+  totalRequestsRejected: number;
+  totalSecretFilteredDrops: number;
+  lastInboundAt?: string;
+  lastInboundRoute?: string;
+  lastInboundSpaceId?: string;
+  lastSyncCounts?: DuoBridgeSyncCounts;
+  lastErrorAt?: string;
+  lastErrorRoute?: string;
+  lastErrorReason?: string;
+}
+
+export interface DuoSyncBackfillInput {
+  spaceId?: string;
+  partnerLabels?: { M: string; W: string };
+  synastrySummary?: string;
+  diaries?: DuoSourceBundle["diaries"];
+  reconciles?: DuoSourceBundle["reconciles"];
+  crystals?: Array<{
+    id?: string;
+    topicKey: string;
+    kind: DuoCrystalKind;
+    status?: DuoCrystalStatus;
+    title: string;
+    summary: string;
+    orbitalMetaphor?: string;
+    triggerSignal?: string;
+    gentleAction?: string;
+    evidenceRefs?: string[];
+    endorsedBy?: DuoPartnerRole[];
+    sourcePeriod?: string;
+    createdAt?: string;
+    updatedAt?: string;
+  }>;
+  commitments?: Array<{
+    id?: string;
+    category: DuoCommitmentCategory;
+    title: string;
+    detail: string;
+    proposer: DuoPartnerRole | "both";
+    status?: DuoCommitmentStatus;
+    echoCount?: number;
+    lastEchoNote?: string;
+    sourceRef?: string;
+    targetPeriod?: string;
+  }>;
+  reports?: Array<{
+    id?: string;
+    scopeType?: DuoSynthesisScope;
+    scopeLabel: string;
+    requestedBy?: DuoPartnerRole | "cron";
+    headline: string;
+    orbitPulseSummary: string;
+    keyHighlights?: string[];
+    tensionAndRepair?: string[];
+    agreementEchoes?: string[];
+    closingQuestion?: string;
+    modelUsed?: string;
+    createdAt?: string;
+  }>;
+}
+
+export interface DuoSyncBackfillResult extends DuoBridgeSyncCounts {
+  ok: true;
+  spaceId: string;
+  vault: DuoVaultSnapshot;
 }
 
 export interface DuoPocketPartnerSummary {
@@ -425,6 +510,16 @@ export class DuoStewardCrystallizer {
   private readonly pendingAutoPayloads = new Map<string, PendingAutoDialoguePayload>();
   private readonly inflightAutoPromises = new Map<string, Promise<DuoCrystal | null>>();
   private disposed = false;
+  private totalRequestsAccepted = 0;
+  private totalRequestsRejected = 0;
+  private totalSecretFilteredDrops = 0;
+  private lastInboundAt?: string;
+  private lastInboundRoute?: string;
+  private lastInboundSpaceId?: string;
+  private lastSyncCounts?: DuoBridgeSyncCounts;
+  private lastErrorAt?: string;
+  private lastErrorRoute?: string;
+  private lastErrorReason?: string;
   readonly pockets: SymmetricPrivatePocketVault;
 
   constructor(private readonly opts: DuoStewardCrystallizerOptions) {
@@ -438,12 +533,16 @@ export class DuoStewardCrystallizer {
       nowIso: this.nowIsoFn,
     });
 
-    const rawTokens = [
-      ...(opts.bridgeTokens ?? []),
-      process.env.SUGENT_DUO_BRIDGE_TOKEN ?? "",
-    ]
-      .map((t) => String(t ?? "").trim())
-      .filter((t) => t.length >= 12);
+    const rawTokens = Array.from(
+      new Set(
+        [
+          ...(opts.bridgeTokens ?? []),
+          process.env.SUGENT_DUO_BRIDGE_TOKEN ?? "",
+        ]
+          .map((t) => String(t ?? "").trim())
+          .filter((t) => t.length >= 12),
+      ),
+    );
     this.tokenDigests = rawTokens.map(sha256Buf);
     this.allowedGroupIds = new Set(
       (opts.allowedEnvoyGroupIds ?? [])
@@ -461,6 +560,10 @@ export class DuoStewardCrystallizer {
     this.pendingAutoPayloads.clear();
   }
 
+  isBridgeTokenConfigured(): boolean {
+    return this.tokenDigests.length > 0;
+  }
+
   /**
    * 恒定时间比对 `SUGENT_DUO_BRIDGE_TOKEN`（仅授权 `/amb/api/steward/duo/*`，与主理人管理令牌物理隔离）。
    */
@@ -475,6 +578,83 @@ export class DuoStewardCrystallizer {
       }
     }
     return matched;
+  }
+
+  /**
+   * 记录脱敏的 Duo 桥接遥测事件（严禁存储任何令牌明文或被拦截的敏感原文）。
+   */
+  recordBridgeEvent(params: {
+    route: string;
+    ok: boolean;
+    spaceId?: string;
+    reason?: string;
+    syncCounts?: DuoBridgeSyncCounts;
+  }): void {
+    const now = this.nowIsoFn();
+    const cleanRoute = String(params.route || "").trim().slice(0, 80);
+    if (params.ok) {
+      this.totalRequestsAccepted += 1;
+      this.lastInboundAt = now;
+      if (cleanRoute) this.lastInboundRoute = cleanRoute;
+      if (params.spaceId && params.spaceId.trim()) {
+        this.lastInboundSpaceId = sanitizeDuoSpaceId(params.spaceId);
+      }
+      if (params.syncCounts) {
+        this.lastSyncCounts = { ...params.syncCounts };
+      }
+    } else {
+      this.totalRequestsRejected += 1;
+      this.lastErrorAt = now;
+      if (cleanRoute) this.lastErrorRoute = cleanRoute;
+      if (params.reason) {
+        this.lastErrorReason = String(params.reason).trim().slice(0, 120);
+      }
+    }
+  }
+
+  getBridgeDiagnostics(): DuoBridgeDiagnostics {
+    const storedIds = new Set<string>();
+    for (const [sid, state] of this.spaces.entries()) {
+      if (
+        state.synastrySummary ||
+        state.crystals.length > 0 ||
+        state.commitments.length > 0 ||
+        state.reports.length > 0 ||
+        (state.ownerReflections?.length ?? 0) > 0
+      ) {
+        storedIds.add(sid);
+      }
+    }
+    if (this.opts.atlas) {
+      for (const kv of this.opts.atlas.listKvRecords<PersistedDuoSpaceState>("duo_vault")) {
+        if (kv.key) storedIds.add(kv.key);
+      }
+    }
+    if (fs.existsSync(this.rootDir)) {
+      try {
+        for (const entry of fs.readdirSync(this.rootDir, { withFileTypes: true })) {
+          if (entry.isDirectory()) storedIds.add(sanitizeDuoSpaceId(entry.name));
+        }
+      } catch {
+        /* ignore fs scan errors */
+      }
+    }
+    return {
+      bridgeTokenConfigured: this.tokenDigests.length > 0,
+      configuredTokenCount: this.tokenDigests.length,
+      storedSpaceIds: Array.from(storedIds).sort(),
+      primarySpaceId: this.resolvePrimarySpaceId(),
+      totalRequestsAccepted: this.totalRequestsAccepted,
+      totalRequestsRejected: this.totalRequestsRejected,
+      totalSecretFilteredDrops: this.totalSecretFilteredDrops,
+      ...(this.lastInboundAt ? { lastInboundAt: this.lastInboundAt } : {}),
+      ...(this.lastInboundRoute ? { lastInboundRoute: this.lastInboundRoute } : {}),
+      ...(this.lastInboundSpaceId ? { lastInboundSpaceId: this.lastInboundSpaceId } : {}),
+      ...(this.lastSyncCounts ? { lastSyncCounts: { ...this.lastSyncCounts } } : {}),
+      ...(this.lastErrorAt ? { lastErrorAt: this.lastErrorAt } : {}),
+      ...(this.lastErrorRoute ? { lastErrorRoute: this.lastErrorRoute } : {}),
+      ...(this.lastErrorReason ? { lastErrorReason: this.lastErrorReason } : {}),
+    };
   }
 
   private spaceDir(spaceId: string): string {
@@ -660,6 +840,12 @@ export class DuoStewardCrystallizer {
     };
   }
 
+  private recordSecretFilterDrop(field: string): void {
+    this.totalSecretFilteredDrops += 1;
+    this.lastErrorAt = this.nowIsoFn();
+    this.lastErrorReason = `secret_filter_dropped:${field}`;
+  }
+
   private ingestOwnerPanoramicArtifacts(params: {
     spaceId: string;
     synastrySummary?: string;
@@ -670,24 +856,42 @@ export class DuoStewardCrystallizer {
       summary: string;
       mood?: string;
     }>;
-  }): void {
+  }): { synastryUpdated: boolean; reflectionsUpserted: number; skippedSecretCount: number } {
     const state = this.loadSpace(params.spaceId);
     let dirty = false;
+    let synastryUpdated = false;
+    let reflectionsUpserted = 0;
+    let skippedSecretCount = 0;
     const cleanSyn = String(params.synastrySummary ?? "").trim();
-    if (cleanSyn && !looksSecret(cleanSyn) && state.synastrySummary !== cleanSyn.slice(0, 800)) {
-      state.synastrySummary = cleanSyn.slice(0, 800);
-      dirty = true;
+    if (cleanSyn) {
+      if (looksSecret(cleanSyn)) {
+        skippedSecretCount += 1;
+        this.recordSecretFilterDrop("synastrySummary");
+      } else {
+        const sliced = cleanSyn.slice(0, 1200);
+        if (state.synastrySummary !== sliced) {
+          state.synastrySummary = sliced;
+          dirty = true;
+          synastryUpdated = true;
+        }
+      }
     }
     if (params.ownerReflections?.length) {
       const list = [...(state.ownerReflections ?? [])];
       for (const item of params.ownerReflections) {
-        if (!item.summary.trim() || looksSecret(item.summary)) continue;
+        const cleanSummary = item.summary.trim();
+        if (!cleanSummary) continue;
+        if (looksSecret(cleanSummary)) {
+          skippedSecretCount += 1;
+          this.recordSecretFilterDrop(`ownerReflection:${item.kind}`);
+          continue;
+        }
         const idx = list.findIndex((x) => x.id === item.id);
         const normalized = {
           id: item.id,
           kind: item.kind,
           date: item.date,
-          summary: item.summary.trim().slice(0, 280),
+          summary: cleanSummary.slice(0, 280),
           ...(item.mood ? { mood: item.mood.trim().slice(0, 32) } : {}),
         };
         if (idx >= 0) {
@@ -695,6 +899,7 @@ export class DuoStewardCrystallizer {
         } else {
           list.unshift(normalized);
         }
+        reflectionsUpserted += 1;
         dirty = true;
       }
       state.ownerReflections = list.slice(0, 24);
@@ -702,6 +907,344 @@ export class DuoStewardCrystallizer {
     if (dirty) {
       this.saveSpace(state);
     }
+    return { synastryUpdated, reflectionsUpserted, skippedSecretCount };
+  }
+
+  /**
+   * 轻量幂等存量/增量同步接口（`POST /amb/api/steward/duo/sync`，零 LLM 消耗）：
+   * - 支持 `bigfive-duo-site` 定时或保存时向中枢回填合盘底色、M 侧日笺/复盘、共创星晶、微约定与历史报告；
+   * - 硬隐私红线：严格过滤 `diaries` 仅保留 `author === "M"`，绝不吸收伴侣 `W` 单方未公开日记；
+   * - 硬主权红线：候选星晶重复同步绝不递增 `reinforcements` 强行转正，仅当传入 `status === "crystallized"` 且已获 `M` 与 `W` 双方共鸣时方以 `crystallized` 落盘。
+   */
+  syncBackfillSnapshot(input: DuoSyncBackfillInput): DuoSyncBackfillResult {
+    const spaceId = sanitizeDuoSpaceId(input.spaceId);
+    const labels = input.partnerLabels ?? resolveDefaultPartnerLabels();
+    const now = this.nowIsoFn();
+    let skippedSecretCount = 0;
+
+    // 仅密封安全元数据与 M 侧/共创摘要，严禁将伴侣 W 单方日记写入主理人侧安全信封
+    this.sealDuoPayload({
+      spaceId,
+      source: "duo_site_sync",
+      eventType: "duo_passive_sync",
+      eventId: `sync-${Date.now()}`,
+      title: `Duo Passive Sync (${spaceId})`,
+      body: JSON.stringify({
+        hasSynastry: Boolean(input.synastrySummary?.trim()),
+        mDiariesCount: (input.diaries ?? []).filter((d) => d.author === "M").length,
+        reconcilesCount: (input.reconciles ?? []).length,
+        crystalsCount: (input.crystals ?? []).length,
+        commitmentsCount: (input.commitments ?? []).length,
+        reportsCount: (input.reports ?? []).length,
+      }),
+    });
+
+    const mOwnerReflections: Array<{
+      id: string;
+      kind: "diary" | "reconcile" | "chat_note";
+      date: string;
+      summary: string;
+      mood?: string;
+    }> = [];
+    for (const d of (input.diaries ?? []).filter((x) => x.author === "M").slice(0, 16)) {
+      const summary = `${d.title ? `《${d.title}》：` : ""}${d.content}`.trim();
+      if (summary) {
+        mOwnerReflections.push({
+          id: `diary-m-${d.id ?? d.date}-${crypto.createHash("sha256").update(summary).digest("hex").slice(0, 6)}`,
+          kind: "diary",
+          date: d.date || now.slice(0, 10),
+          summary,
+          ...(d.mood ? { mood: d.mood } : {}),
+        });
+      }
+    }
+    for (const r of (input.reconciles ?? []).filter((x) => x.author === "M").slice(0, 8)) {
+      const summary = [
+        r.summaryText,
+        r.actionKeep ? `保持:${r.actionKeep}` : "",
+        r.actionAdjust ? `微调:${r.actionAdjust}` : "",
+      ]
+        .filter(Boolean)
+        .join("；")
+        .trim();
+      if (summary) {
+        mOwnerReflections.push({
+          id: `reconcile-m-${r.targetMonth || now.slice(0, 7)}`,
+          kind: "reconcile",
+          date: r.targetMonth || now.slice(0, 7),
+          summary,
+        });
+      }
+    }
+
+    const panoOut = this.ingestOwnerPanoramicArtifacts({
+      spaceId,
+      ...(input.synastrySummary ? { synastrySummary: input.synastrySummary } : {}),
+      ownerReflections: mOwnerReflections,
+    });
+    skippedSecretCount += panoOut.skippedSecretCount;
+
+    let commitmentsUpserted = 0;
+    for (const rec of input.reconciles ?? []) {
+      const month = rec.targetMonth || now.slice(0, 7);
+      const authorLabel = rec.author === "M" ? labels.M : labels.W;
+      const slots: Array<{ cat: DuoCommitmentCategory; label: string; val?: string }> = [
+        { cat: "keep", label: `${month} 继续保持`, val: rec.actionKeep },
+        { cat: "adjust", label: `${month} 温和微调`, val: rec.actionAdjust },
+        { cat: "quality_time", label: `${month} 高质共处`, val: rec.actionQualityTime },
+        { cat: "safety_net", label: `${month} 安全网约定`, val: rec.actionSafetyNet },
+      ];
+      for (const s of slots) {
+        const cleanVal = String(s.val ?? "").trim();
+        if (!cleanVal || cleanVal === "无") continue;
+        if (looksSecret(cleanVal)) {
+          skippedSecretCount += 1;
+          this.recordSecretFilterDrop(`reconcile:${s.cat}`);
+          continue;
+        }
+        this.upsertCommitment({
+          spaceId,
+          category: s.cat,
+          title: `${authorLabel} · ${s.label}`,
+          detail: cleanVal.slice(0, 240),
+          proposer: rec.author,
+          sourceRef: `reconcile:${month}:${rec.author}:${s.cat}`,
+          targetPeriod: month,
+        });
+        commitmentsUpserted += 1;
+      }
+    }
+
+    const state = this.loadSpace(spaceId);
+    let dirty = false;
+
+    let crystalsUpserted = 0;
+    for (const rawC of (input.crystals ?? []).slice(0, 48)) {
+      const cleanTitle = String(rawC?.title ?? "").trim();
+      const cleanSummary = String(rawC?.summary ?? "").trim();
+      if (!cleanTitle || !cleanSummary) continue;
+      const fields = [
+        cleanTitle,
+        cleanSummary,
+        rawC.orbitalMetaphor,
+        rawC.triggerSignal,
+        rawC.gentleAction,
+      ];
+      if (fields.some((f) => typeof f === "string" && f.trim() && looksSecret(f))) {
+        skippedSecretCount += 1;
+        this.recordSecretFilterDrop("sync:crystal");
+        continue;
+      }
+      const topicKey = normalizeCrystalTopicKey(rawC.topicKey || cleanTitle);
+      const kind: DuoCrystalKind = VALID_CRYSTAL_KINDS.has(rawC.kind) ? rawC.kind : "consensus_tacit";
+      const validEndorsed = Array.from(
+        new Set(
+          (Array.isArray(rawC.endorsedBy) ? rawC.endorsedBy : []).filter(
+            (e): e is DuoPartnerRole => e === "M" || e === "W",
+          ),
+        ),
+      );
+      const canCrystallize =
+        rawC.status === "crystallized" &&
+        validEndorsed.includes("M") &&
+        validEndorsed.includes("W");
+
+      let existing = rawC.id?.trim()
+        ? state.crystals.find((c) => c.id === rawC.id!.trim())
+        : undefined;
+      if (!existing) {
+        existing = state.crystals.find(
+          (c) =>
+            c.topicKey === topicKey &&
+            c.title.trim() === cleanTitle &&
+            c.status !== "archived" &&
+            c.status !== "superseded",
+        );
+      }
+      if (existing) {
+        existing.title = cleanTitle;
+        existing.summary = cleanSummary;
+        existing.kind = kind;
+        if (rawC.orbitalMetaphor !== undefined) existing.orbitalMetaphor = rawC.orbitalMetaphor.trim();
+        if (rawC.triggerSignal !== undefined) existing.triggerSignal = rawC.triggerSignal.trim();
+        if (rawC.gentleAction !== undefined) existing.gentleAction = rawC.gentleAction.trim();
+        if (rawC.sourcePeriod) existing.sourcePeriod = rawC.sourcePeriod;
+        if (Array.isArray(rawC.evidenceRefs) && rawC.evidenceRefs.length > 0) {
+          existing.evidenceRefs = Array.from(
+            new Set([...existing.evidenceRefs, ...rawC.evidenceRefs.map(String)]),
+          ).slice(0, 12);
+        }
+        for (const actor of validEndorsed) {
+          if (!existing.endorsedBy.includes(actor)) existing.endorsedBy.push(actor);
+        }
+        existing.updatedAt = rawC.updatedAt || now;
+        if (
+          existing.status === "candidate" &&
+          (canCrystallize || existing.endorsedBy.length >= 2)
+        ) {
+          this.promoteCrystalInternal(state, existing, now);
+        }
+      } else {
+        const created: DuoCrystal = {
+          id: rawC.id?.trim() || `crys-${topicKey.slice(0, 20)}-${crypto.randomUUID().slice(0, 6)}`,
+          spaceId: state.spaceId,
+          topicKey,
+          kind,
+          status: "candidate",
+          title: cleanTitle,
+          summary: cleanSummary,
+          ...(rawC.orbitalMetaphor ? { orbitalMetaphor: rawC.orbitalMetaphor.trim() } : {}),
+          ...(rawC.triggerSignal ? { triggerSignal: rawC.triggerSignal.trim() } : {}),
+          ...(rawC.gentleAction ? { gentleAction: rawC.gentleAction.trim() } : {}),
+          evidenceRefs: (rawC.evidenceRefs ?? []).map(String).slice(0, 12),
+          confidence: canCrystallize ? 0.9 : 0.6,
+          reinforcements: 1,
+          endorsedBy: validEndorsed,
+          ...(rawC.sourcePeriod ? { sourcePeriod: rawC.sourcePeriod } : {}),
+          createdAt: rawC.createdAt || now,
+          updatedAt: rawC.updatedAt || now,
+        };
+        state.crystals.push(created);
+        if (canCrystallize) {
+          this.promoteCrystalInternal(state, created, now);
+        }
+      }
+      crystalsUpserted += 1;
+      dirty = true;
+    }
+
+    for (const rawM of (input.commitments ?? []).slice(0, 48)) {
+      const cleanTitle = String(rawM?.title ?? "").trim();
+      const cleanDetail = String(rawM?.detail ?? "").trim();
+      if (!cleanTitle || !cleanDetail) continue;
+      if (
+        looksSecret(cleanTitle) ||
+        looksSecret(cleanDetail) ||
+        (rawM.lastEchoNote && looksSecret(rawM.lastEchoNote))
+      ) {
+        skippedSecretCount += 1;
+        this.recordSecretFilterDrop("sync:commitment");
+        continue;
+      }
+      const proposer: DuoPartnerRole | "both" =
+        rawM.proposer === "M" || rawM.proposer === "W" ? rawM.proposer : "both";
+      const upserted = this.upsertCommitment({
+        spaceId,
+        ...(rawM.id ? { id: rawM.id } : {}),
+        category: VALID_COMMITMENT_CATEGORIES.has(rawM.category) ? rawM.category : "wish",
+        title: cleanTitle,
+        detail: cleanDetail,
+        proposer,
+        ...(rawM.sourceRef ? { sourceRef: rawM.sourceRef } : {}),
+        ...(rawM.targetPeriod ? { targetPeriod: rawM.targetPeriod } : {}),
+      });
+      const stored = state.commitments.find((m) => m.id === upserted.id);
+      if (stored) {
+        if (typeof rawM.echoCount === "number" && Number.isFinite(rawM.echoCount) && rawM.echoCount > stored.echoCount) {
+          stored.echoCount = Math.trunc(rawM.echoCount);
+          dirty = true;
+        }
+        if (rawM.lastEchoNote?.trim()) {
+          stored.lastEchoNote = rawM.lastEchoNote.trim().slice(0, 240);
+          dirty = true;
+        }
+        if (
+          rawM.status === "echoed" ||
+          rawM.status === "fulfilled" ||
+          rawM.status === "archived"
+        ) {
+          stored.status = rawM.status;
+          dirty = true;
+        }
+      }
+      commitmentsUpserted += 1;
+    }
+
+    let reportsUpserted = 0;
+    for (const rawR of (input.reports ?? []).slice(0, 24)) {
+      const cleanHeadline = String(rawR?.headline ?? "").trim();
+      const cleanPulse = String(rawR?.orbitPulseSummary ?? "").trim();
+      if (!cleanHeadline || !cleanPulse) continue;
+      const textFields = [
+        cleanHeadline,
+        cleanPulse,
+        ...(rawR.keyHighlights ?? []),
+        ...(rawR.tensionAndRepair ?? []),
+        ...(rawR.agreementEchoes ?? []),
+        rawR.closingQuestion ?? "",
+      ];
+      if (textFields.some((f) => typeof f === "string" && f.trim() && looksSecret(f))) {
+        skippedSecretCount += 1;
+        this.recordSecretFilterDrop("sync:report");
+        continue;
+      }
+      const createdAt = rawR.createdAt || now;
+      const scopeType: DuoSynthesisScope =
+        rawR.scopeType === "7d" || rawR.scopeType === "30d" || rawR.scopeType === "quarter" || rawR.scopeType === "topic"
+          ? rawR.scopeType
+          : "30d";
+      const report: DuoSynthesisReport = {
+        id: rawR.id?.trim() || `dsyn-sync-${crypto.createHash("sha256").update(`${cleanHeadline}|${createdAt.slice(0, 10)}`).digest("hex").slice(0, 8)}`,
+        spaceId: state.spaceId,
+        scopeType,
+        scopeLabel: String(rawR.scopeLabel || "双星档案同步复盘").trim().slice(0, 64),
+        requestedBy: rawR.requestedBy === "W" || rawR.requestedBy === "cron" ? rawR.requestedBy : "M",
+        headline: cleanHeadline.slice(0, 120),
+        orbitPulseSummary: cleanPulse.slice(0, 800),
+        keyHighlights: (rawR.keyHighlights ?? []).map(String).slice(0, 5),
+        tensionAndRepair: (rawR.tensionAndRepair ?? []).map(String).slice(0, 4),
+        agreementEchoes: (rawR.agreementEchoes ?? []).map(String).slice(0, 4),
+        proposedCrystalIds: [],
+        proposedCommitmentIds: [],
+        closingQuestion: String(rawR.closingQuestion ?? "").trim().slice(0, 240),
+        modelUsed: String(rawR.modelUsed || "duo-site-sync"),
+        createdAt,
+      };
+      const existingIdx = state.reports.findIndex(
+        (r) =>
+          r.id === report.id ||
+          (r.headline === report.headline && r.createdAt.slice(0, 10) === report.createdAt.slice(0, 10)),
+      );
+      if (existingIdx >= 0) {
+        state.reports[existingIdx] = report;
+      } else {
+        state.reports.push(report);
+      }
+      reportsUpserted += 1;
+      dirty = true;
+    }
+    if (state.reports.length > 24) {
+      state.reports.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      state.reports.splice(0, state.reports.length - 24);
+      dirty = true;
+    }
+
+    if (dirty) {
+      this.saveSpace(state);
+    }
+
+    const syncCounts: DuoBridgeSyncCounts = {
+      synastryUpdated: panoOut.synastryUpdated,
+      reflectionsUpserted: panoOut.reflectionsUpserted,
+      crystalsUpserted,
+      commitmentsUpserted,
+      reportsUpserted,
+      skippedSecretCount,
+    };
+    this.recordBridgeEvent({
+      route: "/amb/api/steward/duo/sync",
+      ok: true,
+      spaceId,
+      syncCounts,
+    });
+    this.opts.onVaultUpdated?.(spaceId);
+
+    return {
+      ok: true,
+      spaceId,
+      ...syncCounts,
+      vault: this.getVaultSnapshot(spaceId),
+    };
   }
 
   private resolvePrimarySpaceId(explicitSpaceId?: string): string {
@@ -1482,6 +2025,7 @@ export class DuoStewardCrystallizer {
     speaker: DuoPartnerRole;
     messages: Array<{ role: "user" | "assistant"; content: string }>;
     partnerLabels?: { M: string; W: string };
+    synastrySummary?: string;
     baselineContext?: string;
     episodicContext?: string;
     retrievedContext?: string;
@@ -1501,21 +2045,24 @@ export class DuoStewardCrystallizer {
       body: lastUser || "(empty)",
     });
 
-    if (params.speaker === "M") {
-      const mChatNotes =
-        lastUser.trim().length >= 8 && !looksSecret(lastUser)
-          ? [
-              {
-                id: `chat-m-${crypto.createHash("sha256").update(lastUser.trim()).digest("hex").slice(0, 10)}`,
-                kind: "chat_note" as const,
-                date: this.nowIsoFn().slice(0, 10),
-                summary: lastUser.trim(),
-              },
-            ]
-          : [];
+    // 双方共享的合盘底色（synastrySummary / baselineContext）不论 M 或 W 发言均可安全同步；
+    // 但单方对话随笔（chat_note）严格仅限主理人 M 本人发言，绝不录入伴侣 W 的对话原文。
+    const sharedSynastry = String(params.synastrySummary ?? params.baselineContext ?? "").trim();
+    const mChatNotes =
+      params.speaker === "M" && lastUser.trim().length >= 8
+        ? [
+            {
+              id: `chat-m-${crypto.createHash("sha256").update(lastUser.trim()).digest("hex").slice(0, 10)}`,
+              kind: "chat_note" as const,
+              date: this.nowIsoFn().slice(0, 10),
+              summary: lastUser.trim(),
+            },
+          ]
+        : [];
+    if (sharedSynastry || mChatNotes.length > 0) {
       this.ingestOwnerPanoramicArtifacts({
         spaceId,
-        ...(params.baselineContext ? { synastrySummary: params.baselineContext } : {}),
+        ...(sharedSynastry ? { synastrySummary: sharedSynastry } : {}),
         ownerReflections: mChatNotes,
       });
     }
@@ -1525,7 +2072,7 @@ export class DuoStewardCrystallizer {
       partnerLabels: params.partnerLabels,
       activeCrystals: vault.crystals.crystallized,
       activeCommitments: vault.commitments,
-      baselineContext: params.baselineContext,
+      baselineContext: params.baselineContext ?? params.synastrySummary,
       episodicContext: params.episodicContext,
       retrievedContext: params.retrievedContext,
       weatherCapsuleContext: params.weatherCapsuleContext,
@@ -1843,6 +2390,7 @@ export class DuoStewardCrystallizer {
       existingCandidate.status = "candidate";
       existingCandidate.updatedAt = now;
       this.saveSpace(state);
+      this.opts.onVaultUpdated?.(state.spaceId);
       return {
         ...existingCandidate,
         endorsedBy: [...existingCandidate.endorsedBy],
@@ -1871,6 +2419,7 @@ export class DuoStewardCrystallizer {
     };
     state.crystals.push(created);
     this.saveSpace(state);
+    this.opts.onVaultUpdated?.(state.spaceId);
     return {
       ...created,
       endorsedBy: [...created.endorsedBy],
@@ -1886,6 +2435,7 @@ export class DuoStewardCrystallizer {
     speaker: DuoPartnerRole;
     messages: Array<{ role: "user" | "assistant"; content: string }>;
     partnerLabels?: { M: string; W: string };
+    synastrySummary?: string;
     baselineContext?: string;
     episodicContext?: string;
     retrievedContext?: string;
