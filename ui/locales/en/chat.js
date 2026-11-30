@@ -61,6 +61,7 @@ export default {
     interruptedRetry: "Connection interrupted while sending. Your message is saved locally — click Retry to send.",
     gatewayUnavailable: "Service temporarily unavailable (likely restarting). Your message is saved locally — click Retry shortly.",
     streamStalled: "Connection went silent. Checking server status — click Retry if no reply arrived.",
+    stopTimedOut: "Server did not finish stopping in time. Unlocked chat so you can continue interacting.",
   },
   menu: {
     more: "More actions",
@@ -87,7 +88,8 @@ export default {
   composer: {
     steer: "Add to the reply in progress",
     steerTitle: "Add to the reply in progress ({key})",
-    stopping: "Stopping…",
+    stopping: "Stopping… (click again to unlock now)",
+    forceStopTitle: "Click again or press Esc to force unlock immediately",
     placeholder: "Message {name} (paste screenshots), or type / for commands",
     label: "Message",
     currentModel: "Current model: {model}",

@@ -245,6 +245,7 @@ describe("AntigravityStateReader Multi-Surface Scanning & Lifecycle", () => {
 
       const reader = new AntigravityStateReader({
         nodeId: "mac-1",
+        homeDir: tmpRoot,
         surfacePaths: { app: { dbPath, annotationsDir: annDir } },
         bootstrappedAtMs: nowMs - 72 * 3600_000, // cutover falls back to 48h window!
         cutoverHours: 48,

@@ -51,6 +51,7 @@ export class LiveTurn implements ReplySession {
   /** 停止按钮：交给 runtime.handle 的 signal（排队中的也能停） */
   readonly abort = new AbortController();
   private subs = new Set<Listener>();
+  private stopTimer: NodeJS.Timeout | undefined;
 
   constructor(
     readonly conversationId: string,
@@ -110,11 +111,18 @@ export class LiveTurn implements ReplySession {
     }
   }
 
-  stop(): void {
+  stop(onForceTimeout?: () => void, maxWaitMs = 0): void {
     if (this.done) return;
     if (!this.stopping) {
       this.stopping = true;
       this.emit("stopping", {});
+    }
+    if (!this.stopTimer && onForceTimeout && maxWaitMs > 0) {
+      this.stopTimer = setTimeout(() => {
+        this.stopTimer = undefined;
+        if (!this.done) onForceTimeout();
+      }, maxWaitMs);
+      this.stopTimer.unref?.();
     }
     this.abort.abort();
   }
@@ -122,6 +130,10 @@ export class LiveTurn implements ReplySession {
   finish(event: "done" | "error", data: unknown): void {
     if (this.done) return;
     this.done = true;
+    if (this.stopTimer) {
+      clearTimeout(this.stopTimer);
+      this.stopTimer = undefined;
+    }
     this.emit(event, data);
     this.subs.clear();
   }
@@ -130,6 +142,8 @@ export class LiveTurn implements ReplySession {
 /** 会话 → 进行中的网页消息（按收到的顺序；同一会话串行处理，第一条是正在处理的，后面的在排队） */
 export class LiveTurns {
   private byConv = new Map<string, LiveTurn[]>();
+
+  constructor(private readonly stopMaxMs = Number(process.env.AMB_LIVE_STOP_MAX_MS) > 0 ? Number(process.env.AMB_LIVE_STOP_MAX_MS) : 25_000) {}
 
   start(conversationId: string, botId: string, userText: string, afterMessageId: number): LiveTurn {
     const t = new LiveTurn(conversationId, botId, userText, afterMessageId);
@@ -158,7 +172,13 @@ export class LiveTurns {
   /** 停止会话里所有进行中的网页消息（正在处理的和排队的）；返回停了几条 */
   stop(conversationId: string): number {
     const l = this.list(conversationId);
-    for (const t of l) t.stop();
+    for (const t of l) {
+      t.stop(() => {
+        if (!t.done) {
+          this.end(t, "error", { message: "停止超时，已强制结束本轮会话，可继续发送新消息。" });
+        }
+      }, this.stopMaxMs);
+    }
     return l.length;
   }
 

@@ -1484,8 +1484,30 @@ exec "$REAL" "$@"
     this.control.close(tr("agent.processRestarted"));
     this.endWakes();
     if (!h) return;
+    const childPid = Number(h.client?.child?.pid ?? 0);
+    const closeTimeoutMs = Number(process.env.AMB_CLOSE_TIMEOUT_MS) > 0 ? Number(process.env.AMB_CLOSE_TIMEOUT_MS) : 12_000;
     try {
-      await h.close();
+      const outcome = await withTimeoutOr(
+        h.close().then(
+          () => "closed" as const,
+          (e: Error) => {
+            log.warn("dsh close failed", { message: e.message });
+            return "failed" as const;
+          },
+        ),
+        closeTimeoutMs,
+        "timeout" as const,
+      );
+      if (outcome === "timeout") {
+        log.warn("dsh close timed out; force-killing child", { bot: this.o.botId, pid: childPid || undefined, closeTimeoutMs });
+        if (childPid > 0) {
+          try {
+            process.kill(childPid, "SIGKILL");
+          } catch {
+            /* ignore */
+          }
+        }
+      }
     } catch (e) {
       log.warn("dsh close failed", { message: (e as Error).message });
     }
@@ -1622,24 +1644,43 @@ exec "$REAL" "$@"
     }
   }
 
+  private async raceSignal<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return p;
+    if (signal.aborted) {
+      p.catch(() => undefined);
+      throw stopReason(signal);
+    }
+    let onAbort!: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(stopReason(signal));
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([p, aborted]);
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
   private async runClaimed(input: TurnInput): Promise<TurnResult> {
     const route = await this.routeFor(input.model);
-    let s = await this.sessionFor(await this.ensure(input.model), input.conversationId);
+    let s = await this.raceSignal(this.sessionFor(await this.raceSignal(this.ensure(input.model), input.signal), input.conversationId), input.signal);
     // 在等进程 / 会话时就被中止了：消息还没交出去，不用动子进程
     if (input.signal?.aborted) throw stopReason(input.signal);
-    if (!(await this.useRoute(s.id, route))) {
+    if (!(await this.raceSignal(this.useRoute(s.id, route), input.signal))) {
       // 指令通道不通、或补不进这个模型：没有别的回合在跑时，带上这个模型重启子进程；忙的时候不能让这个会话悄悄用错模型
       if (this.active > 0 || this.taskBusy.size > 0) throw new Error(tr("agent.cantSwitchBusy", { model: input.model }));
       log.warn("restarting dsh to use a model it could not add at runtime", { bot: this.o.botId, model: input.model });
       this.known.add(input.model);
       await this.closeHarness();
       this.state = "stopped";
-      s = await this.sessionFor(await this.ensure(input.model), input.conversationId);
-      if (!(await this.useRoute(s.id, route))) throw new Error(tr("agent.cantUseModel", { model: input.model }));
+      if (input.signal?.aborted) throw stopReason(input.signal);
+      s = await this.raceSignal(this.sessionFor(await this.raceSignal(this.ensure(input.model), input.signal), input.conversationId), input.signal);
+      if (!(await this.raceSignal(this.useRoute(s.id, route), input.signal))) throw new Error(tr("agent.cantUseModel", { model: input.model }));
     }
     // 代理自己醒着的一轮（后台命令结束）还没完：等它完了再发这条（它的回复由跟踪它的那一轮发出）
     const woke = this.wakes.get(s.id);
-    if (woke && !woke.ended) await withTimeoutOr(woke.done.catch(() => undefined), this.o.turnTimeoutMs ?? 30 * 60_000, undefined);
+    if (woke && !woke.ended) await this.raceSignal(withTimeoutOr(woke.done.catch(() => undefined), this.o.turnTimeoutMs ?? 30 * 60_000, undefined), input.signal);
     if (input.signal?.aborted) throw stopReason(input.signal);
     this.active++;
     this.known.add(input.model);

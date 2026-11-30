@@ -38,6 +38,8 @@ export interface AgyCliRunParams {
   conversationId?: string;
   remoteAgent?: boolean;
   project?: string;
+  fallbackProjectNames?: readonly string[];
+  strictProject?: boolean;
   mode?: AgyExecutionMode;
   model?: string;
   cwd?: string;
@@ -197,6 +199,102 @@ const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const UNKNOWN_PROJECT_RE = /project.*(?:not found|unknown|invalid)|unknown project|no such project/i;
 const FATAL_AUTH_RE = /authentication required|not logged in|unauthorized|invalid.*token|login required/i;
 
+export interface RemoteProjectBinding {
+  project?: string;
+  fallbackProjectNames: string[];
+  strictProject: boolean;
+  matchedVia?: "explicit" | "env_map" | "slug";
+}
+
+function shortRepoName(raw?: string): string | undefined {
+  const clean = String(raw ?? "").trim().replace(/^(?:repo|github):/i, "");
+  if (!clean.includes("/")) return undefined;
+  const tail = clean.split("/").pop()?.trim();
+  return tail && tail !== clean ? tail : undefined;
+}
+
+export function parseRemoteProjectMap(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const raw = String(env.SUGENT_REMOTE_PROJECT_MAP ?? "").trim();
+  if (!raw) return {};
+  const out: Record<string, string> = {};
+  if (raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      for (const [k, v] of Object.entries(parsed)) {
+        const ck = k.trim().toLowerCase();
+        const cv = typeof v === "string" ? v.trim() : "";
+        if (ck && cv) out[ck] = cv;
+      }
+      return out;
+    } catch {
+      /* fall through to key=value parser */
+    }
+  }
+  for (const seg of raw.split(/[;,]/)) {
+    const eq = seg.indexOf("=");
+    if (eq <= 0) continue;
+    const ck = seg.slice(0, eq).trim().toLowerCase();
+    const cv = seg.slice(eq + 1).trim();
+    if (ck && cv) out[ck] = cv;
+  }
+  return out;
+}
+
+export function resolveRemoteProjectBinding(input: {
+  explicitRemoteProject?: string;
+  projectKey?: string;
+  displayName?: string;
+  workspaceHint?: string;
+  remoteProjectSlug?: string;
+  env?: NodeJS.ProcessEnv;
+}): RemoteProjectBinding {
+  const env = input.env ?? process.env;
+  const map = parseRemoteProjectMap(env);
+  const lookup = (candidate?: string): string | undefined => {
+    const clean = String(candidate ?? "").trim();
+    if (!clean) return undefined;
+    const stripped = clean.replace(/^(?:repo|github):/i, "");
+    const tail = shortRepoName(stripped);
+    for (const k of [clean, stripped, tail]) {
+      if (!k) continue;
+      const hit = map[k.toLowerCase()];
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+  const explicit = input.explicitRemoteProject?.trim();
+  if (explicit) {
+    const mapped = lookup(explicit);
+    if (mapped) return { project: mapped, fallbackProjectNames: [], strictProject: true, matchedVia: "env_map" };
+    const tail = shortRepoName(explicit);
+    return {
+      project: explicit,
+      fallbackProjectNames: tail ? [tail] : [],
+      strictProject: env.SUGENT_REMOTE_PROJECT_STRICT !== "0",
+      matchedVia: "explicit",
+    };
+  }
+  for (const key of [input.projectKey, input.remoteProjectSlug, input.displayName, input.workspaceHint]) {
+    const mapped = lookup(key);
+    if (mapped) return { project: mapped, fallbackProjectNames: [], strictProject: true, matchedVia: "env_map" };
+  }
+  const baseSlug = input.remoteProjectSlug?.trim() || input.displayName?.trim() || input.workspaceHint?.trim();
+  if (!baseSlug) return { fallbackProjectNames: [], strictProject: env.SUGENT_REMOTE_PROJECT_STRICT === "1" };
+  const fallbacks = Array.from(
+    new Set(
+      [shortRepoName(baseSlug), input.displayName?.trim(), input.workspaceHint?.trim()].filter(
+        (v): v is string => Boolean(v && v !== baseSlug),
+      ),
+    ),
+  );
+  return {
+    project: baseSlug,
+    fallbackProjectNames: fallbacks,
+    strictProject: env.SUGENT_REMOTE_PROJECT_STRICT !== "0",
+    matchedVia: "slug",
+  };
+}
+
 export function resolveDefaultAgyBinPath(homeDir = os.homedir(), env: NodeJS.ProcessEnv = process.env): string {
   const fromEnv = env.SUGENT_AGY_BIN?.trim();
   if (fromEnv) return fromEnv;
@@ -308,15 +406,41 @@ export function parseAgyStreamFinalOutcome(
   }
   let convId = convMatch?.[0];
   let assistantText = "";
+  let streamedDelta = "";
   let tailText = "";
   let pendingQuestion: { question: string; options: string[] } | undefined;
   let explicitError = "";
+  let resultStatusFailed = false;
 
   for (const obj of parsedLines) {
-    const cid = obj.conversationId ?? obj.conversation_id ?? obj.session_id ?? obj.sessionId;
+    const resObj = obj.result && typeof obj.result === "object" && !Array.isArray(obj.result)
+      ? (obj.result as Record<string, unknown>)
+      : undefined;
+    const stepObj = obj.step_update && typeof obj.step_update === "object" && !Array.isArray(obj.step_update)
+      ? (obj.step_update as Record<string, unknown>)
+      : undefined;
+    const cid =
+      obj.conversationId ??
+      obj.conversation_id ??
+      obj.session_id ??
+      obj.sessionId ??
+      resObj?.conversation_id ??
+      resObj?.conversationId ??
+      stepObj?.conversation_id ??
+      stepObj?.conversationId;
     if (!convId && typeof cid === "string" && cid.trim()) convId = cid.trim();
     if (typeof obj.result === "string" && obj.result.trim()) assistantText = obj.result.trim();
-    else if (typeof obj.text === "string" && obj.text.trim()) assistantText = obj.text.trim();
+    else if (resObj) {
+      const nestedText = resObj.response ?? resObj.text ?? resObj.message;
+      if (typeof nestedText === "string" && nestedText.trim()) assistantText = nestedText.trim();
+      if (typeof resObj.error === "string" && resObj.error.trim()) explicitError = resObj.error.trim();
+      if (typeof resObj.status === "string" && resObj.status.trim() && !/^(?:SUCCESS|OK|COMPLETED)$/i.test(resObj.status.trim())) {
+        resultStatusFailed = true;
+        if (!explicitError) explicitError = `agy status ${resObj.status.trim()}`;
+      }
+    } else if (stepObj && typeof stepObj.text_delta === "string" && stepObj.text_delta) {
+      streamedDelta += stepObj.text_delta;
+    } else if (typeof obj.text === "string" && obj.text.trim()) assistantText = obj.text.trim();
     else if (typeof obj.message === "string" && obj.message.trim()) assistantText = obj.message.trim();
     if (typeof obj.tail_text === "string" && obj.tail_text.trim()) tailText = obj.tail_text.trim();
     if (typeof obj.error === "string" && obj.error.trim()) explicitError = obj.error.trim();
@@ -329,15 +453,16 @@ export function parseAgyStreamFinalOutcome(
       pendingQuestion = { question: qObj.trim(), options: opts };
     }
   }
+  if (!assistantText && streamedDelta.trim()) assistantText = streamedDelta.trim();
 
-  if (exitCode !== 0) {
-    const errDetail = explicitError || firstMeaningfulLine(stderr) || firstMeaningfulLine(stdout) || `agy exit ${exitCode}`;
+  if (exitCode !== 0 || resultStatusFailed) {
+    const errDetail = explicitError || firstMeaningfulLine(stderr) || assistantText || firstMeaningfulLine(stdout) || `agy exit ${exitCode}`;
     return {
       ok: false,
-      exitCode,
+      exitCode: exitCode !== 0 ? exitCode : 1,
       ...(convId ? { conversationId: convId } : {}),
       runState: "error_blocked",
-      summary: errDetail,
+      summary: errDetail.slice(0, 280),
       stdout,
       stderr,
     };
@@ -376,6 +501,7 @@ before_logs = set(glob.glob(os.path.join(cli_dir, "cli-*.log")))
 ansi_re = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 uuid_re = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 resume_re = re.compile(r"--conversation=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
+proj_miss_re = re.compile(r'(?:cloud\s+)?project\s+"([^"]+)"\s+not found,\s*using the default project', re.I)
 pid, fd = pty.fork()
 if pid == 0:
     os.environ["TERM"] = "xterm-256color"
@@ -387,7 +513,7 @@ start = last_out = time.time()
 cid, emitted_cid, sent_at = "", False, 0.0
 step_next = step_done = saw_work = False
 exit_sent, confirm_sent, auth_fail_since = 0.0, False, 0.0
-probe_off, probe_at, snap_clean, abort_sig = -1, 0.0, "", False
+probe_off, probe_at, snap_clean, abort_sig, proj_miss_msg = -1, 0.0, "", False, ""
 exit_code = None
 def _fwd_sig(_signum, _frame):
     global abort_sig
@@ -424,6 +550,7 @@ while True:
         drain_fd()
         break
     new_logs = sorted(set(glob.glob(os.path.join(cli_dir, "cli-*.log"))) - before_logs)
+    ldata = ""
     if new_logs:
         try:
             with open(new_logs[-1], "r", errors="replace") as f: ldata = f.read()
@@ -432,10 +559,17 @@ while True:
                 if m: cid = m.group(1)
             if not sent_at and "Sending user message to conversation" in ldata: sent_at = now
         except OSError: pass
+    tail = strip_ansi(bytes(buf[-8192:]))
+    pm = proj_miss_re.search(ldata) or proj_miss_re.search(tail)
+    if pm:
+        proj_miss_msg = f"unknown project: {pm.group(1)} (agy tried to fall back to default CLI Project)"
+        sys.stderr.write(proj_miss_msg + "\n"); sys.stderr.flush()
+        try: os.kill(pid, signal.SIGTERM)
+        except OSError: pass
+        exit_code = 3; break
     if cid and not emitted_cid:
         print(json.dumps({"type": "system", "session_id": cid}), flush=True)
         emitted_cid = True
-    tail = strip_ansi(bytes(buf[-8192:]))
     if not step_next and "[Next]" in tail and now - start > 1.2:
         os.write(fd, b"\r"); step_next = True
     if not step_done and re.search(r"\[Previous\]\s+\[Done\]", tail) and now - start > 2.2:
@@ -493,14 +627,42 @@ if not already_json:
     if exit_code == 0:
         print(json.dumps({"type": "result", **({"session_id": cid} if cid else {}), **({"result": summary} if summary else {}), **({"tail_text": tail_text} if tail_text else {})}), flush=True)
     else:
-        err_msg = summary or f"agy exit {exit_code}"
-        sys.stderr.write(err_msg + "\n"); sys.stderr.flush()
-        print(json.dumps({"type": "result", **({"session_id": cid} if cid else {}), "error": err_msg}), flush=True)
+        err_msg = proj_miss_msg or summary or f"agy exit {exit_code}"
+        if not proj_miss_msg:
+            sys.stderr.write(err_msg + "\n"); sys.stderr.flush()
+        print(json.dumps({"type": "result", **({"session_id": cid} if cid and not proj_miss_msg else {}), "error": err_msg}), flush=True)
 sys.exit(exit_code)`;
 
 export function shouldUseInteractivePty(resolvedBin: string, params: AgyCliRunParams): boolean {
   if (typeof params.interactivePty === "boolean") return params.interactivePty;
   return Boolean(params.remoteAgent) && !/\.(?:mjs|js|cjs)$/i.test(resolvedBin);
+}
+
+function nextProjectRetryPlan(
+  callParams: AgyCliRunParams,
+  allowDefaultFallback: boolean,
+): { nextParams: AgyCliRunParams; nextAllowDefaultFallback: boolean } | { blockedMessage: string } | null {
+  if (!callParams.remoteAgent || !callParams.project) return null;
+  const remaining = (callParams.fallbackProjectNames ?? []).filter(
+    (c) => c.trim() && c.trim() !== callParams.project?.trim(),
+  );
+  if (remaining.length > 0) {
+    const [nextProj, ...rest] = remaining;
+    return {
+      nextParams: { ...callParams, project: nextProj, fallbackProjectNames: rest },
+      nextAllowDefaultFallback: allowDefaultFallback,
+    };
+  }
+  if (callParams.strictProject) {
+    return {
+      blockedMessage: `云端未找到匹配项目「${callParams.project}」，已阻止静默落入空白 CLI Project；请传精确云端项目名/UUID（remoteProject）或在 SUGENT_REMOTE_PROJECT_MAP 中配置映射。`,
+    };
+  }
+  if (!allowDefaultFallback) return null;
+  return {
+    nextParams: { ...callParams, project: undefined, fallbackProjectNames: [] },
+    nextAllowDefaultFallback: false,
+  };
 }
 
 function runStreamingAgySession(
@@ -575,15 +737,32 @@ function runStreamingAgySession(
         clearTimeout(handshakeTimer);
         clearTimeout(maxTimer);
         const exitCode = typeof code === "number" ? code : 1;
+        const retryPlan =
+          exitCode !== 0 && UNKNOWN_PROJECT_RE.test(`${stdout}\n${stderr}`)
+            ? nextProjectRetryPlan(callParams, allowProjectFallback)
+            : null;
+        if (retryPlan && "blockedMessage" in retryPlan) {
+          stderr = stderr ? `${stderr.trimEnd()}\n${retryPlan.blockedMessage}\n` : `${retryPlan.blockedMessage}\n`;
+        }
         if (!settled) {
-          if (exitCode !== 0 && allowProjectFallback && callParams.remoteAgent && callParams.project && UNKNOWN_PROJECT_RE.test(`${stdout}\n${stderr}`)) {
-            void attempt({ ...callParams, project: undefined }, false).then(resolve);
+          if (retryPlan && "nextParams" in retryPlan) {
+            void attempt(retryPlan.nextParams, retryPlan.nextAllowDefaultFallback).then(resolve);
             return;
           }
           finishHandshake(false, exitCode === 0, exitCode);
           return;
         }
-        if (settledAsync) void callParams.onBackgroundComplete?.(parseAgyStreamFinalOutcome(stdout, stderr, exitCode));
+        if (settledAsync) {
+          if (retryPlan && "nextParams" in retryPlan) {
+            void attempt(retryPlan.nextParams, retryPlan.nextAllowDefaultFallback).then((retryRes) => {
+              if (!retryRes.launchedAsync) {
+                void callParams.onBackgroundComplete?.(parseAgyStreamFinalOutcome(retryRes.stdout, retryRes.stderr, retryRes.exitCode));
+              }
+            });
+            return;
+          }
+          void callParams.onBackgroundComplete?.(parseAgyStreamFinalOutcome(stdout, stderr, exitCode));
+        }
       });
     });
   return attempt(params, true);
@@ -596,7 +775,7 @@ export function createExecFileAgyCliRunner(
   const defaultHostBin = path.join(os.homedir(), ".gemini", "bin", "agy");
   const resolvedBin = binPath?.trim() ? binPath.trim() : resolveDefaultAgyBinPath();
   const isLiveHostDefault = !binPath?.trim() || path.resolve(resolvedBin) === path.resolve(defaultHostBin);
-  const handshakeMs = Math.max(50, runnerOpts?.handshakeTimeoutMs ?? 6_000);
+  const handshakeMs = Math.max(50, runnerOpts?.handshakeTimeoutMs ?? 20_000);
   const maxTurnMs = Math.max(5_000, runnerOpts?.maxTurnTimeoutMs ?? 45 * 60_000);
 
   return {
@@ -607,10 +786,19 @@ export function createExecFileAgyCliRunner(
       if (params.backgroundStream || shouldUseInteractivePty(resolvedBin, params)) {
         return runStreamingAgySession(resolvedBin, params, handshakeMs, maxTurnMs);
       }
-      const args = buildSafeAgyCliArgv(params);
-      let res = await runExecFile(resolvedBin, args, 60_000, params.cwd);
-      if (res.exitCode !== 0 && params.remoteAgent && params.project && UNKNOWN_PROJECT_RE.test(`${res.stdout}\n${res.stderr}`)) {
-        res = await runExecFile(resolvedBin, buildSafeAgyCliArgv({ ...params, project: undefined }), 60_000, params.cwd);
+      let curParams = params;
+      let allowDefault = true;
+      let res = await runExecFile(resolvedBin, buildSafeAgyCliArgv(curParams), 60_000, curParams.cwd);
+      while (res.exitCode !== 0 && UNKNOWN_PROJECT_RE.test(`${res.stdout}\n${res.stderr}`)) {
+        const plan = nextProjectRetryPlan(curParams, allowDefault);
+        if (!plan) break;
+        if ("blockedMessage" in plan) {
+          res = { ...res, stderr: res.stderr ? `${res.stderr.trimEnd()}\n${plan.blockedMessage}\n` : `${plan.blockedMessage}\n` };
+          break;
+        }
+        curParams = plan.nextParams;
+        allowDefault = plan.nextAllowDefaultFallback;
+        res = await runExecFile(resolvedBin, buildSafeAgyCliArgv(curParams), 60_000, curParams.cwd);
       }
       const idMatch = res.stdout.match(UUID_RE);
       return {
@@ -677,6 +865,7 @@ export interface AntigravityDispatcherOptions {
   maxHops?: number;
   remoteOnly?: boolean;
   remoteLauncherAvailable?: boolean;
+  env?: NodeJS.ProcessEnv;
   nowIso?: () => string;
 }
 
@@ -716,12 +905,38 @@ export class AntigravityDispatcher {
   hasRemoteLauncherAvailable(): boolean {
     if (typeof this.opts.remoteLauncherAvailable === "boolean") return this.opts.remoteLauncherAvailable;
     if (this.opts.agyRunner) return true;
-    if (isTestRuntimeEnv()) return false;
+    if (isTestRuntimeEnv(this.opts.env)) return false;
     try {
       return fs.existsSync(this.resolvedAgyBinPath);
     } catch {
       return false;
     }
+  }
+
+  hasLocalAgyCliAvailable(): boolean {
+    if (this.opts.agyRunner) return true;
+    if (isTestRuntimeEnv(this.opts.env)) return false;
+    try {
+      return fs.existsSync(this.resolvedAgyBinPath);
+    } catch {
+      return false;
+    }
+  }
+
+  private hasAgentApiEnv(): boolean {
+    const env = this.opts.env ?? process.env;
+    return Boolean(env.ANTIGRAVITY_LS_ADDRESS?.trim());
+  }
+
+  /**
+   * Under standalone daemons (e.g. macOS launchd edge-tentacle), `ANTIGRAVITY_LS_ADDRESS`
+   * is not injected, so `agentapi` always fails with "ANTIGRAVITY_LS_ADDRESS is not set".
+   * Prefer standalone `agy` CLI automatically unless a custom AgentApiRunner was injected.
+   */
+  private shouldPreferAgyForLocal(): boolean {
+    if (this.opts.runner) return false;
+    if (this.hasAgentApiEnv()) return false;
+    return this.hasLocalAgyCliAvailable();
   }
 
   private allowedRoots(): string[] {
@@ -792,10 +1007,14 @@ export class AntigravityDispatcher {
     conversationId: string;
     content: string;
     title?: string;
+    workspacePath?: string;
+    projectKey?: string;
+    workspaceHint?: string;
     hopCount?: number;
     parentTrigger?: PersonalTrigger;
     remoteAgent?: boolean;
     remoteProject?: string;
+    strictProject?: boolean;
     executionMode?: AgyExecutionMode;
     backgroundStream?: boolean;
     onBackgroundComplete?: (res: AgyBackgroundCompleteResult) => void | Promise<void>;
@@ -808,20 +1027,37 @@ export class AntigravityDispatcher {
     if (this.opts.remoteOnly && !input.remoteAgent) {
       return { ok: false, roundId, hopCount, maxHops: this.maxHops, errorCode: "REMOTE_ONLY_ENFORCED", message: "当前节点启用云端只发保护（remoteOnly），禁止在本地执行编码会话。" };
     }
-    if (input.remoteAgent) {
+    const useAgyResume = Boolean(input.remoteAgent || this.shouldPreferAgyForLocal());
+    if (useAgyResume) {
+      if (!input.remoteAgent && input.workspacePath && !this.isWorkspaceAllowed(input.workspacePath)) {
+        return { ok: false, roundId, hopCount, maxHops: this.maxHops, errorCode: "WORKSPACE_NOT_ALLOWED", message: `目录 ${input.workspacePath} 不在允许的工作区白名单内。` };
+      }
+      const resolvedWorkspace = !input.remoteAgent && input.workspacePath ? uriToFsPath(input.workspacePath) : undefined;
+      const target: DispatchOutcome["executionTarget"] = input.remoteAgent ? "antigravity_remote_sandbox" : "local_antigravity";
+      const remoteBinding = input.remoteAgent
+        ? resolveRemoteProjectBinding({
+            ...(input.remoteProject ? { explicitRemoteProject: input.remoteProject } : {}),
+            ...(input.projectKey ? { projectKey: input.projectKey } : {}),
+            ...(input.workspaceHint ? { workspaceHint: input.workspaceHint } : {}),
+            env: this.opts.env ?? process.env,
+          })
+        : undefined;
       this.opts.causalLedger?.append({ roundId, kind: "worker_claimed", at: this.nowIsoFn(), workerId: input.conversationId, modelRole: "executor" });
       const res = await this.agyRunner.runAgySession({
         prompt: input.content,
         conversationId: input.conversationId,
-        remoteAgent: true,
-        ...(input.remoteProject ? { project: input.remoteProject } : {}),
+        remoteAgent: Boolean(input.remoteAgent),
+        ...(remoteBinding?.project ? { project: remoteBinding.project } : {}),
+        ...(remoteBinding?.fallbackProjectNames.length ? { fallbackProjectNames: remoteBinding.fallbackProjectNames } : {}),
+        ...(input.remoteAgent && (input.strictProject ?? remoteBinding?.strictProject) ? { strictProject: true } : {}),
         ...(input.executionMode ? { mode: input.executionMode } : {}),
+        ...(resolvedWorkspace ? { cwd: resolvedWorkspace } : {}),
         ...(input.backgroundStream ? { backgroundStream: true } : {}),
         ...(input.onBackgroundComplete ? { onBackgroundComplete: input.onBackgroundComplete } : {}),
       });
       if (!res.ok) {
         const detail = firstMeaningfulLine(res.stderr || res.stdout);
-        return { ok: false, roundId, hopCount, maxHops: this.maxHops, conversationId: input.conversationId, executionTarget: "antigravity_remote_sandbox", errorCode: "AGENTAPI_FAILED", message: `agy --remote-agent 退出码 ${res.exitCode}${detail ? `：${detail}` : ""}` };
+        return { ok: false, roundId, hopCount, maxHops: this.maxHops, conversationId: input.conversationId, executionTarget: target, errorCode: "AGENTAPI_FAILED", message: `${input.remoteAgent ? "agy --remote-agent" : "agy"} 退出码 ${res.exitCode}${detail ? `：${detail}` : ""}` };
       }
       if (!res.launchedAsync && input.onBackgroundComplete) {
         const parsed = parseAgyStreamFinalOutcome(res.stdout, res.stderr, res.exitCode);
@@ -830,8 +1066,8 @@ export class AntigravityDispatcher {
           conversationId: parsed.conversationId ?? res.conversationId ?? input.conversationId,
         });
       }
-      this.opts.causalLedger?.append({ roundId, kind: "round_completed", at: this.nowIsoFn(), outcome: "done", summary: `已在云端沙盒续传会话 ${input.conversationId}` });
-      return { ok: true, roundId, hopCount, maxHops: this.maxHops, conversationId: res.conversationId ?? input.conversationId, ...(res.launchedAsync ? { launchedAsync: true } : {}), executionTarget: "antigravity_remote_sandbox" };
+      this.opts.causalLedger?.append({ roundId, kind: "round_completed", at: this.nowIsoFn(), outcome: "done", summary: `已在${input.remoteAgent ? "云端沙盒" : "本地 agy"}续传会话 ${input.conversationId}` });
+      return { ok: true, roundId, hopCount, maxHops: this.maxHops, conversationId: res.conversationId ?? input.conversationId, ...(res.launchedAsync ? { launchedAsync: true } : {}), executionTarget: target };
     }
 
     const meta = await this.runner.getConversationMetadata(input.conversationId);
@@ -859,12 +1095,15 @@ export class AntigravityDispatcher {
     prompt: string;
     workspacePath?: string;
     additionalWorkspacePaths?: readonly string[];
+    projectKey?: string;
+    workspaceHint?: string;
     model?: "flash_lite" | "flash" | "pro" | string;
     title?: string;
     profile?: string;
     executionMode?: AgyExecutionMode;
     remoteAgent?: boolean;
     remoteProject?: string;
+    strictProject?: boolean;
     backgroundStream?: boolean;
     onBackgroundComplete?: (res: AgyBackgroundCompleteResult) => void | Promise<void>;
     hopCount?: number;
@@ -890,13 +1129,23 @@ export class AntigravityDispatcher {
       }
     }
     const resolvedWorkspace = input.workspacePath ? uriToFsPath(input.workspacePath) : undefined;
-    const useAgyCli = Boolean(input.remoteAgent || extraDirs.length > 0 || input.executionMode === "plan");
+    const useAgyCli = Boolean(input.remoteAgent || extraDirs.length > 0 || input.executionMode === "plan" || this.shouldPreferAgyForLocal());
     if (useAgyCli) {
+      const remoteBinding = input.remoteAgent
+        ? resolveRemoteProjectBinding({
+            ...(input.remoteProject ? { explicitRemoteProject: input.remoteProject } : {}),
+            ...(input.projectKey ? { projectKey: input.projectKey } : {}),
+            ...(input.workspaceHint ? { workspaceHint: input.workspaceHint } : {}),
+            env: this.opts.env ?? process.env,
+          })
+        : undefined;
       this.opts.causalLedger?.append({ roundId, kind: "worker_claimed", at: this.nowIsoFn(), workerId: input.remoteAgent ? "agy-remote-agent" : "agy-cli", modelRole: "executor" });
       const res = await this.agyRunner.runAgySession({
         prompt: input.prompt,
         remoteAgent: Boolean(input.remoteAgent),
-        ...(input.remoteProject ? { project: input.remoteProject } : {}),
+        ...(remoteBinding?.project ? { project: remoteBinding.project } : {}),
+        ...(remoteBinding?.fallbackProjectNames.length ? { fallbackProjectNames: remoteBinding.fallbackProjectNames } : {}),
+        ...(input.remoteAgent && (input.strictProject ?? remoteBinding?.strictProject) ? { strictProject: true } : {}),
         ...(input.executionMode ? { mode: input.executionMode } : {}),
         ...(input.model ? { model: input.model } : {}),
         ...(resolvedWorkspace && !input.remoteAgent ? { cwd: resolvedWorkspace } : {}),
@@ -928,6 +1177,21 @@ export class AntigravityDispatcher {
     });
     if (res.exitCode !== 0) {
       const detail = firstMeaningfulLine(`${res.stderr ?? ""}\n${res.stdout ?? ""}`);
+      if (!this.opts.runner && this.hasLocalAgyCliAvailable() && /ANTIGRAVITY_LS_ADDRESS|ENOENT|connection refused/i.test(`${res.stderr ?? ""}\n${res.stdout ?? ""}`)) {
+        const agyFallback = await this.agyRunner.runAgySession({
+          prompt: input.prompt,
+          remoteAgent: false,
+          ...(input.executionMode ? { mode: input.executionMode } : {}),
+          ...(input.model ? { model: input.model } : {}),
+          ...(resolvedWorkspace ? { cwd: resolvedWorkspace } : {}),
+          ...(input.backgroundStream ? { backgroundStream: true } : {}),
+          ...(input.onBackgroundComplete ? { onBackgroundComplete: input.onBackgroundComplete } : {}),
+        });
+        if (agyFallback.ok) {
+          this.opts.causalLedger?.append({ roundId, kind: "round_completed", at: this.nowIsoFn(), outcome: "done", summary: `agentapi 不可用，已回退本地 agy 拉起会话 ${agyFallback.conversationId ?? ""}`.trim() });
+          return { ok: true, roundId, hopCount, maxHops: this.maxHops, executionTarget: "local_antigravity", ...(agyFallback.launchedAsync ? { launchedAsync: true } : {}), ...(agyFallback.conversationId ? { conversationId: agyFallback.conversationId } : {}) };
+        }
+      }
       return { ok: false, roundId, hopCount, maxHops: this.maxHops, errorCode: "AGENTAPI_FAILED", message: `agentapi new-conversation 退出码 ${res.exitCode}${detail ? `：${detail}` : ""}` };
     }
     this.opts.causalLedger?.append({ roundId, kind: "round_completed", at: this.nowIsoFn(), outcome: "done", summary: `已拉起新会话 ${res.conversationId ?? ""}`.trim() });

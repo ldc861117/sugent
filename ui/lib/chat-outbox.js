@@ -7,6 +7,8 @@ export const DEFAULT_STREAM_RETRY_DELAYS_MS = Object.freeze([1500, 2500, 4000, 5
 export const DEFAULT_GET_RETRY_DELAYS_MS = Object.freeze([1200, 2500, 4000]);
 export const DEFAULT_SSE_IDLE_TIMEOUT_MS = 45_000;
 export const DEFAULT_STREAM_CONNECT_TIMEOUT_MS = 30_000;
+export const DEFAULT_STOP_REQUEST_TIMEOUT_MS = 8_000;
+export const DEFAULT_STOP_SETTLE_TIMEOUT_MS = 12_000;
 
 export class SseStreamStalledError extends Error {
   constructor(message = "SSE stream stalled without heartbeat", meta = {}) {

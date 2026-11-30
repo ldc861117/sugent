@@ -12,6 +12,8 @@ import { DeliveredFiles } from "../components/files.js";
 import { GuideChecklist, MediaDemo } from "../components/guide.js";
 import { api, attachChat, streamChat } from "../lib/api.js";
 import {
+  DEFAULT_STOP_REQUEST_TIMEOUT_MS,
+  DEFAULT_STOP_SETTLE_TIMEOUT_MS,
   attachServerTrailingRetry,
   clearChatOutbox,
   enqueueChatOutbox,
@@ -259,6 +261,8 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   const permRef = useRef(null);
   // 正在跟的那条消息的事件流 { ac, local }：同一时刻只跟一条，切走时断开（消息在服务端照常处理）
   const following = useRef(null);
+  const stopTimerRef = useRef(null);
+  const dismissedTurns = useRef(new Set());
   const stallReattachCount = useRef(0);
   const mounted = useRef(true);
   const lastUser = useRef("");
@@ -340,14 +344,15 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       if (reply && reply.at >= ended.since) reply.workedMs = ended.ms;
       const cards = (d.pending || []).map((a) => ({ kind: "prompt", id: "p" + a.id, requestId: a.id, prompt: "" }));
       // 进行中的消息（切走前、刷新前或别的窗口发的）：显示用户消息和到目前为止的回复，再接上它继续更新。
-      // 已经在跟一条了（本页刚发的）就保留本页的那几项，不重复接；连续断流超过上限则不再死循环重连
-      const turns = following.current || stallReattachCount.current >= 2 ? [] : d.live || [];
+      // 已经在跟一条了（本页刚发的）就保留本页的那几项，不重复接；连续断流超过上限或已手动强解的僵尸回合不再重接
+      const serverLive = (d.live || []).filter((lt) => !dismissedTurns.current.has(lt.id));
+      const turns = following.current || stallReattachCount.current >= 2 ? [] : serverLive;
       turns.forEach((t, i) => list.push(...liveItems(t, i === 0 ? cards : [])));
       if (!turns.length && !following.current) list.push(...cards);
       const activeLocalOutboxIds = following.current?.outboxId ? [following.current.outboxId] : [];
       const { extraItems } = reconcileChatOutbox(bot.id, {
         messages: d.messages || [],
-        live: d.live || [],
+        live: serverLive,
         activeLocalOutboxIds,
         fallbackErrorText: t("chat.error.interruptedRetry"),
       });
@@ -375,6 +380,10 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     requestAnimationFrame(() => ta.current?.focus());
     return () => {
       mounted.current = false;
+      if (stopTimerRef.current) {
+        clearTimeout(stopTimerRef.current);
+        stopTimerRef.current = null;
+      }
       following.current?.ac.abort();
     };
   }, [load]);
@@ -440,12 +449,39 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
 
   const patchLive = (id, fn) => mounted.current && setItems((l) => (l || []).map((it) => (it.id === id ? fn(it) : it)));
 
+  const clearStopTimer = () => {
+    if (stopTimerRef.current) {
+      clearTimeout(stopTimerRef.current);
+      stopTimerRef.current = null;
+    }
+  };
+
+  const forceUnlockFollow = (f, reasonText) => {
+    clearStopTimer();
+    if (!f || following.current !== f) return;
+    if (f.turn) dismissedTurns.current.add(f.turn);
+    f.local = true;
+    f.forceStopped = true;
+    if (reasonText) f.forceStopReason = reasonText;
+    f.ac.abort();
+  };
+
+  const armStopSettleGuard = (f, timeoutMs = DEFAULT_STOP_SETTLE_TIMEOUT_MS) => {
+    clearStopTimer();
+    if (!f) return;
+    stopTimerRef.current = setTimeout(() => {
+      stopTimerRef.current = null;
+      forceUnlockFollow(f, t("chat.error.stopTimedOut"));
+    }, timeoutMs);
+  };
+
   /**
    * 跟着一条消息走到结束：本页发出的（chat/stream）和接上的（chat/live）事件一样。返回最后的回复文字；
    * 切走了（组件卸载、事件流被断开）返回 null。liveId 是回复那一项，turn 是这条消息的几项共用的标记。
    */
   const follow = async (liveId, turn, open, outboxId, opts) => {
-    const f = { ac: new AbortController(), local: false, turn, outboxId };
+    clearStopTimer();
+    const f = { ac: new AbortController(), local: false, forceStopped: false, forceStopReason: "", turn, outboxId };
     following.current = f;
     setGenerating(true);
     let finalText = "";
@@ -465,7 +501,10 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
             finalText = d.text;
             patchLive(liveId, (it) => ({ ...it, reconnecting: 0, text: d.text, interim: d.interim || [], files: d.files || [], activity: d.steps, startedAt: d.startedAt }));
             d.prompts.forEach(card);
-            if (d.stopping && mounted.current) setStopping(true);
+            if (d.stopping && mounted.current) {
+              setStopping(true);
+              armStopSettleGuard(f, DEFAULT_STOP_SETTLE_TIMEOUT_MS);
+            }
           },
           text: (d) => {
             stallReattachCount.current = 0;
@@ -491,7 +530,11 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
             markDone(isMediaFile(d.name) ? "media" : "hands");
             patchLive(liveId, (it) => ({ ...it, files: addFile(it.files, d) }));
           },
-          stopping: () => mounted.current && setStopping(true),
+          stopping: () => {
+            if (!mounted.current) return;
+            setStopping(true);
+            armStopSettleGuard(f, DEFAULT_STOP_SETTLE_TIMEOUT_MS);
+          },
           error: (d) => {
             finalText = "⚠️ " + (d.message || t("common.error"));
           },
@@ -506,8 +549,13 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
         finalText = "⚠️ " + e.message;
       }
     }
+    clearStopTimer();
     if (following.current === f) following.current = null;
     if (!mounted.current || (f.ac.signal.aborted && !f.local)) return null;
+    if (f.forceStopped && !finalText) {
+      finalText = "⚠️ " + (f.forceStopReason || t("chat.error.stopTimedOut"));
+    }
+    if (f.forceStopped) opts?.onForceStopped?.();
     setGenerating(false);
     setStopping(false);
     return finalText;
@@ -518,22 +566,37 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     if (following.current) return;
     stick.current = true;
     let stalled = false;
+    let forceStopped = false;
     const finalText = await follow("a" + t.id, t.id, (h, signal) => attachChat(bot.id, t.id, h, signal), undefined, {
       onStalled: () => {
         stalled = true;
+      },
+      onForceStopped: () => {
+        forceStopped = true;
       },
     });
     reloadAfter.current = false;
     if (finalText === null) return;
     if (stalled) stallReattachCount.current += 1;
     else stallReattachCount.current = 0;
+    if (forceStopped) {
+      setItems((l) =>
+        (l || []).map((it) =>
+          it.id === "a" + t.id
+            ? { ...it, live: false, workedMs: Date.now() - (it.startedAt || t.startedAt), text: errText(finalText) }
+            : it.turn === t.id
+              ? { ...it, turn: undefined }
+              : it,
+        ),
+      );
+    }
     if (isError(finalText)) {
       setCue({ kind: "error", at: Date.now() });
       failed(errText(finalText));
     } else if (finalText && bot.id === "default") {
       setCue({ kind: "done", at: Date.now(), notice: plainSnippet(finalText).slice(0, 48) });
     }
-    load({ since: t.startedAt, ms: Date.now() - t.startedAt });
+    if (!forceStopped) load({ since: t.startedAt, ms: Date.now() - t.startedAt });
   };
   attachRef.current = attach;
 
@@ -752,27 +815,41 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   };
 
   /**
-   * 停止：交给服务端（/conversations/:id/stop），纯对话、排队中、等代理启动、代理回合、接上的消息都是这一条路；
-   * 事件流照常收到"已中止"再结束。代理要重启进程，可能要几秒，这期间显示"正在停止…"。
+   * 停止：交给服务端（/conversations/:id/stop），并设请求超时与服务端收尾兜底定时器；
+   * 再次点击停止（或再按 Esc）会立即强制解除前端锁定，避免服务端假死或重启时界面永远卡在"正在停止…"。
    */
   const stop = async () => {
-    if (stopping || !following.current) return;
+    const f = following.current;
+    if (!f) {
+      clearStopTimer();
+      setStopping(false);
+      setGenerating(false);
+      return;
+    }
+    if (stopping) {
+      forceUnlockFollow(f, t("chat.error.stopTimedOut"));
+      return;
+    }
     setStopping(true);
+    armStopSettleGuard(f, DEFAULT_STOP_SETTLE_TIMEOUT_MS);
     try {
-      const r = await api(`/conversations/${encodeURIComponent(convId.current || `${bot.id}:web:console`)}/stop`, { method: "POST", body: {} });
-      // 服务端已经没有在处理的了（刚好结束）：事件流马上会收尾；万一没有，几秒后在本页收尾
-      if (!r.stopped) {
-        const f = following.current;
-        setTimeout(() => {
-          if (f && following.current === f) {
-            f.local = true;
-            f.ac.abort();
-          }
-        }, 3000);
+      const r = await api(`/conversations/${encodeURIComponent(convId.current || `${bot.id}:web:console`)}/stop`, {
+        method: "POST",
+        body: {},
+        timeoutMs: DEFAULT_STOP_REQUEST_TIMEOUT_MS,
+      });
+      // 服务端已经没有在处理的了（刚好结束）：事件流马上会收尾；否则保留 12s 兜底，绝不永久锁死
+      if (following.current === f) {
+        armStopSettleGuard(f, r?.stopped ? DEFAULT_STOP_SETTLE_TIMEOUT_MS : 2500);
       }
     } catch (e) {
-      if (mounted.current) setStopping(false);
-      failed(t("chat.error.stopFailed", { error: e.message }));
+      const msg = isSseStreamStalledError(e) || isTransientGatewayError(e) ? t("chat.error.stopTimedOut") : t("chat.error.stopFailed", { error: e.message });
+      if (following.current === f) forceUnlockFollow(f, msg);
+      else if (mounted.current) {
+        clearStopTimer();
+        setStopping(false);
+      }
+      failed(msg);
     }
   };
   const loadActivity = (mid) => () => api(`/conversations/${encodeURIComponent(convId.current)}/messages/${mid}/activity`).then((d) => d.steps);
@@ -1064,8 +1141,8 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
           ? html`<button type="button" class="send" aria-label=${t("chat.composer.steer")} title=${t("chat.composer.steerTitle", { key: sendKey === "mod" ? MOD_ENTER : "Enter" })} onMouseDown=${keepFocus} onClick=${() => send()}><${Icon} name="up" size="md" strong /></button>`
           : null}
         ${generating
-          ? html`<button type="button" class="send stop" aria-label=${stopping ? t("chat.composer.stopping") : t("chat.composer.stop")} title=${stopping ? t("chat.composer.stopping") : t("chat.composer.stopTitle")}
-              disabled=${stopping} aria-busy=${stopping} onMouseDown=${keepFocus} onClick=${stop}>${stopping ? html`<${Spinner} />` : html`<${Icon} name="stop" size="md" />`}</button>`
+          ? html`<button type="button" class="send stop" aria-label=${stopping ? t("chat.composer.stopping") : t("chat.composer.stop")} title=${stopping ? t("chat.composer.forceStopTitle") : t("chat.composer.stopTitle")}
+              aria-busy=${stopping} onMouseDown=${keepFocus} onClick=${stop}>${stopping ? html`<${Spinner} />` : html`<${Icon} name="stop" size="md" />`}</button>`
           : html`<button type="button" class=${`send${sentOnce.current ? " back" : ""}`} aria-label=${t("chat.composer.send")} title=${t("chat.composer.sendTitle", { key: sendKey === "mod" ? MOD_ENTER : "Enter" })} disabled=${!canSendNow} onMouseDown=${keepFocus} onClick=${() => send()}><${Icon} name="up" size="md" strong /></button>`}
         </div>
       </div>

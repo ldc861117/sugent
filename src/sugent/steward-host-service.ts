@@ -22,6 +22,7 @@ import {
 import {
   AntigravityDispatcher,
   PrivacyFilteredOpsProjectionSink,
+  resolveRemoteProjectBinding,
   type AgentApiRunner,
   type AgyCliRunner,
   type DispatchOutcome,
@@ -32,6 +33,7 @@ import {
   auditMultiRepoCloseout,
   decideExecutionEnvironment,
   inspectMultiRepoPreflight,
+  isCloudTargetNodeId,
   planAntigravityDelegation,
   type AntigravityDelegationMode,
 } from "./director-synergy-orchestrator.js";
@@ -1231,6 +1233,7 @@ export class SugentStewardHostService {
             prompt: args.prompt,
             ...(args.projectQuery ? { projectQuery: args.projectQuery } : {}),
             ...(args.nodeId ? { targetNodeId: args.nodeId } : {}),
+            ...(args.remoteProject ? { remoteProject: args.remoteProject } : {}),
           },
           isGroup: false,
           isObserveRule: false,
@@ -3419,6 +3422,8 @@ export class SugentStewardHostService {
 
   dispatchEdgeAntigravity(input: {
     targetNodeId?: string;
+    explicitTarget?: "local" | "cloud" | "auto";
+    remoteProject?: string;
     mode?: "new" | "resume";
     title: string;
     prompt: string;
@@ -3465,12 +3470,19 @@ export class SugentStewardHostService {
       recentOwnerTurns: this.recentStewardTurns.filter((t) => t.role === "user").map((t) => t.content),
       nowIso: this.nowIsoFn(),
       ...(input.cloudUnmountedProjectKeys ? { cloudUnmountedProjectKeys: input.cloudUnmountedProjectKeys } : {}),
+      ...(input.targetNodeId ? { targetNodeId: input.targetNodeId } : {}),
+      ...(input.explicitTarget ? { explicitTarget: input.explicitTarget } : {}),
     });
     const remoteDirect =
       envDecision.target === "antigravity_remote_sandbox" && this.dispatcher.hasRemoteLauncherAvailable();
-    const targetNodeId = remoteDirect
-      ? "cloud-hub"
-      : (input.targetNodeId?.trim() || primaryProj?.nodeId || primaryProj?.nodes?.[0] || nodes.find((n) => n.online)?.nodeId || "local-mac");
+    const requestedNode = input.targetNodeId?.trim();
+    const effectiveEdgeNode =
+      (requestedNode && !isCloudTargetNodeId(requestedNode) ? requestedNode : undefined) ||
+      primaryProj?.nodeId ||
+      primaryProj?.nodes?.[0] ||
+      nodes.find((n) => n.online)?.nodeId ||
+      "local-mac";
+    const targetNodeId = remoteDirect ? "cloud-hub" : effectiveEdgeNode;
     const action = input.mode === "resume" && input.conversationId ? "dispatch_antigravity_resume" : "dispatch_antigravity_new";
     if (envDecision.target === "defer_until_local_online" || envDecision.target === "defer_dirty_local_protection") {
       return {
@@ -3484,6 +3496,21 @@ export class SugentStewardHostService {
         message: envDecision.reasonText,
       };
     }
+    const resolvedRemote =
+      envDecision.target === "antigravity_remote_sandbox"
+        ? resolveRemoteProjectBinding({
+            ...(input.remoteProject ? { explicitRemoteProject: input.remoteProject } : {}),
+            ...(primaryProj?.projectKey
+              ? { projectKey: primaryProj.projectKey }
+              : input.projectQuery
+                ? { projectKey: input.projectQuery }
+                : {}),
+            ...(primaryProj?.displayName ? { displayName: primaryProj.displayName } : {}),
+            ...(input.workspaceHint ? { workspaceHint: input.workspaceHint } : {}),
+            ...(envDecision.remoteProject ? { remoteProjectSlug: envDecision.remoteProject } : {}),
+          })
+        : undefined;
+    const effectiveRemoteProject = resolvedRemote?.project ?? envDecision.remoteProject;
     const command = this.edgeHub.enqueueCommand({
       targetNodeId,
       action,
@@ -3492,7 +3519,7 @@ export class SugentStewardHostService {
       summary: input.prompt.slice(0, 200),
       delegationMode: delegationPlan.mode,
       executionTarget: envDecision.target === "antigravity_remote_sandbox" ? "antigravity_remote_sandbox" : "local_antigravity",
-      ...(envDecision.remoteProject ? { remoteProject: envDecision.remoteProject } : {}),
+      ...(effectiveRemoteProject ? { remoteProject: effectiveRemoteProject } : {}),
       ...(delegationPlan.additionalWorkspaceHints.length ? { additionalWorkspaceHints: delegationPlan.additionalWorkspaceHints } : {}),
       ...(primaryProj?.projectKey ? { projectKey: primaryProj.projectKey } : (input.projectQuery ? { projectKey: input.projectQuery } : {})),
       ...(input.conversationId ? { conversationId: input.conversationId } : {}),
@@ -4767,11 +4794,18 @@ export class SugentStewardHostService {
         ...(typeof args.projectQuery === "string" && args.projectQuery.trim() ? [args.projectQuery.trim()] : []),
         ...extraProjs,
       ];
+      const rawTarget = typeof args.executionTarget === "string" ? args.executionTarget.trim().toLowerCase() : "";
+      const explicitTarget =
+        rawTarget === "cloud" || rawTarget === "local" || rawTarget === "auto"
+          ? (rawTarget as "cloud" | "local" | "auto")
+          : undefined;
       return this.dispatchDirectorCoding({
         title,
         prompt,
         ...(projList.length > 0 ? { projectQuery: projList[0], projectQueries: projList } : {}),
         ...(typeof args.targetNodeId === "string" && args.targetNodeId.trim() ? { targetNodeId: args.targetNodeId.trim() } : {}),
+        ...(explicitTarget ? { explicitTarget } : {}),
+        ...(typeof args.remoteProject === "string" && args.remoteProject.trim() ? { remoteProject: args.remoteProject.trim() } : {}),
       });
     }
     if (op === "director_synergy") {
@@ -5011,6 +5045,8 @@ export class SugentStewardHostService {
             title: params.title,
             remoteAgent: true,
             ...(params.remoteProject ? { remoteProject: params.remoteProject } : {}),
+            ...(params.projectKey ? { projectKey: params.projectKey } : {}),
+            ...(params.workspaceHint ? { workspaceHint: params.workspaceHint } : {}),
             ...(params.executionMode ? { executionMode: params.executionMode } : {}),
             backgroundStream: true,
             onBackgroundComplete,
@@ -5020,6 +5056,8 @@ export class SugentStewardHostService {
             title: params.title,
             remoteAgent: true,
             ...(params.remoteProject ? { remoteProject: params.remoteProject } : {}),
+            ...(params.projectKey ? { projectKey: params.projectKey } : {}),
+            ...(params.workspaceHint ? { workspaceHint: params.workspaceHint } : {}),
             executionMode: params.executionMode ?? "accept-edits",
             backgroundStream: true,
             onBackgroundComplete,
@@ -5107,18 +5145,43 @@ export class SugentStewardHostService {
     if (this.dispatcher.hasRemoteLauncherAvailable()) {
       const cmdId = res.command.id;
       const isResume = input.mode === "resume" && Boolean(input.conversationId);
+      const effectiveRemoteProject = res.command.remoteProject ?? res.envDecision.remoteProject;
       const remoteLaunch = await this.launchOrResumeRemoteSandboxCommand({
         cmdId,
         mode: isResume ? "resume" : "new",
         ...(input.conversationId ? { conversationId: input.conversationId } : {}),
         prompt: isResume ? input.prompt : (res.delegationPlan?.clientBriefPrompt ?? input.prompt),
         title: input.title,
-        ...(res.envDecision.remoteProject ? { remoteProject: res.envDecision.remoteProject } : {}),
+        ...(effectiveRemoteProject ? { remoteProject: effectiveRemoteProject } : {}),
         executionMode: res.delegationPlan?.agyMode ?? "accept-edits",
         ...(res.command.projectKey ? { projectKey: res.command.projectKey } : {}),
         ...(res.command.workspaceHint ? { workspaceHint: res.command.workspaceHint } : {}),
       });
       if (!remoteLaunch.ok) {
+        const onlineEdge = res.nodes.find((n) => n.online && !isCloudTargetNodeId(n.nodeId));
+        if (onlineEdge) {
+          const relayCmd = this.edgeHub.enqueueCommand({
+            targetNodeId: onlineEdge.nodeId,
+            action: isResume ? "dispatch_antigravity_resume" : "dispatch_antigravity_new",
+            title: res.command.title,
+            prompt: isResume ? input.prompt : (res.delegationPlan?.clientBriefPrompt ?? input.prompt),
+            summary: `云端中枢直发未就绪，自动改由在线节点 ${onlineEdge.nodeId} 拉起 Antigravity Remote`,
+            delegationMode: res.delegationPlan?.mode ?? "fast_fix",
+            executionTarget: "antigravity_remote_sandbox",
+            ...(effectiveRemoteProject ? { remoteProject: effectiveRemoteProject } : {}),
+            ...(res.command.projectKey ? { projectKey: res.command.projectKey } : {}),
+            ...(res.command.workspaceHint ? { workspaceHint: res.command.workspaceHint } : {}),
+            ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+          });
+          return {
+            ...res,
+            ok: true,
+            command: relayCmd,
+            relayedViaEdge: onlineEdge.nodeId,
+            remoteLaunch,
+            message: `云端中枢直发暂未就绪（${remoteLaunch.message ?? remoteLaunch.errorCode ?? "failed"}），已自动交由在线触手 ${onlineEdge.nodeId} 拉起 Antigravity Remote 云端沙盒（指令号 ${relayCmd.id}）。`,
+          };
+        }
         return {
           ...res,
           ok: false,

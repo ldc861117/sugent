@@ -37,6 +37,7 @@ export function opEvent(op: OutboundOp): [string, unknown] | undefined {
  */
 export class SseReply implements ReplySession {
   private closed = false;
+  private beat: NodeJS.Timeout | undefined;
   text = "";
 
   constructor(private res: http.ServerResponse) {
@@ -46,10 +47,16 @@ export class SseReply implements ReplySession {
       "x-accel-buffering": "no",
       connection: "keep-alive",
     });
-    res.on("close", () => (this.closed = true));
+    res.on("close", () => {
+      this.closed = true;
+      if (this.beat) {
+        clearInterval(this.beat);
+        this.beat = undefined;
+      }
+    });
     // 代理回合可能长时间没有输出：定期发注释行，避免中间层断开空闲连接
-    const beat = setInterval(() => this.raw(": keep-alive\n\n"), 15_000);
-    res.on("close", () => clearInterval(beat));
+    this.beat = setInterval(() => this.raw(": keep-alive\n\n"), 15_000);
+    this.beat.unref?.();
   }
 
   get isClosed(): boolean {
@@ -72,6 +79,10 @@ export class SseReply implements ReplySession {
   }
 
   end(event: "done" | "error", data: unknown): void {
+    if (this.beat) {
+      clearInterval(this.beat);
+      this.beat = undefined;
+    }
     this.send(event, data);
     if (!this.closed && !this.res.writableEnded) this.res.end();
   }
