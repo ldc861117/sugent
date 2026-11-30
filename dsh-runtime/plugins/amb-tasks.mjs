@@ -134,7 +134,7 @@ export function apply(ctx) {
       parameters: {
         title: { type: 'string', required: true, description: 'Short, e.g. 看 X 价格.' },
         instruction: { type: 'string', required: true, description: 'The user\'s words, verbatim.' },
-        schedule: { type: 'string', required: true, description: 'Local time: once YYYY-MM-DD HH:MM | daily HH:MM | weekdays HH:MM | weekly mon,thu HH:MM | every 30m | cron M H DOM MON DOW' },
+        schedule: { type: 'string', required: true, description: 'Local time: in 3m | once YYYY-MM-DD HH:MM | daily HH:MM | weekdays HH:MM | weekly mon,thu HH:MM | every 30m | cron M H DOM MON DOW' },
         kind: { type: 'string', enum: ['check', 'remind'] },
         mode: { type: 'string', enum: ['act', 'observe'], description: 'observe only when the user wants to watch first (先观察): it only records what it would say.' },
         message: { type: 'string', description: 'remind: the line to send.' },

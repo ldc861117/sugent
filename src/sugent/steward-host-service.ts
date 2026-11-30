@@ -268,6 +268,36 @@ import {
   GoalPersistentScheduler,
   type GoalState,
 } from "./parallel-goal-reconciler.js";
+import {
+  isCommitmentWakeupDue,
+  ownerWallClock,
+  resolveFlexibleDueAtIso,
+  resolveOwnerTimeZone,
+} from "./owner-timezone.js";
+
+export interface StewardScheduleRulePort {
+  createRule(input: {
+    botId?: string;
+    conversationId?: string;
+    channelHint?: string;
+    title: string;
+    instruction: string;
+    kind?: "check" | "remind";
+    mode?: "observe" | "act";
+    message?: string;
+    schedule: string;
+  }): { ok: boolean; error?: string; rule?: Record<string, unknown> };
+  listRules(input?: { conversationId?: string; channelHint?: string }): Array<Record<string, unknown>>;
+  updateRule(input: {
+    ruleRef: string;
+    conversationId?: string;
+    channelHint?: string;
+    mode?: "observe" | "act" | "off";
+    instruction?: string;
+    schedule?: string;
+    delete?: boolean;
+  }): Promise<{ ok: boolean; error?: string; summary?: string }>;
+}
 
 export interface SugentStewardHostServiceOptions {
   dataDir: string;
@@ -321,6 +351,9 @@ export interface SugentStewardHostServiceOptions {
   webSearch?: HostWebSearchPort;
   autonomousDailyBudgetUsd?: number;
   autonomousOwnerIdleGraceMs?: number;
+  timeZone?: string;
+  scheduleRulePort?: StewardScheduleRulePort;
+  onWakeupScheduleChanged?: () => void;
 }
 
 export interface RecentDropRecord {
@@ -668,6 +701,7 @@ export class SugentStewardHostService {
   };
   private readonly budgetGate: ReturnType<typeof createAttentionBudgetGate>;
   private readonly nowIsoFn: () => string;
+  readonly ownerTimeZone: string;
   private readonly viewedPath: string;
   private readonly prefsPath: string;
   private readonly pulseStatePath: string;
@@ -693,6 +727,7 @@ export class SugentStewardHostService {
 
   constructor(private readonly opts: SugentStewardHostServiceOptions) {
     this.nowIsoFn = opts.nowIso ?? (() => new Date().toISOString());
+    this.ownerTimeZone = resolveOwnerTimeZone(opts.timeZone);
     const homeDir = opts.homeDir ?? os.homedir();
     this.homeDir = homeDir;
     const nodeId = opts.nodeId ?? "local-mac";
@@ -1030,6 +1065,8 @@ export class SugentStewardHostService {
         manageWeChatEnvoy: (input) => this.executeWeChatEnvoyToolAction(input),
         manageAirTokenOps: (input) => this.executeAirTokenOpsToolAction(input),
         searchWebBrief: (input) => this.searchWebBrief(input),
+        getOwnerTimeZone: () => this.ownerTimeZone,
+        ...(opts.scheduleRulePort ? { scheduleRulePort: opts.scheduleRulePort } : {}),
         ...(opts.delegateLocalTask ? { delegateLocalTask: opts.delegateLocalTask } : {}),
         ...(opts.conciergeBridge ? { executeConciergeCommand: (cmd, ch) => opts.conciergeBridge!.executeOwnerCommand(cmd, ch) } : {}),
       },
@@ -1796,6 +1833,10 @@ export class SugentStewardHostService {
   }
 
   private currentDateKey(iso = this.nowIsoFn()): string {
+    const parsed = Date.parse(iso);
+    if (Number.isFinite(parsed)) {
+      return ownerWallClock(parsed, this.ownerTimeZone).dateKey;
+    }
     return iso.slice(0, 10);
   }
 
@@ -2180,11 +2221,23 @@ export class SugentStewardHostService {
     summary?: string;
     counterpartyOrRef?: string;
     dueAt?: string;
+    snoozeUntil?: string;
+    remindLeadDays?: number;
     status?: CommitmentItem["status"];
     callerDomain?: CallerAccessDomain;
   }): { ok: true; commitment: CommitmentItem; workbench: StewardWorkbenchSnapshot; roadmapItemId?: string; nextAiHint?: string } {
     const callerDomain = input.callerDomain ?? "owner_private";
     const nowIso = this.nowIsoFn();
+    const nowMs = Date.parse(nowIso) || Date.now();
+    const localDateKey = ownerWallClock(nowMs, this.ownerTimeZone).dateKey;
+    const rawDue = input.snoozeUntil ?? input.dueAt;
+    const normalizedDueAt = rawDue
+      ? (resolveFlexibleDueAtIso(rawDue, this.ownerTimeZone, nowMs) ?? rawDue.trim())
+      : undefined;
+    let derivedStatus = input.status;
+    if (input.action === "upsert" && !derivedStatus && input.snoozeUntil && normalizedDueAt) {
+      derivedStatus = isCommitmentWakeupDue(normalizedDueAt, nowMs, localDateKey).due ? "open" : "snoozed";
+    }
     const commitment =
       input.action === "status" && input.id && input.status
         ? this.ledger.updateCommitmentStatus(input.id, input.status, nowIso)
@@ -2195,8 +2248,13 @@ export class SugentStewardHostService {
               direction: input.direction ?? "i_owe",
               summary: input.summary ?? "跟进待办事项",
               counterpartyOrRef: input.counterpartyOrRef ?? "待办",
-              ...(input.dueAt ? { dueAt: input.dueAt } : {}),
-              ...(input.status ? { status: input.status } : {}),
+              ...(normalizedDueAt ? { dueAt: normalizedDueAt } : {}),
+              ...(input.remindLeadDays !== undefined
+                ? { remindLeadDays: input.remindLeadDays }
+                : input.snoozeUntil
+                  ? { remindLeadDays: 0 }
+                  : {}),
+              ...(derivedStatus ? { status: derivedStatus } : {}),
             },
             nowIso,
           );
@@ -2226,6 +2284,7 @@ export class SugentStewardHostService {
         }
       }
     }
+    this.opts.onWakeupScheduleChanged?.();
     return {
       ok: true,
       commitment,
@@ -2870,8 +2929,8 @@ export class SugentStewardHostService {
   }
 
   private localDateKeyFromIso(iso: string): string {
-    const dt = new Date(Date.parse(iso) || Date.now());
-    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+    const ms = Date.parse(iso);
+    return ownerWallClock(Number.isFinite(ms) ? ms : Date.now(), this.ownerTimeZone).dateKey;
   }
 
   syncOpsHumanCommitments(items: readonly OpsHumanCommitmentSyncItem[], nowIso = this.nowIsoFn()): { synced: number; closed: number } {
@@ -2912,12 +2971,21 @@ export class SugentStewardHostService {
         }
         continue;
       }
-      const shouldSnooze = Boolean(item.snoozeUntil && item.snoozeUntil.slice(0, 10) > localDateKey);
+      const nowMs = Date.parse(nowIso) || Date.now();
+      const rawSnooze = item.snoozeUntil
+        ? (resolveFlexibleDueAtIso(item.snoozeUntil, this.ownerTimeZone, nowMs) ?? item.snoozeUntil)
+        : undefined;
+      const shouldSnooze = Boolean(
+        rawSnooze && !isCommitmentWakeupDue(rawSnooze, nowMs, localDateKey).due,
+      );
       const targetStatus: CommitmentItem["status"] = shouldSnooze ? "snoozed" : "open";
       const safeSummary = redactLocalPaths(item.title).slice(0, 180) || "项目待办";
       const refParts = [item.projectName || item.projectKey, item.roadmapItemId ? `#${item.roadmapItemId}` : ""].filter(Boolean);
       const counterpartyOrRef = redactLocalPaths(refParts.join(" · ")) || "项目待办";
-      const dueAt = item.dueAt || item.snoozeUntil;
+      const rawDue = item.dueAt || rawSnooze;
+      const dueAt = rawDue
+        ? (resolveFlexibleDueAtIso(rawDue, this.ownerTimeZone, nowMs) ?? rawDue)
+        : undefined;
       const remindLeadDays = item.snoozeUntil ? 0 : 1;
       const unchanged =
         existing &&
@@ -2952,15 +3020,48 @@ export class SugentStewardHostService {
 
   unsnoozeDueCommitments(input: { nowIso?: string; localDateKey?: string } = {}): CommitmentItem[] {
     const nowIso = input.nowIso ?? this.nowIsoFn();
+    const nowMs = Date.parse(nowIso) || Date.now();
     const targetDateKey = input.localDateKey?.trim() || this.localDateKeyFromIso(nowIso);
     const wakeups: CommitmentItem[] = [];
     for (const c of this.ledger.snapshotForCaller("owner_private").commitments) {
       if (c.status !== "snoozed" || !c.dueAt) continue;
-      if (c.dueAt.slice(0, 10) <= targetDateKey) {
+      if (isCommitmentWakeupDue(c.dueAt, nowMs, targetDateKey).due) {
         wakeups.push(this.ledger.updateCommitmentStatus(c.id, "open", nowIso));
       }
     }
     return wakeups;
+  }
+
+  collectDueExactOpenCommitments(
+    nowMs = Date.now(),
+    alreadyNotified: ReadonlySet<string> = new Set(),
+  ): { items: CommitmentItem[]; wakeupKeys: string[] } {
+    const wall = ownerWallClock(nowMs, this.ownerTimeZone);
+    const items: CommitmentItem[] = [];
+    const wakeupKeys: string[] = [];
+    for (const c of this.ledger.snapshotForCaller("owner_private").commitments) {
+      if (c.status !== "open" || !c.dueAt) continue;
+      const check = isCommitmentWakeupDue(c.dueAt, nowMs, wall.dateKey);
+      if (!check.exactTimestamp || !check.due) continue;
+      const key = `${c.id}@${c.dueAt}`;
+      if (alreadyNotified.has(key)) continue;
+      items.push(c);
+      wakeupKeys.push(key);
+    }
+    return { items, wakeupKeys };
+  }
+
+  nextCommitmentWakeupAtMs(nowMs = Date.now()): number | undefined {
+    const wall = ownerWallClock(nowMs, this.ownerTimeZone);
+    let earliest: number | undefined;
+    for (const c of this.ledger.snapshotForCaller("owner_private").commitments) {
+      if ((c.status !== "open" && c.status !== "snoozed") || !c.dueAt) continue;
+      const check = isCommitmentWakeupDue(c.dueAt, nowMs, wall.dateKey);
+      if (!check.exactTimestamp || typeof check.dueMs !== "number") continue;
+      if (check.dueMs <= nowMs) return nowMs;
+      if (earliest === undefined || check.dueMs < earliest) earliest = check.dueMs;
+    }
+    return earliest;
   }
 
   peekPendingOpsCommitmentUpdates(): OpsCommitmentStatusUpdate[] {
@@ -3012,17 +3113,27 @@ export class SugentStewardHostService {
     const hints: string[] = [`✅ 已销账「${closed.summary}」`];
     if (prevMeta?.roadmapItemId) hints.push(`已安排回勾路线图 ${prevMeta.roadmapItemId}`);
     if (prevMeta?.nextAiHint) hints.push(`下一步 AI 提示：${prevMeta.nextAiHint}`);
+    this.opts.onWakeupScheduleChanged?.();
     return { ok: true, handled: true, reply: hints.join("；") + "。", commitment: closed };
   }
 
-  private readPulseState(): { lastMorningDateKey?: string; lastGardenerAtMs?: number; prevSurpriseMomentum?: number } {
+  private readPulseState(): {
+    lastMorningDateKey?: string;
+    lastGardenerAtMs?: number;
+    prevSurpriseMomentum?: number;
+    notifiedExactWakeups?: string[];
+  } {
     try {
       if (!fs.existsSync(this.pulseStatePath)) return {};
       const raw = JSON.parse(fs.readFileSync(this.pulseStatePath, "utf8")) as Record<string, unknown>;
+      const notifiedExactWakeups = Array.isArray(raw.notifiedExactWakeups)
+        ? raw.notifiedExactWakeups.filter((x): x is string => typeof x === "string" && x.length > 0).slice(-100)
+        : undefined;
       return {
         ...(typeof raw.lastMorningDateKey === "string" ? { lastMorningDateKey: raw.lastMorningDateKey } : {}),
         ...(typeof raw.lastGardenerAtMs === "number" ? { lastGardenerAtMs: raw.lastGardenerAtMs } : {}),
         ...(typeof raw.prevSurpriseMomentum === "number" ? { prevSurpriseMomentum: raw.prevSurpriseMomentum } : {}),
+        ...(notifiedExactWakeups && notifiedExactWakeups.length > 0 ? { notifiedExactWakeups } : {}),
       };
     } catch {
       return {};
@@ -3043,16 +3154,24 @@ export class SugentStewardHostService {
     boundaryDrain?: { emitNow: ProactiveCandidate[]; supersededIds: string[] };
     gardener?: GardenerCycleOutput;
     unsnoozedWakeups?: CommitmentItem[];
+    dueExactWakeups?: CommitmentItem[];
   } {
     const nowMs = input.nowMs ?? (Date.parse(this.nowIsoFn()) || Date.now());
     const nowDate = new Date(nowMs);
     const atIso = nowDate.toISOString();
-    const dateKey = atIso.slice(0, 10);
-    const localDateKey = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, "0")}-${String(nowDate.getDate()).padStart(2, "0")}`;
-    const localHour = nowDate.getHours();
+    const wall = ownerWallClock(nowMs, this.ownerTimeZone);
+    const dateKey = wall.dateKey;
+    const localDateKey = wall.dateKey;
+    const localHour = wall.hour;
     const state = this.readPulseState();
     const unsnoozedWakeups = this.unsnoozeDueCommitments({ nowIso: atIso, localDateKey });
     const wakeupIds = new Set(unsnoozedWakeups.map((w) => w.id));
+    const exactCheck = this.collectDueExactOpenCommitments(nowMs, new Set(state.notifiedExactWakeups ?? []));
+    const dueExactWakeups = exactCheck.items.filter((c) => !wakeupIds.has(c.id));
+    if (exactCheck.wakeupKeys.length > 0) {
+      const merged = new Set([...(state.notifiedExactWakeups ?? []), ...exactCheck.wakeupKeys]);
+      state.notifiedExactWakeups = [...merged].slice(-100);
+    }
 
     let morningDrain: { emitNow: ProactiveCandidate[]; supersededIds: string[] } | undefined;
     const inMorningWindow = localHour >= 7 && localHour < 11;
@@ -3112,6 +3231,7 @@ export class SugentStewardHostService {
       ...(boundaryDrain ? { boundaryDrain } : {}),
       ...(gardener ? { gardener } : {}),
       ...(unsnoozedWakeups.length > 0 ? { unsnoozedWakeups } : {}),
+      ...(dueExactWakeups.length > 0 ? { dueExactWakeups } : {}),
     };
   }
 
@@ -4752,6 +4872,36 @@ export class SugentStewardHostService {
     if (params.isObserveRule) {
       return { ok: false, errorCode: "OBSERVE_RULE_READ_ONLY", error: "只读观察规则禁止执行写操作" };
     }
+    if (op === "upsert_todo") {
+      const summary = String(args.summary ?? args.prompt ?? args.title ?? "").trim();
+      if (!summary) return { ok: false, errorCode: "MISSING_SUMMARY" };
+      const dueAtRaw = typeof args.dueAt === "string" ? args.dueAt.trim() : undefined;
+      const snoozeRaw = typeof args.snoozeUntil === "string" ? args.snoozeUntil.trim() : undefined;
+      const counterpartyOrRef = typeof args.counterparty === "string" && args.counterparty.trim() ? args.counterparty.trim() : "主理人";
+      const rawDir = String(args.direction ?? "");
+      const direction: CommitmentItem["direction"] =
+        rawDir === "waiting_for" || rawDir === "outbound"
+          ? "waiting_for"
+          : rawDir === "expiring"
+            ? "expiring"
+            : "i_owe";
+      const res = this.mutateCommitment({
+        action: "upsert",
+        summary,
+        counterpartyOrRef,
+        direction,
+        ...(dueAtRaw ? { dueAt: dueAtRaw } : {}),
+        ...(snoozeRaw ? { snoozeUntil: snoozeRaw } : {}),
+      });
+      return { ok: true, item: res.commitment };
+    }
+    if (op === "list_todos") {
+      const snapshot = this.ledger.snapshotForCaller("owner_private");
+      const items = snapshot.commitments
+        .filter((c) => c.status === "open" || c.status === "snoozed")
+        .slice(0, 30);
+      return { ok: true, ownerTimeZone: this.ownerTimeZone, items };
+    }
     if (op === "complete_todo") {
       const refText = String(args.todoQuery ?? args.projectQuery ?? "").trim();
       if (!refText) return { ok: false, errorCode: "MISSING_TODO_QUERY" };
@@ -5496,6 +5646,7 @@ export class SugentStewardHostService {
       "- 凡主理人询问过去聊过什么、某主题/某人历史讨论内容，优先调用 `steward_fleet(action='recall_chat_history', query=...)` 或 `steward_fleet(action='recall_memory', query=...)` 检索全渠道跨年历史原话与图谱，不必重复并发多次同类工具调用。",
       "- 凡主理人询问项目进展、未合入代码、路线图或工单队列（#slug 与 AC），或需跨端派单/销账，优先调用 `steward_fleet`（`overview` / `read_doc` / `dispatch_coding` / `complete_todo`）；未询问项目运维状态时，不要顺手调用 `overview` 把无关的编码工单报错硬插进私人或情感话题的回复里。",
       "- 当日常对话或 Gemini 讨论碰撞出反常识洞察或踩坑教训，或主理人审看每周选题时，可调用 `steward_fleet(action='think_tank', subAction='capture_spark'|'weekly_brief'|'select_spark'|'propose_draft'|'publish_confirmed')` 打通公域智库选题与签发流。",
+      `- 主理人标准时区：${this.ownerTimeZone}；设置定时消息/提醒请用 rule_create（相对延迟支持 schedule="in 3m"），写入或查询带定时唤醒的待办请用 steward_fleet(action="upsert_todo"|"list_todos", dueAt="in 3m" | "YYYY-MM-DD HH:MM")。`,
       "- 表达自然度铁律：面向主理人的最终回复一律使用清晰自然的人话，禁止裸露内部代码字段名、数据结构名、底层通信细节、原始指令编号（如 `ecmd-*`）或裸退出码，除非主理人明确要求排查技术细节。",
     ].join("\n"));
     return parts.join("\n\n");

@@ -164,6 +164,17 @@ export interface TaskServiceOptions {
   retryDelaysMs?: number[];
   /** 任务有变化（阶段、进展）；规则有变化时是规则 id */
   onChange?: (taskId: string) => void;
+  /** Web 会话产生的定时规则/后台任务结果外发钩子（如同步投递给主理人微信/飞书） */
+  onWebProactive?: (item: {
+    id: string;
+    botId: string;
+    conversationId: string;
+    purpose: "rule" | "reminder" | "failure" | "result";
+    subject: string;
+    text: string;
+    anytime: boolean;
+    ref: string;
+  }) => void;
   /** 规则：用主模型写那一句结果（检查用的是小模型）；没有就用检查时的草稿 */
   complete?: (botId: string, model: string, system: string, user: string) => Promise<string>;
   /** 新规则的时区（默认本机的） */
@@ -1203,6 +1214,9 @@ export class TaskService {
     const text = outcome === "done" ? clip(msg, MESSAGE_MAX - (hint ? hint.length + 2 : 0)) || tr("tasks.done", { title: task.title }) : tr("tasks.notDone", { title: task.title, why: clip(msg || error || tr("tasks.noResult"), MESSAGE_MAX) });
     const files = outcome === "done" ? this.files(task, report?.files ?? []) : [];
     if (pushed) this.post(conv, task, id, purpose, text, files, hint);
+    else if (conv.channel === "web") {
+      this.o.onWebProactive?.({ id, botId: task.botId, conversationId: conv.id, purpose, subject: task.title, text, anytime: task.anytime, ref: `task:${task.id}` });
+    }
     // 交付的文件跟着这条消息存下：网页对话里是文件卡片（图片直接显示），点开就能看
     this.store.addMessage(conv.id, "assistant", text, undefined, { files });
     this.store.updateRun(runId, { delivery: id });
@@ -2627,6 +2641,8 @@ export class TaskService {
         anytime: rule.anytime,
         ref: `rule:${rule.id}`,
       });
+    } else if (conv.channel === "web") {
+      this.o.onWebProactive?.({ id, botId: rule.botId, conversationId: conv.id, purpose, subject: rule.title, text, anytime: rule.anytime, ref: `rule:${rule.id}` });
     }
     this.store.addMessage(conv.id, "assistant", text);
     this.note(conv.id, purpose === "failure" ? `[规则「${rule.title}」暂停了，已告诉用户] ${text}` : `[规则「${rule.title}」发给了用户] ${text}`);

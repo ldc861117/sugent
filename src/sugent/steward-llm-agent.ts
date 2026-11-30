@@ -41,6 +41,8 @@ import type {
 import type { ChatHistoryRecallResult, RecallChatHistoryInput } from "./chat-transcript-recall.js";
 import type { EdgeNodeStatus, EdgeQueuedCommand } from "./edge-tentacle-hub.js";
 import type { AirTokenOpsToolInput } from "./airtoken-ops-bridge.js";
+import { ownerWallClock, resolveOwnerTimeZone } from "./owner-timezone.js";
+import type { StewardScheduleRulePort } from "./steward-host-service.js";
 import { buildSiliconCharterPrompt } from "./silicon-identity-core.js";
 import {
   classifyDuoContextRelevance,
@@ -91,6 +93,8 @@ export interface StewardLlmToolsPort<TWorkbench extends StewardWorkbenchLike = S
     summary?: string;
     counterpartyOrRef?: string;
     dueAt?: string;
+    snoozeUntil?: string;
+    remindLeadDays?: number;
     status?: CommitmentItem["status"];
     callerDomain?: CallerAccessDomain;
   }): { ok: true; commitment: CommitmentItem; workbench: TWorkbench; roadmapItemId?: string; nextAiHint?: string };
@@ -220,6 +224,8 @@ export interface StewardLlmToolsPort<TWorkbench extends StewardWorkbenchLike = S
     maxResults?: number;
     callerDomain: CallerAccessDomain;
   }): Promise<Record<string, unknown>>;
+  scheduleRulePort?: StewardScheduleRulePort;
+  getOwnerTimeZone?(): string;
 }
 
 export interface LocalTaskDelegationInput {
@@ -258,6 +264,7 @@ export const STEWARD_CAPABILITY_DESCRIPTORS: readonly CapabilityDescriptor[] = [
   { toolName: "manage_wechat_envoy", title: "双微信号助理边车、项目群纪要与官网访客管理", summary: "管理独立手机号助理微信边车、提炼或审批白名单项目群纪要入账、以及代回官网数字分身访客咨询", whenToUse: ["助理微信号状态/提炼或批准群聊纪要/更新群白名单/回复官网来客"] },
   { toolName: "manage_airtoken_ops", title: "AirToken 双链金库与实盘运维管控", summary: "免密查询 AirToken 运行状态与 Solana 战绩、续期 IPC 会话、切换执行模式、退租回收、锁库及获取安全解锁链接", whenToUse: ["查AirToken状态或战绩/续期会话/切回纸盘或Canary/退租/锁库/获取解锁链接"] },
   { toolName: "search_web_brief", title: "安全信封联网轻量微查证", summary: "经只读 0o400 安全信封快速检索公开互联网事实摘要（<60s 单步微查证，免拉起重型任务目录）", whenToUse: ["快速核实外部最新进展/开源发布/公开规范或参数"] },
+  { toolName: "manage_schedule_or_reminder", title: "定时发送消息与周期巡检规则", summary: "创建、查看、修改或删除定时发送的提醒消息与周期巡检（支持相对时间 in 3m / 绝对时间 / daily / cron）", whenToUse: ["几分钟后提醒我/定时发消息/每天固定时间提醒/查看或取消定时任务"] },
 ];
 const LLM_TOOLS = [
   {
@@ -280,7 +287,9 @@ const LLM_TOOLS = [
           text: { type: "string" },
           direction: { type: "string", enum: ["i_owe", "waiting_for", "expiring"] },
           counterparty: { type: "string" },
-          dueAt: { type: "string" },
+          dueAt: { type: "string", description: "截止或唤醒时间：支持 YYYY-MM-DD、YYYY-MM-DD HH:MM 或相对延迟 in 3m / 3分钟后" },
+          wakeInOrAt: { type: "string", description: "可选：明确唤醒时间（如 'in 3m'、'3分钟后' 或 'YYYY-MM-DD HH:MM'），若提供则到点主动唤醒提醒" },
+          snoozeUntilDue: { type: "boolean", description: "若为 true 且存在 wakeInOrAt/dueAt，则先置为延后状态直到准点唤醒" },
           filePaths: { type: "array", items: { type: "string" } },
         },
         required: ["kind", "text"],
@@ -613,6 +622,27 @@ const LLM_TOOLS = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "manage_schedule_or_reminder",
+      description: "创建、查询、更新或删除定时发送消息/提醒与周期巡检规则。创建一次性延迟提醒可直接传 schedule='in 3m' 或 'YYYY-MM-DD HH:MM'；周期任务支持 'daily HH:MM' / 'every Xm' / cron。",
+      parameters: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["create", "list", "update", "delete"], description: "操作类型：create（新建）/ list（列出）/ update（修改或开关）/ delete（删除）" },
+          title: { type: "string", description: "提醒标题（create 时建议填写）" },
+          message: { type: "string", description: "到点后直接发送给主理人的消息正文（kind=remind 时直接发此文案，不额外推理）" },
+          instruction: { type: "string", description: "规则指令或要执行的检查说明（如与 message 相同可省略或简写）" },
+          schedule: { type: "string", description: "触发时间表：in 3m | in 30s | in 2h | once YYYY-MM-DD HH:MM | daily HH:MM | every Xm | cron ..." },
+          kind: { type: "string", enum: ["remind", "check"], description: "remind（准点直发提醒，默认）或 check（周期观察检查）" },
+          ruleRef: { type: "string", description: "update/delete 时的规则 id 或标题前缀" },
+          mode: { type: "string", enum: ["observe", "act", "off"], description: "update 时的规则状态" },
+        },
+        required: ["action"],
+      },
+    },
+  },
 ];
 export const STEWARD_LLM_TOOLS = LLM_TOOLS;
 const shortProj = (k: string): string => k.replace(/^repo:[^/]+\//, "").replace(/^local:[^:]+:/, "");
@@ -649,7 +679,9 @@ function buildSystemPrompt(
   userText = "",
   portrait?: HolisticOwnerPortrait,
   domainPacks?: DomainPackRegistry,
+  ownerTimeZone = resolveOwnerTimeZone(),
 ): string {
+  const wall = ownerWallClock(Date.now(), ownerTimeZone);
   const goals = wb.ledger.goals.filter((g) => g.status === "active").map((g, i) => `${i + 1}. ${g.title}（${g.northStarCriterion}）`);
   const commits = wb.ledger.commitments.filter((c) => c.status === "open" || c.status === "waiting_review").slice(0, 8).map((c) => `- ${c.summary} (${c.counterpartyOrRef})`);
   const guards = wb.ledger.guardrails.slice(0, 6).map((g) => `- ${g.statement}`);
@@ -752,6 +784,7 @@ function buildSystemPrompt(
     ...(wb.opsFleet?.publicConciergeQueue?.length
       ? [`官网数字分身待批来客(${wb.opsFleet.publicConciergeQueue.length}位)：${wb.opsFleet.publicConciergeQueue.slice(0, 3).map((v) => `${v.sessionId}「${v.actorLabel || v.actorName || "访客"}」(${v.intentSummary || v.summary || "待审咨询"})`).join(" | ")}`]
       : []),
+    `当前主理人本地时间：${wall.dateTimeText}（${ownerTimeZone}）；设置定时消息/提醒请调用 manage_schedule_or_reminder（相对延迟支持 schedule="in 3m"），记录带准点唤醒的待办请调用 capture_note_or_todo 并填写 dueAt / wakeInOrAt。`,
     `价值红线与墓碑：${guards.length ? guards.join("；") : "暂无"}`,
     `重要联系人：${contacts.length ? contacts.join("；") : "暂无"}`,
     ...(packTail ? ["", packTail] : []),
@@ -903,14 +936,22 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
     }
     if (name === "capture_note_or_todo") {
       const text = String(args.text ?? "").trim();
+      const wakeRaw =
+        typeof args.wakeInOrAt === "string" && args.wakeInOrAt.trim()
+          ? args.wakeInOrAt.trim()
+          : typeof args.dueAt === "string" && args.dueAt.trim()
+            ? args.dueAt.trim()
+            : undefined;
       if (args.kind === "todo") {
+        const snoozeUntil = args.snoozeUntilDue === true && wakeRaw ? wakeRaw : undefined;
         const c = p.mutateCommitment({
           action: "upsert",
           partition: part,
           direction: (args.direction as CommitmentItem["direction"]) ?? "i_owe",
           summary: text,
           counterpartyOrRef: typeof args.counterparty === "string" && args.counterparty ? args.counterparty : "个人跟进",
-          ...(typeof args.dueAt === "string" ? { dueAt: args.dueAt } : {}),
+          ...(wakeRaw ? { dueAt: wakeRaw } : {}),
+          ...(snoozeUntil ? { snoozeUntil } : {}),
           callerDomain: domain,
         });
         return { ok: true, commitment: c.commitment };
@@ -1039,6 +1080,7 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
     if (name === "manage_wechat_envoy") return this.executeManageWeChatEnvoyTool(args, domain);
     if (name === "manage_airtoken_ops") return this.executeManageAirTokenOpsTool(args, domain);
     if (name === "search_web_brief") return this.executeSearchWebBriefTool(args, domain);
+    if (name === "manage_schedule_or_reminder") return this.executeManageScheduleOrReminderTool(args, domain, channel);
     return this.executePrefsTool(args, wb, domain);
   }
 
@@ -1476,6 +1518,53 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
     });
   }
 
+  private async executeManageScheduleOrReminderTool(
+    args: Record<string, unknown>,
+    domain: CallerAccessDomain,
+    channel: DropzoneChannel,
+  ): Promise<Record<string, unknown>> {
+    if (domain !== "owner_private") {
+      return { ok: false, errorCode: "OWNER_ONLY_TOOL", reason: "定时提醒与巡检规则仅对主理人私域开放" };
+    }
+    const port = this.opts.toolsPort.scheduleRulePort;
+    if (!port) {
+      return { ok: false, errorCode: "SCHEDULE_PORT_UNAVAILABLE", reason: "当前宿主未挂载定时规则调度端口" };
+    }
+    const channelHint = channel === "web_ui" ? "web" : channel;
+    const act = String(args.action ?? "list");
+    if (act === "list") {
+      return { ok: true, ownerTimeZone: this.opts.toolsPort.getOwnerTimeZone?.() ?? resolveOwnerTimeZone(), rules: port.listRules({ channelHint }) };
+    }
+    if (act === "create") {
+      const schedule = String(args.schedule ?? "").trim();
+      const message = typeof args.message === "string" ? args.message.trim() : "";
+      const instruction = String(args.instruction ?? message).trim();
+      const title = String(args.title ?? message ?? instruction ?? "定时提醒").trim().slice(0, 60);
+      if (!schedule || (!message && !instruction)) {
+        return { ok: false, errorCode: "MISSING_SCHEDULE_OR_MESSAGE", reason: "需要提供 schedule 和提醒内容 message/instruction" };
+      }
+      return port.createRule({
+        channelHint,
+        title,
+        instruction: instruction || message,
+        kind: args.kind === "check" ? "check" : "remind",
+        mode: "act",
+        ...(message ? { message } : {}),
+        schedule,
+      });
+    }
+    const ruleRef = String(args.ruleRef ?? args.title ?? "").trim();
+    if (!ruleRef) return { ok: false, errorCode: "MISSING_RULE_REF", reason: "需要提供 ruleRef 或标题以定位规则" };
+    return port.updateRule({
+      ruleRef,
+      channelHint,
+      ...(act === "delete" ? { delete: true } : {}),
+      ...(args.mode === "observe" || args.mode === "act" || args.mode === "off" ? { mode: args.mode } : {}),
+      ...(typeof args.instruction === "string" ? { instruction: args.instruction } : {}),
+      ...(typeof args.schedule === "string" ? { schedule: args.schedule } : {}),
+    });
+  }
+
   private async invokeChat(ep: ResolvedRouteEndpoint, messages: Array<Record<string, unknown>>) {
     const fetchFn = this.opts.fetchImpl ?? fetch;
     const t0 = Date.now();
@@ -1584,7 +1673,13 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
     const channel: DropzoneChannel = input.channel ?? "web_ui";
     const wb = this.opts.toolsPort.getWorkbench(domain);
     const portrait = domain === "owner_private" ? this.opts.toolsPort.getHolisticOwnerPortrait?.() : undefined;
-    const sysPrompt = buildSystemPrompt(wb, this.currentTurnText, portrait, this.opts.domainPacks);
+    const sysPrompt = buildSystemPrompt(
+      wb,
+      this.currentTurnText,
+      portrait,
+      this.opts.domainPacks,
+      this.opts.toolsPort.getOwnerTimeZone?.() ?? resolveOwnerTimeZone(),
+    );
     const histMsgs = (input.history ?? []).slice(-10).map((m) => ({ role: m.role, content: m.content }));
     const plan = this.resolveTurnPlan({ text: input.text, historyChars: histMsgs.reduce((s, m) => s + m.content.length, 0), systemPromptChars: sysPrompt.length, hasImages: input.hasImages, excludeTargetIds: input.excludeTargetIds, forceMinTier: input.forceMinTier });
     if (!plan) return { ok: false, fallbackReason: "no_endpoint" };
