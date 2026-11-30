@@ -750,6 +750,7 @@ export interface PromotableState {
   confirmations: number;
   contradictions: number;
   distinctSessionKeys: string[];
+  distinctOriginChannels?: string[];
 }
 
 export interface PromotableTransitionInput {
@@ -757,7 +758,10 @@ export interface PromotableTransitionInput {
   current?: Partial<PromotableState>;
   signal: "record" | "confirm" | "explicit_endorse" | "falsify";
   sessionKey?: string;
+  originChannel?: string;
   minDistinctSessions?: number;
+  requireDistinctChannels?: boolean;
+  minDistinctChannels?: number;
 }
 
 export const DEFAULT_PROMOTABLE_MIN_SESSIONS = 3;
@@ -766,6 +770,7 @@ export const DEFAULT_PROMOTABLE_MIN_SESSIONS = 3;
  * 单一 `Promotable` 晋升状态机：
  * - 主理人显式声明（事实 / 底价 / 红线）或显式点校准卡确认（`explicit_endorse`）：1 次即刻永久生效，`decayPolicy = "never"`；
  * - AI 推演侧写、品味假设与主动代拍习惯：私聊隐式反馈绝不 1 次顺杆爬秒升，必须跨 `>= 3` 个独立 `sessionKey` 正向印证且零反例方可晋升 `crystallized_wisdom`；
+ * - 当开启 `requireDistinctChannels` 时，叠加 TMA-NM `L-c` 独立渠道门控，阻断单一 `originChannel` 伪造多会话刷屏晋升；
  * - 任一证伪信号立即转入 `falsified` 并锁死 `decayPolicy = "never"` 供立碑避坑。
  */
 export function evaluatePromotableTransition(input: PromotableTransitionInput): PromotableState {
@@ -777,6 +782,17 @@ export function evaluatePromotableTransition(input: PromotableTransitionInput): 
   if (cleanSession && !prevSessions.includes(cleanSession)) {
     prevSessions.push(cleanSession);
   }
+  const prevChannels = Array.from(
+    new Set((input.current?.distinctOriginChannels ?? []).map((c) => c.trim()).filter(Boolean)),
+  );
+  const cleanChannel = input.originChannel?.trim();
+  if (cleanChannel && !prevChannels.includes(cleanChannel)) {
+    prevChannels.push(cleanChannel);
+  }
+  const channelPatch =
+    prevChannels.length > 0 || input.current?.distinctOriginChannels !== undefined
+      ? { distinctOriginChannels: prevChannels }
+      : {};
 
   // 1. 证伪信号：零容忍立即立碑
   if (input.signal === "falsify") {
@@ -789,6 +805,7 @@ export function evaluatePromotableTransition(input: PromotableTransitionInput): 
       confirmations: input.current?.confirmations ?? 1,
       contradictions: (input.current?.contradictions ?? 0) + 1,
       distinctSessionKeys: prevSessions,
+      ...channelPatch,
     };
   }
 
@@ -804,6 +821,7 @@ export function evaluatePromotableTransition(input: PromotableTransitionInput): 
       confirmations: (input.current?.confirmations ?? 0) + 1,
       contradictions: input.current?.contradictions ?? 0,
       distinctSessionKeys: prevSessions,
+      ...channelPatch,
     };
   }
 
@@ -820,6 +838,9 @@ export function evaluatePromotableTransition(input: PromotableTransitionInput): 
 
   const effectiveIndependentCount =
     prevSessions.length > 0 ? Math.min(nextConfirmations, prevSessions.length) : nextConfirmations;
+  const minChannels = Math.max(2, input.minDistinctChannels ?? 2);
+  const channelGateSatisfied =
+    !input.requireDistinctChannels || prevChannels.length >= minChannels;
 
   const baseConf = input.current?.confidence ?? 0.55;
   const nextConf =
@@ -827,7 +848,7 @@ export function evaluatePromotableTransition(input: PromotableTransitionInput): 
       ? baseConf
       : Math.min(0.95, Number((baseConf + 0.15).toFixed(2)));
 
-  if (contradictions === 0 && effectiveIndependentCount >= minSessions) {
+  if (contradictions === 0 && effectiveIndependentCount >= minSessions && channelGateSatisfied) {
     return {
       status: "crystallized",
       stratum: "crystallized_wisdom",
@@ -837,6 +858,7 @@ export function evaluatePromotableTransition(input: PromotableTransitionInput): 
       confirmations: nextConfirmations,
       contradictions,
       distinctSessionKeys: prevSessions,
+      ...channelPatch,
     };
   }
 
@@ -849,5 +871,6 @@ export function evaluatePromotableTransition(input: PromotableTransitionInput): 
     confirmations: nextConfirmations,
     contradictions,
     distinctSessionKeys: prevSessions,
+    ...channelPatch,
   };
 }

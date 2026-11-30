@@ -253,6 +253,19 @@ import {
   type HostWebSearchPort,
   type SearchWebBriefResult,
 } from "./autonomous-initiative-loop.js";
+import {
+  DevOpsScratchStore,
+  ScopedCapabilityIssuer,
+} from "./scoped-capability-ifc.js";
+import {
+  EnvironmentSourceStore,
+  type EnvironmentSourceSummaryItem,
+} from "./environment-source-manifest.js";
+import {
+  DeterministicFanInReconciler,
+  GoalPersistentScheduler,
+  type GoalState,
+} from "./parallel-goal-reconciler.js";
 
 export interface SugentStewardHostServiceOptions {
   dataDir: string;
@@ -332,6 +345,33 @@ export interface ProjectPrivacyView {
   preview: SanitizedTierPayloadResult;
 }
 
+export interface P10ExplorationGoalSummary {
+  goalId: string;
+  title: string;
+  compartment: string;
+  sourceId: string;
+  state: GoalState;
+  priority: number;
+  processedItems: number;
+  totalEstimatedItems: number;
+  progressPct: number;
+  tokenBudgetRemaining: number;
+  usdMicrosRemaining: number;
+  updatedAtMs: number;
+}
+
+export interface P10ExplorationSummary {
+  capabilityPublicKeyFingerprint: string;
+  connectedSources: number;
+  totalUnreadDelta: number;
+  activeGoals: number;
+  convergedGoals: number;
+  preemptedGoals: number;
+  budgetExceededGoals: number;
+  goals: P10ExplorationGoalSummary[];
+  sources: EnvironmentSourceSummaryItem[];
+}
+
 export interface StewardWorkbenchSnapshot {
   callerDomain: CallerAccessDomain;
   quietHoursActive: boolean;
@@ -397,6 +437,7 @@ export interface StewardWorkbenchSnapshot {
     bridge?: DuoBridgeDiagnostics;
   };
   autonomousInitiative?: AutonomousInitiativeSnapshot;
+  p10Exploration?: P10ExplorationSummary;
 }
 
 function writeJsonAtomic600(filePath: string, data: unknown): void {
@@ -602,6 +643,11 @@ export class SugentStewardHostService {
   readonly autonomousLoop: AutonomousInitiativeLoop;
   readonly geminiOAuth: GeminiConnectedOAuthBroker;
   readonly geminiMcpServer: GeminiConnectedMcpServer;
+  readonly capabilityIssuer: ScopedCapabilityIssuer;
+  readonly devOpsScratch: DevOpsScratchStore;
+  readonly envSources: EnvironmentSourceStore;
+  readonly fanInReconciler: DeterministicFanInReconciler;
+  readonly goalScheduler: GoalPersistentScheduler;
   private webSearchPort: HostWebSearchPort | undefined;
   private lastOwnerActivityMs = 0;
   private readonly unsubscribeKgDelta: () => void;
@@ -669,6 +715,19 @@ export class SugentStewardHostService {
       } catch {
         /* ignore malformed legacy delta */
       }
+    });
+
+    const p10DataDir = this.atlas.isMemory ? ":memory:" : opts.dataDir;
+    const p10ClockMs = () => Date.parse(this.nowIsoFn()) || Date.now();
+    const atlasDb = this.atlas.getDatabaseHandle();
+    this.capabilityIssuer = new ScopedCapabilityIssuer({ dataDir: p10DataDir });
+    this.devOpsScratch = new DevOpsScratchStore(p10DataDir);
+    this.envSources = new EnvironmentSourceStore({ db: atlasDb, nowMs: p10ClockMs });
+    this.fanInReconciler = new DeterministicFanInReconciler(atlasDb, { clockMs: p10ClockMs });
+    this.goalScheduler = new GoalPersistentScheduler({
+      db: atlasDb,
+      reconciler: this.fanInReconciler,
+      clockMs: p10ClockMs,
     });
 
     this.simStore = new SugentSIMStore({
@@ -1277,6 +1336,11 @@ export class SugentStewardHostService {
     this.duoCrystallizer.dispose();
     this.chatRecall.close();
     try {
+      this.devOpsScratch.close();
+    } catch {
+      /* ignore close errors */
+    }
+    try {
       this.atlas.close();
     } catch {
       /* ignore close errors */
@@ -1510,6 +1574,7 @@ export class SugentStewardHostService {
       this.adaptiveRouter.recordAttemptOutcome({ decisionId: this.lastRouteTurn.decisionId, targetId: this.lastRouteTurn.targetId, archetype: this.lastRouteTurn.archetype, ok: false, signalSource: "user_correction" });
     }
     if (callerDomain === "owner_private") {
+      this.goalScheduler.preemptForInteractiveTurn();
       this.lastOwnerActivityMs = Date.parse(this.nowIsoFn()) || Date.now();
       try {
         const tier0Hit = this.mindLoop.digestUserFeedbackTurn(
@@ -1826,6 +1891,57 @@ export class SugentStewardHostService {
     });
   }
 
+  getP10ExplorationSummary(): P10ExplorationSummary {
+    const capabilityPublicKeyFingerprint = crypto
+      .createHash("sha256")
+      .update(this.capabilityIssuer.getPublicKeyPem(), "utf8")
+      .digest("hex")
+      .slice(0, 16);
+    const envSummary = this.envSources.getEnvironmentSummary();
+    const rawGoals = this.goalScheduler.listGoals();
+    let activeGoals = 0;
+    let convergedGoals = 0;
+    let preemptedGoals = 0;
+    let budgetExceededGoals = 0;
+    const goals: P10ExplorationGoalSummary[] = rawGoals.map((g) => {
+      if (g.state === "ACTIVE") activeGoals += 1;
+      else if (g.state === "CONVERGED") convergedGoals += 1;
+      else if (g.state === "PREEMPTED") preemptedGoals += 1;
+      else if (g.state === "BUDGET_EXCEEDED") budgetExceededGoals += 1;
+      const progressPct =
+        g.state === "CONVERGED"
+          ? 100
+          : g.totalEstimatedItems > 0
+            ? Math.min(100, Math.max(0, Math.round((g.processedItems / g.totalEstimatedItems) * 100)))
+            : 0;
+      return {
+        goalId: g.goalId,
+        title: g.title,
+        compartment: g.compartment,
+        sourceId: g.sourceId,
+        state: g.state,
+        priority: g.priority,
+        processedItems: g.processedItems,
+        totalEstimatedItems: g.totalEstimatedItems,
+        progressPct,
+        tokenBudgetRemaining: g.tokenBudgetRemaining,
+        usdMicrosRemaining: g.usdMicrosRemaining,
+        updatedAtMs: g.updatedAtMs,
+      };
+    });
+    return {
+      capabilityPublicKeyFingerprint,
+      connectedSources: envSummary.connectedSources,
+      totalUnreadDelta: envSummary.totalUnreadDelta,
+      activeGoals,
+      convergedGoals,
+      preemptedGoals,
+      budgetExceededGoals,
+      goals,
+      sources: envSummary.sources,
+    };
+  }
+
   getWorkbench(callerDomain: CallerAccessDomain = "owner_private"): StewardWorkbenchSnapshot {
     const nowIso = this.nowIsoFn();
     const dateKey = this.currentDateKey(nowIso);
@@ -1883,6 +1999,7 @@ export class SugentStewardHostService {
             loyalDissent: this.lastLoyalDissent,
             disambiguationCards: this.gardenerStore.getState().pendingDisambiguationCards ?? [],
             autonomousInitiative: this.autonomousLoop.getStatusSnapshot(nowIso),
+            p10Exploration: this.getP10ExplorationSummary(),
             duoSummary: (() => {
               const vault = this.duoCrystallizer.getVaultSnapshot();
               return {
@@ -4555,6 +4672,12 @@ export class SugentStewardHostService {
         ok: true,
         portrait,
         duoBridge: this.duoCrystallizer.getBridgeDiagnostics(),
+      };
+    }
+    if (op === "exploration_status") {
+      return {
+        ok: true,
+        exploration: this.getP10ExplorationSummary(),
       };
     }
     if (op === "recall_memory") {

@@ -7,6 +7,7 @@ import {
   streamMigrateWebTurnsJsonlToSqlite,
 } from "./chat-transcript-recall.js";
 import type { EntityKind, KGDelta, SkillGateStatus, SugentKnowledgeGraph } from "./knowledge-graph.js";
+import type { ExecutionCompartment } from "./scoped-capability-ifc.js";
 
 export type GraphPlaneId =
   | "self_core"
@@ -42,7 +43,8 @@ export type AtlasNodeKind = EntityKind | "commitment" | "guardrail" | "hypothesi
 export type AtlasErrorCode =
   | "ATLAS_SECRET_REJECTED"
   | "ATLAS_RAW_MEMBRANE_FORBIDDEN"
-  | "ATLAS_WRITE_AUTHORITY_VIOLATION";
+  | "ATLAS_WRITE_AUTHORITY_VIOLATION"
+  | "COMPARTMENT_ORTHOGONAL_DENY";
 
 export type AtlasWriteAuthority =
   | "kernel_trusted"
@@ -212,6 +214,8 @@ export interface AtlasNodeInput {
   steps?: string[];
   skillGateStatus?: SkillGateStatus;
   archivedAt?: string;
+  compartment?: ExecutionCompartment;
+  originChannel?: string;
 }
 
 export interface AtlasEdgeInput {
@@ -230,10 +234,18 @@ export interface AtlasEdgeInput {
   principalAcl?: PrincipalId[];
 }
 
+export interface AtlasApplyDeltaOptions {
+  writeAuthority?: AtlasWriteAuthority;
+  compartment?: ExecutionCompartment;
+  originChannel?: string;
+}
+
 export interface AtlasDelta {
   nodes?: AtlasNodeInput[];
   edges?: AtlasEdgeInput[];
   writeAuthority?: AtlasWriteAuthority;
+  compartment?: ExecutionCompartment;
+  originChannel?: string;
 }
 
 export interface AtlasEmbeddingPort {
@@ -1829,6 +1841,8 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
     input: AtlasNodeInput,
     now: string,
     writeAuthority: AtlasWriteAuthority = "kernel_trusted",
+    compartment?: ExecutionCompartment,
+    originChannel?: string,
   ): AtlasNode {
     const existing = this.nodes.get(input.id.trim());
     const isLowTrustWriter =
@@ -1851,10 +1865,22 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
     const gateStatus = input.skillGateStatus ?? existing?.skillGateStatus;
     const steps = input.steps ?? existing?.steps;
     const packId = input.packId ?? existing?.packId;
-    const properties =
-      input.properties || existing?.properties
-        ? { ...(existing?.properties ?? {}), ...(input.properties ?? {}) }
+    const existingOrigin =
+      typeof existing?.properties?.originChannel === "string" && existing.properties.originChannel.trim()
+        ? existing.properties.originChannel.trim()
         : undefined;
+    const boundOrigin = existingOrigin ?? input.originChannel?.trim() ?? originChannel?.trim();
+    const boundCompartment =
+      input.compartment ??
+      (typeof existing?.properties?.compartment === "string" ? existing.properties.compartment : undefined) ??
+      compartment;
+    const mergedProps: Record<string, unknown> = {
+      ...(existing?.properties ?? {}),
+      ...(input.properties ?? {}),
+      ...(boundCompartment ? { compartment: boundCompartment } : {}),
+      ...(boundOrigin ? { originChannel: boundOrigin } : {}),
+    };
+    const properties = Object.keys(mergedProps).length > 0 ? mergedProps : undefined;
     const decayPolicy = input.decayPolicy ?? existing?.decayPolicy;
     return {
       id: input.id.trim(),
@@ -1878,16 +1904,42 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
     };
   }
 
+  private static isProtectedPersonalPlane(plane: string | undefined): boolean {
+    if (!plane) return false;
+    return (
+      plane === "owner_life" ||
+      plane === "self_core" ||
+      plane === "relational" ||
+      plane.startsWith("relational:")
+    );
+  }
+
   private validateDelta(
     delta: AtlasDelta,
     now: string,
     writeAuthority: AtlasWriteAuthority,
+    compartment?: ExecutionCompartment,
+    originChannel?: string,
   ): Map<string, AtlasNode> {
     const isLowTrustWriter =
       writeAuthority === "external_ingested" || writeAuthority === "digester_inferred";
     const projectedNodes = new Map<string, AtlasNode>(this.nodes);
+    const deltaCompartment = compartment ?? delta.compartment;
+    const deltaOriginChannel = originChannel ?? delta.originChannel;
 
     for (const input of delta.nodes ?? []) {
+      const nodeCompartment =
+        input.compartment ??
+        (typeof input.properties?.compartment === "string"
+          ? (input.properties.compartment as ExecutionCompartment)
+          : undefined) ??
+        deltaCompartment;
+      if (nodeCompartment === "dev_ops" && StereoscopicAtlas.isProtectedPersonalPlane(input.plane)) {
+        throw new AtlasError(
+          "COMPARTMENT_ORTHOGONAL_DENY",
+          `Compartment 'dev_ops' is strictly orthogonal and cannot write to plane '${input.plane}' (node ${input.id})`,
+        );
+      }
       const propText = input.properties ? JSON.stringify(input.properties) : "";
       const secretText = `${input.name}\n${input.summary}\n${(input.tags ?? []).join(" ")}\n${(input.steps ?? []).join(" ")}\n${propText}`;
       if (looksSecret(secretText)) {
@@ -1952,7 +2004,10 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
         }
       }
 
-      projectedNodes.set(trimmedId, this.buildMergedNode(input, now, writeAuthority));
+      projectedNodes.set(
+        trimmedId,
+        this.buildMergedNode(input, now, writeAuthority, deltaCompartment, deltaOriginChannel),
+      );
     }
 
     for (const edge of delta.edges ?? []) {
@@ -1968,6 +2023,17 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
       }
       const fromNode = projectedNodes.get(edge.from);
       const toNode = projectedNodes.get(edge.to);
+      if (
+        deltaCompartment === "dev_ops" &&
+        (StereoscopicAtlas.isProtectedPersonalPlane(edge.plane) ||
+          StereoscopicAtlas.isProtectedPersonalPlane(fromNode?.plane) ||
+          StereoscopicAtlas.isProtectedPersonalPlane(toNode?.plane))
+      ) {
+        throw new AtlasError(
+          "COMPARTMENT_ORTHOGONAL_DENY",
+          `Compartment 'dev_ops' is strictly orthogonal and cannot write edge touching protected plane (${edge.from} -> ${edge.to})`,
+        );
+      }
       const isCrossPlane =
         Boolean(edge.isMembraneEdge) || Boolean(fromNode && toNode && fromNode.plane !== toNode.plane);
       if (
@@ -2028,13 +2094,15 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
 
   applyDelta(
     delta: AtlasDelta,
-    nowOrOpts: string | { writeAuthority?: AtlasWriteAuthority } = new Date().toISOString(),
-    maybeOpts?: { writeAuthority?: AtlasWriteAuthority },
+    nowOrOpts: string | AtlasApplyDeltaOptions = new Date().toISOString(),
+    maybeOpts?: AtlasApplyDeltaOptions,
   ): { upsertedNodes: number; upsertedEdges: number; supersededNodes: number; supersededEdges: number } {
     const now = typeof nowOrOpts === "string" ? nowOrOpts : new Date().toISOString();
     const opts = typeof nowOrOpts === "string" ? maybeOpts : nowOrOpts;
     const writeAuthority = opts?.writeAuthority ?? delta.writeAuthority ?? "kernel_trusted";
-    const projectedNodes = this.validateDelta(delta, now, writeAuthority);
+    const compartment = opts?.compartment ?? delta.compartment;
+    const originChannel = opts?.originChannel ?? delta.originChannel;
+    const projectedNodes = this.validateDelta(delta, now, writeAuthority, compartment, originChannel);
     let upsertedNodes = 0;
     let upsertedEdges = 0;
     let supersededNodes = 0;

@@ -261,4 +261,15 @@
 2. **双头独立鉴权、中文情感隐喻防误杀与零 LLM 幂等 `POST /amb/api/steward/duo/sync`**：
    - [`src/web/server.ts`](../../src/web/server.ts) 改为独立校验 `X-Sugent-Duo-Token` 与 `Authorization: Bearer ...` 避免代理层附带 `Authorization` 遮蔽 Duo 令牌；[`policy-and-preflight-kernel.ts`](../../src/sugent/policy-and-preflight-kernel.ts) 新增 `looksDuoSecret` 仅豁免中文情感隐喻短语（如“情绪密码：……”）并二次过全量 `containsHighCoverageSecret`；[`DuoStewardCrystallizer`](../../src/sugent/duo-steward-crystallizer.ts) 放通 `W` 对话共享 `synastrySummary` 入库（仍死锁 `W` 对话与单方日记），新增零 LLM 幂等 `syncBackfillSnapshot`（重复调用不递增候选星晶 `reinforcements`、仅双人共鸣才转正）与 `onVaultUpdated` 自动投影，并在 `panoramic_portrait` 与工作台暴露脱敏 `DuoBridgeDiagnostics`。
 
+## 2026-11-30 · Wave P10 `/grill-me` 五项主理人定标与零依赖微内核取舍
+
+1. **为什么放弃新增 WASM/原生三方包，采用 Node 22 原生 `node:crypto` Ed25519 离线衰减能力票据 + `node:sqlite`**：
+   - 研究基座（[`research/2026-11-30-p10-autonomous-exploration-and-ifc/`](../../research/2026-11-30-p10-autonomous-exploration-and-ifc/00-p10-unified-architecture-and-eval-synthesis.md)）明确跨进程/跨站点需要非对称公钥离线验签与逐跳衰减 + `seal()` 封口能力；直接基于 Node 22 内置 Ed25519 实现链式签名块票据，与 Biscuit/AAT 语义 1:1 等价，同时保持零新增运行时依赖与 macOS/Electron 零打包摩擦。
+2. **五项主理人锁定边界（指导 P10.0–P10.4 全波次）**：
+   - ① 人类原文物理只读（目标端碰原文返 `422`），结构化派生字段支持全量静默自动写回（带防回音室 4 重护栏）；
+   - ② `bigfive-duo-site` MVP 严格继承 `M` 完整 RBAC 可见资产（含历史 Post+评论、`M` 日记、`W` 公开给 `M` 的日记、月度校准/微约定/星晶/复盘报告与站内 `chat_messages`，物理屏蔽 `W` 未公开日记/草稿/私密口袋/未到期胶囊）；
+   - ③ `dev_ops` 享 100% 排查视野，原始库表/日志 72h 自动销毁且与 `personal_memory`/`life_steward` 绝对正交，仅剥离全部业务/PII/金丝雀后的纯技术教训可自动沉淀入 `domain_work`；
+   - ④ 硅基多目标并行探索与回写过程全静默（`#/steward` 可查进度），日常新发现归入次日晨报（`<=5` 条），仅首次全量盘点完成、不可自动消解冲突或权限/预算阻断时发 1 条实时短卡；
+   - ⑤ Stage-1 MVP 验真 `bigfive-duo-site`，Stage-2 紧接接入 Git 研发舰队 + `andylyu.com` 智库与 NotebookLM。
+
 

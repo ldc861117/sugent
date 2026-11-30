@@ -202,6 +202,8 @@ export interface DuoBridgeSyncCounts {
   skippedSecretCount: number;
 }
 
+export type DuoBridgeAuthMode = "capability_ed25519" | "bridge_token";
+
 export interface DuoBridgeDiagnostics {
   bridgeTokenConfigured: boolean;
   configuredTokenCount: number;
@@ -210,6 +212,9 @@ export interface DuoBridgeDiagnostics {
   totalRequestsAccepted: number;
   totalRequestsRejected: number;
   totalSecretFilteredDrops: number;
+  lastAuthMode?: DuoBridgeAuthMode;
+  capabilityAcceptedCount?: number;
+  bridgeTokenAcceptedCount?: number;
   lastInboundAt?: string;
   lastInboundRoute?: string;
   lastInboundSpaceId?: string;
@@ -513,6 +518,9 @@ export class DuoStewardCrystallizer {
   private totalRequestsAccepted = 0;
   private totalRequestsRejected = 0;
   private totalSecretFilteredDrops = 0;
+  private lastAuthMode?: DuoBridgeAuthMode;
+  private capabilityAcceptedCount = 0;
+  private bridgeTokenAcceptedCount = 0;
   private lastInboundAt?: string;
   private lastInboundRoute?: string;
   private lastInboundSpaceId?: string;
@@ -589,11 +597,20 @@ export class DuoStewardCrystallizer {
     spaceId?: string;
     reason?: string;
     syncCounts?: DuoBridgeSyncCounts;
+    authMode?: DuoBridgeAuthMode;
   }): void {
     const now = this.nowIsoFn();
     const cleanRoute = String(params.route || "").trim().slice(0, 80);
+    if (params.authMode) {
+      this.lastAuthMode = params.authMode;
+    }
     if (params.ok) {
       this.totalRequestsAccepted += 1;
+      if (params.authMode === "capability_ed25519") {
+        this.capabilityAcceptedCount += 1;
+      } else if (params.authMode === "bridge_token") {
+        this.bridgeTokenAcceptedCount += 1;
+      }
       this.lastInboundAt = now;
       if (cleanRoute) this.lastInboundRoute = cleanRoute;
       if (params.spaceId && params.spaceId.trim()) {
@@ -647,6 +664,9 @@ export class DuoStewardCrystallizer {
       totalRequestsAccepted: this.totalRequestsAccepted,
       totalRequestsRejected: this.totalRequestsRejected,
       totalSecretFilteredDrops: this.totalSecretFilteredDrops,
+      ...(this.lastAuthMode ? { lastAuthMode: this.lastAuthMode } : {}),
+      capabilityAcceptedCount: this.capabilityAcceptedCount,
+      bridgeTokenAcceptedCount: this.bridgeTokenAcceptedCount,
       ...(this.lastInboundAt ? { lastInboundAt: this.lastInboundAt } : {}),
       ...(this.lastInboundRoute ? { lastInboundRoute: this.lastInboundRoute } : {}),
       ...(this.lastInboundSpaceId ? { lastInboundSpaceId: this.lastInboundSpaceId } : {}),
@@ -916,7 +936,10 @@ export class DuoStewardCrystallizer {
    * - 硬隐私红线：严格过滤 `diaries` 仅保留 `author === "M"`，绝不吸收伴侣 `W` 单方未公开日记；
    * - 硬主权红线：候选星晶重复同步绝不递增 `reinforcements` 强行转正，仅当传入 `status === "crystallized"` 且已获 `M` 与 `W` 双方共鸣时方以 `crystallized` 落盘。
    */
-  syncBackfillSnapshot(input: DuoSyncBackfillInput): DuoSyncBackfillResult {
+  syncBackfillSnapshot(
+    input: DuoSyncBackfillInput,
+    opts?: { authMode?: DuoBridgeAuthMode },
+  ): DuoSyncBackfillResult {
     const spaceId = sanitizeDuoSpaceId(input.spaceId);
     const labels = input.partnerLabels ?? resolveDefaultPartnerLabels();
     const now = this.nowIsoFn();
@@ -1236,6 +1259,7 @@ export class DuoStewardCrystallizer {
       ok: true,
       spaceId,
       syncCounts,
+      ...(opts?.authMode ? { authMode: opts.authMode } : {}),
     });
     this.opts.onVaultUpdated?.(spaceId);
 
