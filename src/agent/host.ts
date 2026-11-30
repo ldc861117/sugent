@@ -492,8 +492,19 @@ export function summarizeCall(name: string, argsJson: string): string {
     /* ignore */
   }
   const pick = a.command ?? a.cmd ?? a.path ?? a.file_path ?? a.filePath ?? a.file ?? a.url ?? a.query ?? a.pattern;
-  const s = typeof pick === "string" ? pick : Array.isArray(pick) ? pick.join(" ") : "";
-  const one = s.replace(/\s+/g, " ").trim();
+  const pickStr = typeof pick === "string" ? pick : Array.isArray(pick) ? pick.join(" ") : "";
+  const actionStr = typeof a.action === "string" ? a.action.trim() : "";
+  const subActionStr = typeof a.subAction === "string" ? a.subAction.trim() : "";
+  const targetStr =
+    pickStr ||
+    (typeof a.projectQuery === "string" ? a.projectQuery : "") ||
+    (typeof a.docPath === "string" ? a.docPath : "") ||
+    (typeof a.title === "string" ? a.title : "") ||
+    (typeof a.todoQuery === "string" ? a.todoQuery : "");
+  const combined = actionStr
+    ? [subActionStr ? `${actionStr}/${subActionStr}` : actionStr, targetStr.trim()].filter(Boolean).join(" · ")
+    : pickStr;
+  const one = combined.replace(/\s+/g, " ").trim();
   return one ? `${name}: ${one.length > 120 ? one.slice(0, 117) + "…" : one}` : name;
 }
 

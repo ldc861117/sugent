@@ -22,6 +22,14 @@ import {
   removeChatOutbox,
   writeChatDraft,
 } from "../lib/chat-outbox.js";
+import {
+  MAX_CHAT_IMAGES,
+  extractImageFilesFromTransfer,
+  readChatImageFile,
+  serializePendingImagesForApi,
+  splitPersistedInboundImages,
+  validatePendingChatImageFiles,
+} from "../lib/chat-images.js";
 import { confirmSheet, failed, saved, useStore } from "../lib/store.js";
 import { completed, currentStep as guideStep, demo, fill, guide, isActive, isMediaFile, markDone, refreshGuide } from "../lib/guide.js";
 import { fmtSep, fmtClock, fmtDur } from "../lib/format.js";
@@ -225,6 +233,8 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   const [items, setItems] = useState(null);
   const [convModel, setConvModel] = useState("");
   const [text, setText] = useState("");
+  const [pendingImages, setPendingImages] = useState([]);
+  const [dragging, setDragging] = useState(false);
   // generating：正在跟着一条消息（本页发出的，或切回 / 刷新后接上的）；stopping：按了停止，等服务端收尾
   const [generating, setGenerating] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -242,6 +252,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   const scroller = useRef(null);
   const stick = useRef(true);
   const ta = useRef(null);
+  const imgInputRef = useRef(null);
   const plusRef = useRef(null);
   const modelRef = useRef(null);
   const permRef = useRef(null);
@@ -308,6 +319,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       setText(savedDraft);
       if (savedDraft) requestAnimationFrame(() => autoGrow(ta.current));
     }
+    setPendingImages([]);
     const onHandoff = (e) => applyDraft(e?.detail?.draftText, e?.detail?.hash);
     window.addEventListener("sugent:handoff-draft", onHandoff);
     return () => window.removeEventListener("sugent:handoff-draft", onHandoff);
@@ -503,26 +515,103 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   };
   attachRef.current = attach;
 
+  const addImageFiles = useCallback(
+    async (files) => {
+      if (!files || !files.length) return;
+      const { accepted, rejected } = validatePendingChatImageFiles(files, pendingImages.length);
+      if (rejected.length) {
+        const first = rejected[0];
+        if (first.reason === "too_many") failed(t("chat.composer.imageTooMany", { max: MAX_CHAT_IMAGES }));
+        else if (first.reason === "too_large") failed(t("chat.composer.imageTooLarge"));
+        else failed(t("chat.composer.imageUnsupported"));
+      }
+      if (!accepted.length) return;
+      const loaded = [];
+      for (const { file } of accepted) {
+        try {
+          loaded.push(await readChatImageFile(file));
+        } catch (e) {
+          failed(e);
+        }
+      }
+      if (loaded.length && mounted.current) {
+        setPendingImages((prev) => [...prev, ...loaded].slice(0, MAX_CHAT_IMAGES));
+        requestAnimationFrame(() => ta.current?.focus());
+      }
+    },
+    [pendingImages.length],
+  );
+
+  const removePendingImage = (imgId) => {
+    setPendingImages((prev) => prev.filter((x) => x.id !== imgId));
+  };
+
+  const onPaste = (e) => {
+    const imgs = extractImageFilesFromTransfer(e.clipboardData);
+    if (!imgs.length) return;
+    // Only suppress default paste when clipboard contains image(s) without plain text; if text is also present, keep text paste too.
+    const plain = e.clipboardData?.getData?.("text/plain") || "";
+    if (!plain) e.preventDefault();
+    void addImageFiles(imgs);
+  };
+
+  const onDragOver = (e) => {
+    if (!e.dataTransfer?.types?.includes?.("Files")) return;
+    e.preventDefault();
+    if (!dragging) setDragging(true);
+  };
+
+  const onDragLeave = (e) => {
+    if (e.currentTarget.contains(e.relatedTarget)) return;
+    setDragging(false);
+  };
+
+  const onDrop = (e) => {
+    if (!e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    setDragging(false);
+    const imgs = extractImageFilesFromTransfer(e.dataTransfer);
+    if (imgs.length) void addImageFiles(imgs);
+    else failed(t("chat.composer.imageUnsupported"));
+  };
+
+  const onFilePick = (e) => {
+    const picked = Array.from(e.target?.files || []);
+    e.target.value = "";
+    if (picked.length) void addImageFiles(picked);
+  };
+
   /**
    * 回复还在进行时又发一条（不是命令）：交给服务端并进正在进行的处理，模型下一步就看到它，回复在那一条里一起给。
    * 用户消息先插在进行中的回复上面；服务端没能并入（那一轮刚好结束）时它按普通消息处理，结束后重新读历史。
    */
-  const steer = async (msg) => {
+  const steer = async (msg, imgs = []) => {
+    const apiImages = serializePendingImagesForApi(imgs);
     setText("");
+    setPendingImages([]);
     writeChatDraft(bot.id, "");
     requestAnimationFrame(() => autoGrow(ta.current));
-    lastUser.current = msg;
+    if (msg) lastUser.current = msg;
     stick.current = true;
     const turn = following.current?.turn;
     setItems((l) => {
       const list = l || [];
-      const user = { kind: "msg", id: uid(), role: "user", text: msg, at: Date.now(), enter: true, turn };
+      const user = {
+        kind: "msg",
+        id: uid(),
+        role: "user",
+        text: msg,
+        ...(imgs.length ? { images: imgs.map((x) => ({ id: x.id, src: x.dataUrl, name: x.name })) } : {}),
+        at: Date.now(),
+        enter: true,
+        turn,
+      };
       const i = list.findIndex((x) => x.live && x.turn === turn);
       return i < 0 ? [...list, user] : [...list.slice(0, i), user, ...list.slice(i)];
     });
     reloadAfter.current = true;
     try {
-      await streamChat(bot.id, msg, {}, new AbortController().signal);
+      await streamChat(bot.id, msg, {}, new AbortController().signal, apiImages);
     } catch (e) {
       failed(e);
     }
@@ -534,25 +623,41 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
 
   const send = async (raw, retryMeta) => {
     const msg = (raw ?? text).trim();
-    if (msg && (generating || following.current) && !msg.startsWith("/") && raw === undefined) return steer(msg);
-    if (!msg || generating || following.current) return;
+    const imgs = raw === undefined ? pendingImages : (retryMeta?.images || []);
+    const hasContent = Boolean(msg || imgs.length > 0);
+    if (hasContent && (generating || following.current) && !msg.startsWith("/") && raw === undefined) {
+      return steer(msg, imgs);
+    }
+    if (!hasContent || generating || following.current) return;
+    const apiImages = serializePendingImagesForApi(imgs);
     if (raw === undefined) {
       setText("");
+      setPendingImages([]);
       writeChatDraft(bot.id, "");
       requestAnimationFrame(() => autoGrow(ta.current));
     }
-    if (!msg.startsWith("/")) lastUser.current = msg;
+    if (msg && !msg.startsWith("/")) lastUser.current = msg;
     sentOnce.current = true;
     stick.current = true;
     const liveId = uid();
     const isReset = /^\/reset\b/i.test(msg);
-    const ob = !msg.startsWith("/") ? enqueueChatOutbox(bot.id, { id: retryMeta?.outboxId, text: msg }) : null;
+    const ob = msg && !msg.startsWith("/") && !imgs.length ? enqueueChatOutbox(bot.id, { id: retryMeta?.outboxId, text: msg }) : null;
     setItems((l) => [
       ...(l || []).filter((x) => (!ob || x.outboxId !== ob.id) && (!retryMeta?.errorItemId || x.id !== retryMeta.errorItemId)),
-      { kind: "msg", id: uid(), role: "user", text: msg, at: Date.now(), enter: true, turn: liveId, ...(ob ? { outboxId: ob.id } : {}) },
+      {
+        kind: "msg",
+        id: uid(),
+        role: "user",
+        text: msg,
+        ...(imgs.length ? { images: imgs.map((x) => ({ id: x.id, src: x.dataUrl, name: x.name })) } : {}),
+        at: Date.now(),
+        enter: true,
+        turn: liveId,
+        ...(ob ? { outboxId: ob.id } : {}),
+      },
       { kind: "msg", id: liveId, role: "assistant", text: "", at: Date.now(), live: true, startedAt: Date.now(), turn: liveId, ...(ob ? { outboxId: ob.id } : {}) },
     ]);
-    const finalText = await follow(liveId, liveId, (h, signal) => streamChat(bot.id, msg, h, signal), ob?.id);
+    const finalText = await follow(liveId, liveId, (h, signal) => streamChat(bot.id, msg, h, signal, apiImages), ob?.id);
     if (finalText === null) return;
     const rawErr = isError(finalText) ? errText(finalText) : "";
     const displayErr = rawErr ? (isTransientGatewayError(rawErr) ? t("chat.error.gatewayUnavailable") : rawErr) : "";
@@ -586,7 +691,20 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
         const { turn, ...it } = item; // 结束了：不再属于进行中的消息
         if (it.id !== liveId) out.push(it);
         else if (isError(finalText))
-          out.push({ kind: "error", id: liveId, text: displayErr, retry: msg.startsWith("/") ? undefined : msg, ...(ob ? { outboxId: ob.id } : {}), at: it.at, activity: it.activity, interim: it.interim, files: it.files, workedMs: Date.now() - it.startedAt, enter: true });
+          out.push({
+            kind: "error",
+            id: liveId,
+            text: displayErr,
+            retry: msg.startsWith("/") ? undefined : msg,
+            ...(imgs.length ? { retryImages: imgs } : {}),
+            ...(ob ? { outboxId: ob.id } : {}),
+            at: it.at,
+            activity: it.activity,
+            interim: it.interim,
+            files: it.files,
+            workedMs: Date.now() - it.startedAt,
+            enter: true,
+          });
         else if (finalText || it.activity?.length || it.interim?.length || it.files?.length) out.push({ ...it, text: finalText, live: false, workedMs: Date.now() - it.startedAt });
       }
       return isReset && !isError(finalText) ? out.filter((x) => x.id === liveId) : out;
@@ -702,6 +820,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     }
   };
   const plusItems = [
+    { label: t("chat.menu.attachImage"), onSelect: () => imgInputRef.current?.click() },
     { label: t("chat.menu.switchModel"), onSelect: () => requestAnimationFrame(() => setMenu("model")) },
     { sep: true },
     { label: t("chat.menu.newConv"), note: "/new", onSelect: () => send("/new") },
@@ -741,6 +860,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   const rows = useMemo(() => {
     const out = [];
     let prev = null;
+    const activeConv = convId.current || `${bot.id}:web:console`;
     const lastAi = (items || []).findLast((x) => x.kind === "msg" && x.role === "assistant" && !x.live)?.id;
     for (const it of items || []) {
       if (it.at && (!prev?.at || new Date(it.at).toDateString() !== new Date(prev.at).toDateString() || it.at - prev.at > 15 * 60_000)) {
@@ -753,9 +873,23 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       if (it.kind === "msg") {
         // 回复：工作状态行（处理过程折叠在里面）、模型说的话（回合中间说的在前）、交付的文件
         const shown = it.role === "user" ? it.text : shownText(it);
+        const parsedUser = it.role === "user" ? splitPersistedInboundImages(it.text) : null;
+        const userImages =
+          it.role === "user"
+            ? it.images?.length
+              ? it.images
+              : (parsedUser?.inboundImagePaths || []).map((p, idx) => ({
+                  id: `${it.id}-in-${idx}`,
+                  src: `/amb/api/conversations/${encodeURIComponent(activeConv)}/file?path=${encodeURIComponent(p)}`,
+                  name: p.split("/").pop() || "image",
+                }))
+            : [];
+        const userDisplayText = it.role === "user" ? (userImages.length ? parsedUser?.text || "" : it.text) : "";
         out.push(html`<div class=${`${cls}${it.id === lastAi ? " last" : ""}`} key=${it.id}>
           ${it.role === "user"
-            ? html`<div class="msg"><${Linkified} text=${it.text} /></div><${MsgActions} text=${it.text} at=${it.at} />`
+            ? html`${userImages.length > 0 && html`<div class="user-msg-images">${userImages.map((img) => html`<img key=${img.id} src=${img.src} alt=${img.name || "image"} onLoad=${onMedia} />`)}</div>`}
+                ${userDisplayText && html`<div class="msg"><${Linkified} text=${userDisplayText} /></div>`}
+                <${MsgActions} text=${it.text} at=${it.at} />`
             : html`${(it.live || it.workedMs || it.steps) && html`<${WorkLine} live=${it.live} stopping=${it.live && stopping} reconnecting=${it.reconnecting} text=${it.text} startedAt=${it.startedAt} workedMs=${it.workedMs}
                 steps=${it.activity} count=${it.steps} load=${it.mid ? loadActivity(it.mid) : undefined} />`}
               ${shown && html`<div class="msg"><${Markdown} text=${shown} /></div>`}
@@ -768,11 +902,12 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       } else if (it.kind === "media-demo") {
         out.push(html`<div class=${cls} key=${it.id}><${MediaDemo} onLoad=${onMedia} /></div>`);
       } else if (it.kind === "error") {
+        const canRetry = Boolean(it.retry || it.retryImages?.length);
         out.push(html`<div class=${cls} key=${it.id}>
           ${(it.activity?.length || it.steps) && html`<${WorkLine} workedMs=${it.workedMs} steps=${it.activity} count=${it.steps} load=${it.mid ? loadActivity(it.mid) : undefined} />`}
           ${it.interim?.length > 0 && html`<div class="msg"><${Markdown} text=${it.interim.join("\n\n")} /></div>`}
           ${files(it)}
-          <${ErrorNotice} text=${it.text} onRetry=${it.retry ? () => send(it.retry, { outboxId: it.outboxId, errorItemId: it.id }) : undefined} onFixKey=${() => onOpenSettings("modelflare", "connection")} />
+          <${ErrorNotice} text=${it.text} onRetry=${canRetry ? () => send(it.retry || "", { outboxId: it.outboxId, errorItemId: it.id, images: it.retryImages }) : undefined} onFixKey=${() => onOpenSettings("modelflare", "connection")} />
         </div>`);
       }
       // 回复下面直接挂在同一行里（在复制按钮之前）；挂在卡片、文件、出错提示后面时自成一行
@@ -780,13 +915,13 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       prev = it;
     }
     return out;
-  }, [items, generating, stopping, chipsAfter, lang, canOpen]);
+  }, [items, generating, stopping, chipsAfter, lang, canOpen, bot.id]);
 
   const empty = items && items.length === 0;
   const showGuide = isActive(g) && !g.seen.includes("intro") && !!guideStep(g);
   // 头像跟着对话走：等你批准 > 还没出字（思考）/ 出字了（回复）> 你在输入（在听）
   const replying = generating && (items || []).some((x) => x.live && x.text);
-  const face = pending > 0 ? "waiting" : generating ? (replying ? "replying" : "thinking") : text.trim() ? "listening" : "idle";
+  const face = pending > 0 ? "waiting" : generating ? (replying ? "replying" : "thinking") : (text.trim() || pendingImages.length > 0) ? "listening" : "idle";
   const companionBc = useRef(null);
   const lastSigFace = useRef(null);
   const lastSigCueAt = useRef(0);
@@ -827,6 +962,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   // 点发送 / 停止不抢输入框的焦点：光标留在原处，接着就能打下一句（键盘 Tab 过去照样能按）
   const keepFocus = (e) => e.preventDefault();
   const permMap = perms();
+  const canSendNow = Boolean(text.trim() || pendingImages.length > 0);
   return html`<section class=${`chat${scrolled ? " scrolled" : ""}`} data-screen="chat" aria-label=${t("chat.aria", { name: bot.name })}>
     <header class="chat-head">
       ${onOpenNav && html`<button type="button" ref=${navBtnRef} class="icon-btn mobile-nav-btn" title=${t("app.openNav")} aria-label=${t("app.openNav")}
@@ -862,9 +998,17 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     </div>
     ${toBottomBtn.mounted && html`<button type="button" class=${`to-bottom${toBottomBtn.leaving ? " leaving" : ""}`} aria-label=${t("chat.toBottom")} onClick=${toBottom}><${Icon} name="down" size="md" />${unseen && html`<span class="new"></span>`}</button>`}
     <div class="composer-dock">
-      <div class="composer" data-guide="composer">
+      <div class=${`composer${dragging ? " drag" : ""}`} data-guide="composer" onDragOver=${onDragOver} onDragLeave=${onDragLeave} onDrop=${onDrop}>
+        <input ref=${imgInputRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple style="display:none" onChange=${onFilePick} />
+        ${pendingImages.length > 0 && html`<div class="composer-images">
+          ${pendingImages.map((img) => html`<div class="composer-img-chip" key=${img.id}>
+            <img src=${img.dataUrl} alt=${img.name} />
+            <button type="button" class="composer-img-rm" aria-label=${t("chat.composer.removeImage")} title=${t("chat.composer.removeImage")} onClick=${() => removePendingImage(img.id)}>×</button>
+          </div>`)}
+        </div>`}
         <textarea ref=${ta} rows="1" placeholder=${t("chat.composer.placeholder", { name: bot.name })} aria-label=${t("chat.composer.label")} value=${text}
           onInput=${(e) => { const v = e.target.value; setText(v); writeChatDraft(bot.id, v); setSlashOff(false); setSlashSel(0); autoGrow(e.target); }}
+          onPaste=${onPaste}
           onKeyDown=${onKey} />
         <div class="composer-bar">
         <button type="button" class="plus" ref=${plusRef} aria-label=${t("chat.menu.more")} aria-haspopup="menu" aria-expanded=${menu === "plus"} onClick=${() => setMenu(menu === "plus" ? null : "plus")}><${Icon} name="plus" size="md" /></button>
@@ -877,13 +1021,13 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
           onClick=${() => setMenu(menu === "model" ? null : "model")}>
           <span class="v">${effective ? shortModel(effective) : t("chat.composer.pickModel")}</span><${Icon} name="chevDown" />
         </button>
-        ${generating && text.trim() && !text.trim().startsWith("/") && !stopping
+        ${generating && canSendNow && !text.trim().startsWith("/") && !stopping
           ? html`<button type="button" class="send" aria-label=${t("chat.composer.steer")} title=${t("chat.composer.steerTitle", { key: sendKey === "mod" ? MOD_ENTER : "Enter" })} onMouseDown=${keepFocus} onClick=${() => send()}><${Icon} name="up" size="md" strong /></button>`
           : null}
         ${generating
           ? html`<button type="button" class="send stop" aria-label=${stopping ? t("chat.composer.stopping") : t("chat.composer.stop")} title=${stopping ? t("chat.composer.stopping") : t("chat.composer.stopTitle")}
               disabled=${stopping} aria-busy=${stopping} onMouseDown=${keepFocus} onClick=${stop}>${stopping ? html`<${Spinner} />` : html`<${Icon} name="stop" size="md" />`}</button>`
-          : html`<button type="button" class=${`send${sentOnce.current ? " back" : ""}`} aria-label=${t("chat.composer.send")} title=${t("chat.composer.sendTitle", { key: sendKey === "mod" ? MOD_ENTER : "Enter" })} disabled=${!text.trim()} onMouseDown=${keepFocus} onClick=${() => send()}><${Icon} name="up" size="md" strong /></button>`}
+          : html`<button type="button" class=${`send${sentOnce.current ? " back" : ""}`} aria-label=${t("chat.composer.send")} title=${t("chat.composer.sendTitle", { key: sendKey === "mod" ? MOD_ENTER : "Enter" })} disabled=${!canSendNow} onMouseDown=${keepFocus} onClick=${() => send()}><${Icon} name="up" size="md" strong /></button>`}
         </div>
       </div>
     </div>

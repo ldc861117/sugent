@@ -210,6 +210,8 @@ import {
   EdgeTentacleHub,
   readSanitizedGovernanceDocFromRepo,
   redactLocalPaths,
+  type EdgeAckCommandInput,
+  type EdgeAckCommandResult,
   type EdgeIngestPulseInput,
   type EdgeNodeStatus,
   type EdgeQueuedCommand,
@@ -4512,7 +4514,6 @@ export class SugentStewardHostService {
     }
     if (op === "panoramic_portrait") {
       await this.refreshRemoteOpsSnapshot().catch(() => undefined);
-      this.syncDuoMembraneToAtlas();
       const portrait = this.buildHolisticOwnerPortraitSnapshot();
       return {
         ok: true,
@@ -4521,10 +4522,38 @@ export class SugentStewardHostService {
     }
     if (op === "recall_memory") {
       const q = String(args.query ?? args.projectQuery ?? "").trim();
+      const panoramicRecallText = this.recallOwnerPanoramicForDsh(q);
       return {
         ok: true,
         query: q,
-        panoramicRecallText: this.recallOwnerPanoramicForDsh(q),
+        panoramicRecallText,
+      };
+    }
+    if (op === "recall_chat_history") {
+      const q = String(args.query ?? args.projectQuery ?? "").trim();
+      const rawChannel = String(args.channel ?? "all").trim();
+      const channel =
+        rawChannel === "weixin" || rawChannel === "web" || rawChannel === "feishu" || rawChannel === "gemini_app"
+          ? rawChannel
+          : "all";
+      const daysBack = typeof args.daysBack === "number" && Number.isFinite(args.daysBack) ? args.daysBack : undefined;
+      const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : 16;
+      const recalled = this.recallChatHistory({
+        ...(q ? { query: q } : {}),
+        channel,
+        ...(daysBack !== undefined ? { daysBack } : {}),
+        limit,
+        ownerOnly: true,
+      });
+      return {
+        ok: true,
+        query: q,
+        channel,
+        totalMatched: recalled.totalMatched,
+        channelsCovered: recalled.channelsCovered,
+        windowStartIso: recalled.windowStartIso,
+        windowEndIso: recalled.windowEndIso,
+        items: recalled.items,
       };
     }
     if (op === "director_synergy" && String(args.subAction ?? "status") === "status") {
@@ -4595,6 +4624,175 @@ export class SugentStewardHostService {
   }
 
   private readonly remoteStepSeqByConv = new Map<string, number>();
+  private readonly cloudFallbackOriginIds = new Set<string>();
+
+  /**
+   * 免打扰时段或即时推送失败时，将重要通知压入 `ProactiveCadence` 晨报队列持久化落盘（绝不静默丢弃），
+   * 待次日早报或醒来脉冲时自动汇总推送。
+   */
+  recordDeferredOwnerNotice(input: {
+    dedupeKey: string;
+    title: string;
+    summary: string;
+    actionHint?: string;
+    targetRefId?: string;
+  }): { queued: boolean } {
+    const cleanKey = String(input.dedupeKey ?? "").trim();
+    const cleanTitle = String(input.title ?? "").trim().slice(0, 80);
+    const cleanSummary = String(input.summary ?? "").trim().slice(0, 220);
+    if (!cleanKey || !cleanSummary) return { queued: false };
+    const nowIso = this.nowIsoFn();
+    const dateKey = this.currentDateKey(nowIso);
+    const candidate: ProactiveCandidate = {
+      candidateId: `defer-${crypto.createHash("sha256").update(cleanKey).digest("hex").slice(0, 10)}`,
+      dedupeKey: cleanKey,
+      kind: "fleet_collision_or_alert",
+      urgency: "normal",
+      title: cleanTitle || "离线期间任务回执",
+      threeLineBody: [
+        cleanSummary,
+        input.actionHint?.trim().slice(0, 140) || "需要我重派至云端或排查本机原因时直接回复即可。",
+        `记录时间：${nowIso.slice(0, 16).replace("T", " ")}`,
+      ],
+      ...(input.targetRefId ? { targetRefId: input.targetRefId } : {}),
+    };
+    const res = this.budgetGate.evaluateAndRecord([candidate], dateKey, true, { nowIso });
+    return { queued: res.foldToMorningDigest.length > 0 };
+  }
+
+  /**
+   * 统一处理边缘触手指令回执：
+   * 1. 写入 `edgeHub.ackCommand`；
+   * 2. 若本机 `local_antigravity` 新会话因 `agentapi` / 环境不可用失败，且云端已挂载 `agy` 发射器、目标仓无未推送本地脏改动，
+   *    则自动切走 `antigravity_remote_sandbox` 云端沙盒接力重派（单次防环）；
+   * 3. 若当前处于免打扰时段，将最终通知落入 `morningDigestQueue` 持久化，确保次日不漏报。
+   */
+  async handleEdgeCommandAck(
+    commandId: string,
+    input: EdgeAckCommandInput,
+  ): Promise<
+    EdgeAckCommandResult & {
+      fallbackCommandId?: string;
+      fallbackLaunched?: boolean;
+      fallbackSkippedReason?: string;
+      deferredToMorning?: boolean;
+      shouldPushNow?: boolean;
+    }
+  > {
+    const ack = this.edgeHub.ackCommand(commandId, input);
+    if (!ack.ok || ack.idempotent || !ack.command) {
+      return { ...ack, deferredToMorning: false, shouldPushNow: false };
+    }
+
+    const cmd = ack.command;
+    let finalNotifyText = ack.ownerNotifyText;
+    let fallbackCommandId: string | undefined;
+    let fallbackLaunched = false;
+    let fallbackSkippedReason: string | undefined;
+
+    const isLocalNewCodingFailure =
+      input.status === "failed" &&
+      cmd.action === "dispatch_antigravity_new" &&
+      cmd.executionTarget !== "antigravity_remote_sandbox" &&
+      cmd.targetNodeId !== "cloud-hub" &&
+      !this.cloudFallbackOriginIds.has(cmd.id);
+
+    const failureText = `${input.summary ?? ""} ${cmd.summary ?? ""}`.trim();
+    const isEnvOrAgentApiFailure =
+      /(?:agentapi|退出码|enoent|not found|start_failed|econnrefused|spawn|timeout)/i.test(failureText);
+
+    if (isLocalNewCodingFailure && isEnvOrAgentApiFailure) {
+      if (!this.dispatcher.hasRemoteLauncherAvailable()) {
+        fallbackSkippedReason = "REMOTE_LAUNCHER_UNAVAILABLE";
+      } else {
+        const fleet = this.getMergedOpsFleetSnapshot();
+        const projects = fleet?.projects ?? [];
+        const matchedProj =
+          (cmd.projectKey ? this.matchFleetProject(projects, cmd.projectKey) : undefined) ??
+          (cmd.workspaceHint ? this.matchFleetProject(projects, cmd.workspaceHint) : undefined);
+        const hasDirtyOrAhead = Boolean(
+          matchedProj?.gitSync &&
+            ((matchedProj.gitSync.dirtyCount ?? 0) > 0 || (matchedProj.gitSync.aheadCount ?? 0) > 0),
+        );
+        if (hasDirtyOrAhead) {
+          fallbackSkippedReason = "LOCAL_DIRTY_OR_UNPUSHED";
+          if (finalNotifyText) {
+            finalNotifyText = `${finalNotifyText}（本机仓库存在未推送改动，未自动切云端，避免覆盖现场）`;
+          }
+        } else {
+          this.cloudFallbackOriginIds.add(cmd.id);
+          const remoteProject =
+            cmd.remoteProject ||
+            matchedProj?.displayName ||
+            cmd.workspaceHint ||
+            (cmd.projectKey ? cmd.projectKey.split(/[/:]/).pop() : undefined);
+          const fallbackCmd = this.edgeHub.enqueueCommand({
+            targetNodeId: "cloud-hub",
+            action: "dispatch_antigravity_new",
+            title: cmd.title,
+            prompt: cmd.prompt || cmd.summary || cmd.title,
+            summary: `由本机失败自动接力重派：${(cmd.prompt || cmd.title).slice(0, 160)}`,
+            delegationMode: cmd.delegationMode ?? "fast_fix",
+            executionTarget: "antigravity_remote_sandbox",
+            ...(remoteProject ? { remoteProject } : {}),
+            ...(cmd.projectKey ? { projectKey: cmd.projectKey } : {}),
+            ...(cmd.workspaceHint ? { workspaceHint: cmd.workspaceHint } : {}),
+          });
+          fallbackCommandId = fallbackCmd.id;
+          const remoteLaunch = await this.launchOrResumeRemoteSandboxCommand({
+            cmdId: fallbackCmd.id,
+            mode: "new",
+            title: fallbackCmd.title,
+            prompt: fallbackCmd.prompt || fallbackCmd.title,
+            ...(remoteProject ? { remoteProject } : {}),
+            executionMode: cmd.delegationMode === "native_plan" ? "plan" : "accept-edits",
+            ...(cmd.projectKey ? { projectKey: cmd.projectKey } : {}),
+            ...(cmd.workspaceHint ? { workspaceHint: cmd.workspaceHint } : {}),
+          });
+          if (remoteLaunch.ok) {
+            fallbackLaunched = true;
+            const briefReason = cmd.summary ? `（${cmd.summary}）` : "";
+            finalNotifyText = `本机未能拉起「${cmd.title}」${briefReason}，已自动改走云端沙盒接力重派。`;
+          } else {
+            fallbackSkippedReason = remoteLaunch.errorCode ?? "CLOUD_FALLBACK_FAILED";
+            const cloudErr = remoteLaunch.message ?? remoteLaunch.errorCode ?? "云端拉起失败";
+            finalNotifyText = `本机未能拉起「${cmd.title}」（${cmd.summary || "启动失败"}），自动转云端兜底也失败：${cloudErr}`;
+          }
+        }
+      }
+    }
+
+    let deferredToMorning = false;
+    let shouldPushNow = false;
+    if (finalNotifyText) {
+      if (this.quietHoursActive) {
+        const queued = this.recordDeferredOwnerNotice({
+          dedupeKey: `edge-ack:${cmd.id}:${input.status}`,
+          title: input.status === "failed" ? `研发派单回执：${cmd.title}` : `研发任务完成：${cmd.title}`,
+          summary: finalNotifyText,
+          actionHint: fallbackLaunched
+            ? "云端沙盒已在后台接力执行，等待产出结果即可。"
+            : input.status === "failed"
+              ? "如需排查本机环境或手动改走云端重派，直接告诉我即可。"
+              : "可按需抽检结果或安排下一步。",
+          targetRefId: cmd.id,
+        });
+        deferredToMorning = queued.queued;
+      } else {
+        shouldPushNow = true;
+      }
+    }
+
+    return {
+      ...ack,
+      ...(finalNotifyText ? { ownerNotifyText: finalNotifyText } : {}),
+      ...(fallbackCommandId ? { fallbackCommandId } : {}),
+      fallbackLaunched,
+      ...(fallbackSkippedReason ? { fallbackSkippedReason } : {}),
+      deferredToMorning,
+      shouldPushNow,
+    };
+  }
 
   private async launchOrResumeRemoteSandboxCommand(params: {
     cmdId: string;
@@ -4879,6 +5077,7 @@ export class SugentStewardHostService {
 
   buildHolisticOwnerPortraitSnapshot(): HolisticOwnerPortrait {
     this.syncDuoMembraneToAtlas();
+    const nowIso = this.nowIsoFn();
     const ledger = this.ledger.snapshotForCaller("owner_private");
     const fleet = this.getMergedOpsFleetSnapshot();
     const duoView = this.getOwnerDuoPanoramicView();
@@ -4886,6 +5085,7 @@ export class SugentStewardHostService {
     const atlasRecalled = this.atlas.recallStereoscopic("", {
       callerPrincipals: ["sugent_self", "owner:M"],
       maxNodes: 24,
+      nowIso,
     });
     const runningSessionCount = (this.lastScanResult?.sessions ?? []).filter((s) => s.isRunning).length;
     return buildHolisticOwnerPortrait({
@@ -4896,43 +5096,59 @@ export class SugentStewardHostService {
       duoWeather,
       mindJournal: this.mindLoop.getMindJournalSnapshot(12),
       runningSessionCount,
-      nowIso: this.nowIsoFn(),
+      nowIso,
     });
   }
 
   /**
-   * 供 Web/DSH 主理人一对一会话的 `recall` 工具无缝调取宿主机全景立体记忆（五维账本 + Atlas + duo-site M/共创域 + 知己侧写），
-   * 彻底消除“容器沙盒无法读取 `/data` 图谱与账本”的双脑割裂。
+   * 供 Web/DSH 主理人一对一会话的 `recall` 与 `steward_fleet(action='recall_memory')` 调取全景立体记忆
+   * （五维账本 + Atlas + 10.5 万轮跨渠道/跨年原话层 + duo-site M/共创域 + 按需知己侧写）。
    */
   recallOwnerPanoramicForDsh(query = ""): string {
-    this.syncDuoMembraneToAtlas();
     const q = String(query ?? "").trim();
-    const portrait = this.buildHolisticOwnerPortraitSnapshot();
     if (!q) {
-      return portrait.renderedBriefForLlm;
+      return this.buildHolisticOwnerPortraitSnapshot().renderedBriefForLlm;
     }
+    this.syncDuoMembraneToAtlas();
+    const nowIso = this.nowIsoFn();
     const ledgerHits = this.ledger.queryContext(q, "owner_private");
     const atlasHits = this.atlas.recallStereoscopic(q, {
       callerPrincipals: ["sugent_self", "owner:M"],
       maxHops: 2,
       maxNodes: 12,
+      nowIso,
+    });
+    const transcriptHits = this.chatRecall.recallChatHistory({
+      query: q,
+      channel: "all",
+      ownerOnly: true,
+      limit: 8,
     });
     const duoView = this.getOwnerDuoPanoramicView();
     const qLower = q.toLowerCase();
+    const qTokens = qLower
+      .split(/[\s,，、/]+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 2);
+    const matchesTokens = (text: string): boolean => {
+      const hay = text.toLowerCase();
+      if (hay.includes(qLower)) return true;
+      return qTokens.some((tok) => hay.includes(tok));
+    };
     const duoMatches = [
-      ...(duoView.synastrySummary && (duoView.synastrySummary.toLowerCase().includes(qLower) || /duo|双人|星晶|性格|大五|合盘|了解我|懂我|画像/.test(qLower))
+      ...(duoView.synastrySummary && (matchesTokens(duoView.synastrySummary) || /duo|双人|星晶|性格|大五|合盘|了解我|懂我|画像/.test(qLower))
         ? [`[双人合盘与性格底色] ${duoView.synastrySummary}`]
         : []),
       ...duoView.crystallizedCrystals
-        .filter((c) => `${c.title} ${c.summary} ${c.gentleAction ?? ""}`.toLowerCase().includes(qLower) || /duo|双人|星晶|关系|了解我|懂我/.test(qLower))
+        .filter((c) => matchesTokens(`${c.title} ${c.summary} ${c.gentleAction ?? ""}`) || /duo|双人|星晶|关系|了解我|懂我/.test(qLower))
         .slice(0, 6)
         .map((c) => `[共认星晶·${c.kind}] ${c.title}：${c.summary}${c.gentleAction ? `（${c.gentleAction}）` : ""}`),
       ...duoView.activeCommitments
-        .filter((m) => `${m.title} ${m.detail}`.toLowerCase().includes(qLower) || /duo|双人|约定|了解我|懂我/.test(qLower))
+        .filter((m) => matchesTokens(`${m.title} ${m.detail}`) || /duo|双人|约定|了解我|懂我/.test(qLower))
         .slice(0, 5)
         .map((m) => `[双人微约定] ${m.title}：${m.detail}`),
       ...duoView.ownerReflections
-        .filter((r) => r.summary.toLowerCase().includes(qLower) || /duo|双人|日笺|复盘|了解我|懂我/.test(qLower))
+        .filter((r) => matchesTokens(r.summary) || /duo|双人|日笺|复盘|了解我|懂我/.test(qLower))
         .slice(0, 5)
         .map((r) => `[M侧记录·${r.date}] ${r.summary}`),
     ];
@@ -4941,6 +5157,17 @@ export class SugentStewardHostService {
       sections.push(
         "【宿主机立体图谱命中 (StereoscopicAtlas)】\n" +
           atlasHits.nodes.map((n) => `- [${n.plane}|${n.stratum}] ${n.name}：${n.summary}`).join("\n"),
+      );
+    }
+    if (transcriptHits.items.length > 0) {
+      const tLines = transcriptHits.items.map((item) => {
+        const day = item.atIso.slice(0, 16).replace("T", " ");
+        const who = item.role === "user" ? "主理人" : "Sugent";
+        return `- [${day} | ${item.channel} | ${who}] ${item.snippet}`;
+      });
+      sections.push(
+        `【跨渠道历史对话原话命中 (共匹配 ${transcriptHits.totalMatched} 条，展示最近 ${transcriptHits.items.length} 条)】\n` +
+          tLines.join("\n"),
       );
     }
     if (ledgerHits.goals.length || ledgerHits.commitments.length || ledgerHits.guardrails.length || ledgerHits.relationships.length) {
@@ -4955,7 +5182,7 @@ export class SugentStewardHostService {
       sections.push("【双人空间回流命中 (duo-site M+共创域，已物理隔离伴侣私密口袋)】\n" + duoMatches.map((x) => `- ${x}`).join("\n"));
     }
     if (/了解我|懂我|画像|性格|我是怎样/.test(qLower)) {
-      sections.push(portrait.renderedBriefForLlm);
+      sections.push(this.buildHolisticOwnerPortraitSnapshot().renderedBriefForLlm);
     }
     return sections.join("\n\n");
   }
@@ -5000,10 +5227,11 @@ export class SugentStewardHostService {
       loyalDissentSignal: this.lastLoyalDissent,
     });
     const guards = snap.guardrails.filter((g) => g.kind === "hard_redline" || g.kind === "tombstone").slice(0, 5);
-    const domainNodes = this.atlas
-      .allNodes()
-      .filter((n) => n.plane.startsWith("domain_work") && (n.stratum === "crystallized_wisdom" || n.stratum === "verified_fact"))
-      .slice(-4);
+    const domainNodes = this.atlas.listRecentNodes({
+      planePrefix: "domain_work",
+      strata: ["crystallized_wisdom", "verified_fact"],
+      limit: 4,
+    });
     const duoView = this.getOwnerDuoPanoramicView();
     const parts = [charter];
     if (guards.length) parts.push(`【红线与墓碑】\n${guards.map((g) => `- ${g.statement}`).join("\n")}`);
@@ -5041,9 +5269,11 @@ export class SugentStewardHostService {
     parts.push([
       "【全域项目脉冲与全景知己工具指引】",
       ...(focusLines.length ? focusLines : ["- 暂无本地脉冲快照，可调用 steward_fleet(action='overview') 实时拉取。"]),
-      "- 凡主理人询问你对他的了解/画像/性格/关系共识，务必调用 `steward_fleet(action='panoramic_portrait')` 或无参 `recall()` 实时拉取宿主机立体图谱、五维账本与 `duo-site` 记忆（已通过回环桥全量打通，严禁声称“容器沙盒无法读取 `/data` 图谱与账本”或“对你本人了解为空”），并以敏锐知己视角做三阶立体侧写，顺势至多问 1~2 个具体小好奇。",
-      "- 凡主理人询问任意项目进展、哪些代码未合入/未同步、路线图或 TASKS.md 工单队列（#slug 与 AC），或需跨端派单/销账，务必优先调用 `steward_fleet`（`overview` 含 `gitSyncAlerts` 与 `tasksSummary`；`read_doc` 支持 `ROADMAP.md` / `TASKS.md` / `STATUS.md` / `docs/plans/*.md`；派单优先引用 `#slug` 与 `AC:`）。",
-      "- 当日常对话或 Gemini 讨论碰撞出反常识洞察或踩坑教训，或主理人审看每周选题时，可调用 `steward_fleet(action='think_tank', subAction='capture_spark'|'weekly_brief'|'select_spark'|'propose_draft'|'publish_confirmed')` 打通 `andylyu.com` `/insights` 长文与《证伪墓碑库》选题池及 `/ops/cms` 签发流。",
+      "- 凡主理人询问你对他的了解/画像/性格/关系共识，按需调用 `steward_fleet(action='panoramic_portrait')` 或无参 `recall()` 实时拉取立体图谱、五维账本与双人空间共创记忆（已全量贯通，严禁声称“读不到 `/data` 图谱”或“了解为空”），并以敏锐知己视角做三阶立体侧写，顺势至多问 1~2 个具体小好奇。",
+      "- 凡主理人询问过去聊过什么、某主题/某人历史讨论内容，优先调用 `steward_fleet(action='recall_chat_history', query=...)` 或 `steward_fleet(action='recall_memory', query=...)` 检索全渠道跨年历史原话与图谱，不必重复并发多次同类工具调用。",
+      "- 凡主理人询问项目进展、未合入代码、路线图或工单队列（#slug 与 AC），或需跨端派单/销账，优先调用 `steward_fleet`（`overview` / `read_doc` / `dispatch_coding` / `complete_todo`）；未询问项目运维状态时，不要顺手调用 `overview` 把无关的编码工单报错硬插进私人或情感话题的回复里。",
+      "- 当日常对话或 Gemini 讨论碰撞出反常识洞察或踩坑教训，或主理人审看每周选题时，可调用 `steward_fleet(action='think_tank', subAction='capture_spark'|'weekly_brief'|'select_spark'|'propose_draft'|'publish_confirmed')` 打通公域智库选题与签发流。",
+      "- 表达自然度铁律：面向主理人的最终回复一律使用清晰自然的人话，禁止裸露内部代码字段名、数据结构名、底层通信细节、原始指令编号（如 `ecmd-*`）或裸退出码，除非主理人明确要求排查技术细节。",
     ].join("\n"));
     return parts.join("\n\n");
   }

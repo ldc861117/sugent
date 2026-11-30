@@ -170,7 +170,16 @@ export class AgentBridge {
     if (this.proxyListeners.size) this.emitProxy({ phase: "request", id, path: p, ...requestInfo(body) });
     const ac = new AbortController();
     res.on("close", () => ac.abort());
-    // 上游迟迟不回响应头时每分钟记一条：代理"一直转圈"多半是这里卡住（代理自己要等 5 分钟才判超时并重试）
+    const rawTimeoutMs = Number(process.env.SUGENT_LLM_HEADERS_TIMEOUT_MS ?? 120_000);
+    const headersTimeoutMs = Number.isFinite(rawTimeoutMs) && rawTimeoutMs > 0 ? Math.min(600_000, Math.max(15_000, Math.trunc(rawTimeoutMs))) : 120_000;
+    let headersTimedOut = false;
+    const headersTimer = setTimeout(() => {
+      headersTimedOut = true;
+      log.warn("model request headers timed out, aborting for retry", { path: p, timeoutMs: headersTimeoutMs });
+      ac.abort(new Error(`upstream headers timeout after ${Math.round(headersTimeoutMs / 1000)}s`));
+    }, headersTimeoutMs);
+    headersTimer.unref?.();
+    // 上游迟迟不回响应头时每分钟记一条，配合 headersTimer 避免坏连接白等 5 分钟
     const slow = setInterval(() => log.warn("model request still waiting for upstream response", { path: p, waitedMs: Date.now() - t0 }), 60_000);
     // 最后发出去的是不是 DSH 的原请求体：改写过（换上压缩历史）的请求被拒先由 checkRewritten 用原请求重发，
     // 不报给代理接口回退（onRejection）；只有原请求被拒才可能让这个模型改走 Chat
@@ -192,10 +201,13 @@ export class AgentBridge {
       r = await send(plan?.body ?? body);
       if (plan?.rewritten) r = await this.checkRewritten(plan, r, () => send(body), p);
     } catch (e) {
-      const error = (e as Error).message;
+      const error = headersTimedOut
+        ? `upstream headers timeout after ${Math.round(headersTimeoutMs / 1000)}s`
+        : (e as Error).message;
       this.emitProxy({ phase: "error", id, path: p, ms: Date.now() - t0, error });
-      throw e;
+      throw headersTimedOut ? new Error(error) : e;
     } finally {
+      clearTimeout(headersTimer);
       clearInterval(slow);
     }
     const out: Record<string, string> = {};

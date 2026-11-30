@@ -30,6 +30,12 @@ import {
   resolveOverlayUiFile,
 } from "../sugent/self-evolution.js";
 import { parseSugentBrokerClaims } from "../sugent/auth-broker-contract.js";
+import {
+  MAX_WEB_CHAT_JSON_BODY_BYTES,
+  WebChatImageError,
+  parseWebChatImages,
+  type ParsedWebChatImage,
+} from "../sugent/web-chat-images.js";
 import { SEARCH_PROVIDERS, normalizeSearxUrl, type SearchProvider } from "../agent/search.js";
 import { ConnectionError } from "../agent/accounts.js";
 import { scopeLabel } from "../agent/memory.js";
@@ -151,14 +157,19 @@ class CollectReply implements ReplySession {
   }
 }
 
-function webEvent(botId: string, text: string): InboundEvent {
+function webEvent(botId: string, text: string, images: readonly ParsedWebChatImage[] = []): InboundEvent {
+  const parts: InboundEvent["parts"] = [];
+  if (text) parts.push({ type: "text", text });
+  for (const img of images) {
+    parts.push({ type: "image", data: img.data, mime: img.mime, ...(img.name ? { name: img.name } : {}) });
+  }
   return {
     id: crypto.randomUUID(),
     channel: "web",
     botId,
     conversation: { kind: "dm", id: "console" },
     sender: { id: "owner", name: "控制台" },
-    parts: [{ type: "text", text }],
+    parts,
     replyHandle: {},
     receivedAt: Date.now(),
   };
@@ -707,7 +718,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         if (b?.status !== "accepted" && b?.status !== "completed" && b?.status !== "failed") {
           throw new HttpError(400, "status must be accepted, completed, or failed");
         }
-        const ack = app.stewardService.edgeHub.ackCommand(cmdId, {
+        const ack = await app.stewardService.handleEdgeCommandAck(cmdId, {
           nodeId: typeof b.nodeId === "string" ? b.nodeId.trim() : "",
           status: b.status,
           ...(typeof b.summary === "string" ? { summary: b.summary } : {}),
@@ -716,8 +727,29 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           ...(typeof b.docContent === "string" ? { docContent: b.docContent } : {}),
         });
         if (!ack.ok) throw new HttpError(404, "edge command not found");
-        if (ack.ownerNotifyText && !app.stewardService.getWorkbench("owner_private").quietHoursActive) {
-          void app.pushToOwner(ack.ownerNotifyText).catch(() => false);
+        if (ack.shouldPushNow && ack.ownerNotifyText) {
+          void app
+            .pushToOwner(ack.ownerNotifyText)
+            .then((ok) => {
+              if (!ok && ack.command) {
+                app.stewardService.recordDeferredOwnerNotice({
+                  dedupeKey: `edge-ack-pushfail:${ack.command.id}:${b.status}`,
+                  title: `研发派单回执：${ack.command.title}`,
+                  summary: ack.ownerNotifyText!,
+                  targetRefId: ack.command.id,
+                });
+              }
+            })
+            .catch(() => {
+              if (ack.command) {
+                app.stewardService.recordDeferredOwnerNotice({
+                  dedupeKey: `edge-ack-pushfail:${ack.command.id}:${b.status}`,
+                  title: `研发派单回执：${ack.command.title}`,
+                  summary: ack.ownerNotifyText!,
+                  targetRefId: ack.command.id,
+                });
+              }
+            });
         }
         return send(res, 200, ack);
       }
@@ -2112,22 +2144,36 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         return send(res, 200, { conversationId: conv.id, model: String(b.model ?? "") });
       }
       if (sub === "chat" && m === "POST") {
-        const b = await readJson(req);
+        const b = await readJson(req, MAX_WEB_CHAT_JSON_BODY_BYTES);
         const text = String(b.text ?? "").trim();
-        if (!text) throw new HttpError(400, t("web.emptyText"));
-        const ev = webEvent(id, text);
+        let images: ParsedWebChatImage[];
+        try {
+          images = parseWebChatImages(b.images);
+        } catch (err) {
+          if (err instanceof WebChatImageError) throw new HttpError(400, err.message);
+          throw err;
+        }
+        if (!text && images.length === 0) throw new HttpError(400, t("web.emptyText"));
+        const ev = webEvent(id, text, images);
         const intercepted = interceptWeb(ev);
         if (intercepted.handled) return send(res, 200, { reply: intercepted.ack ?? "", prompts: [] });
         const out = new CollectReply();
-        const lt = startLive(id, text);
+        const lt = startLive(id, text || eventText(ev));
         await runLive(lt, ev, { apply: async (op) => (await lt.apply(op), await out.apply(op)) });
         return send(res, 200, { reply: out.text, prompts: out.prompts, files: out.files, conversationId: consoleConvId(id) });
       }
       if (sub === "chat/stream" && m === "POST") {
-        const b = await readJson(req);
+        const b = await readJson(req, MAX_WEB_CHAT_JSON_BODY_BYTES);
         const text = String(b.text ?? "").trim();
-        if (!text) throw new HttpError(400, t("web.emptyText"));
-        const ev = webEvent(id, text);
+        let images: ParsedWebChatImage[];
+        try {
+          images = parseWebChatImages(b.images);
+        } catch (err) {
+          if (err instanceof WebChatImageError) throw new HttpError(400, err.message);
+          throw err;
+        }
+        if (!text && images.length === 0) throw new HttpError(400, t("web.emptyText"));
+        const ev = webEvent(id, text, images);
         const out = new SseReply(res);
         try {
           const intercepted = interceptWeb(ev);
@@ -2138,7 +2184,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         } catch (e) {
           return out.end("error", { message: (e as Error).message });
         }
-        const lt = startLive(id, text);
+        const lt = startLive(id, text || eventText(ev));
         const off = lt.subscribe((e, d) => (e === "done" || e === "error" ? out.end(e, d) : out.send(e, d)));
         res.on("close", off);
         await runLive(lt, ev);

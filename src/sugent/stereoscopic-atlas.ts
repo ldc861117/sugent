@@ -626,6 +626,23 @@ function computeFloat32Norm(vec: Float32Array): number {
   return Math.sqrt(sumSq);
 }
 
+function dotProductFloat32(a: Float32Array, b: Float32Array): number {
+  const len = a.length;
+  let dot = 0;
+  let i = 0;
+  for (; i + 3 < len; i += 4) {
+    dot +=
+      a[i]! * b[i]! +
+      a[i + 1]! * b[i + 1]! +
+      a[i + 2]! * b[i + 2]! +
+      a[i + 3]! * b[i + 3]!;
+  }
+  for (; i < len; i++) {
+    dot += a[i]! * b[i]!;
+  }
+  return dot;
+}
+
 function fastCmpStr(a: string, b: string): number {
   return a === b ? 0 : a < b ? -1 : 1;
 }
@@ -879,6 +896,7 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
   private localLamportClock = 0;
   private snapshotDirty = false;
   private snapshotWriteCount = 0;
+  private maxNodeUpdatedMs = -Infinity;
   private nodes = new Map<string, AtlasNode>();
   private edges = new Map<string, AtlasEdge>();
   private closed = false;
@@ -1142,7 +1160,10 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
       const node = this.rowToNode(row);
       this.nodes.set(node.id, node);
       if (!node.supersededAt && !node.archivedAt) {
-        getCachedNodeMeta(node);
+        const meta = getCachedNodeMeta(node);
+        if (Number.isFinite(meta.updatedMs) && meta.updatedMs > this.maxNodeUpdatedMs) {
+          this.maxNodeUpdatedMs = meta.updatedMs;
+        }
         if (!this.fts5Enabled) {
           const searchText = buildSearchText(node);
           this.bm25.upsert(node.id, searchText ? searchText.split(/\s+/).filter(Boolean) : []);
@@ -1289,6 +1310,10 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
   }
 
   private persistNode(node: AtlasNode): void {
+    const meta = getCachedNodeMeta(node);
+    if (!node.supersededAt && !node.archivedAt && Number.isFinite(meta.updatedMs) && meta.updatedMs > this.maxNodeUpdatedMs) {
+      this.maxNodeUpdatedMs = meta.updatedMs;
+    }
     const effectiveDecay =
       node.decayPolicy ?? resolveDefaultDecayPolicy(node.stratum, node.kind);
     this.db
@@ -1757,6 +1782,28 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
       if (opts?.plane && n.plane !== opts.plane) return false;
       return true;
     });
+  }
+
+  /** 按平面前缀与认知阶直接取最近若干活跃节点，避免大库每轮全量拷贝数组。 */
+  listRecentNodes(opts?: {
+    planePrefix?: string;
+    strata?: readonly EpistemicStratum[];
+    limit?: number;
+    includeSuperseded?: boolean;
+  }): AtlasNode[] {
+    const includeSuperseded = Boolean(opts?.includeSuperseded);
+    const planePrefix = opts?.planePrefix;
+    const strataSet = opts?.strata?.length ? new Set<EpistemicStratum>(opts.strata) : null;
+    const limit = Math.max(0, Math.trunc(opts?.limit ?? 16));
+    if (limit === 0) return [];
+    const matched: AtlasNode[] = [];
+    for (const n of this.nodes.values()) {
+      if (!includeSuperseded && (n.supersededAt || n.archivedAt)) continue;
+      if (planePrefix && !n.plane.startsWith(planePrefix)) continue;
+      if (strataSet && !strataSet.has(n.stratum)) continue;
+      matched.push(n);
+    }
+    return matched.length <= limit ? matched : matched.slice(-limit);
   }
 
   activeEdges(plane?: GraphPlaneId): AtlasEdge[] {
@@ -2621,6 +2668,217 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
     return Number.isFinite(maxUpdatedMs) ? maxUpdatedMs : Date.now();
   }
 
+  private recallEmptyLargeFastPath(
+    maxNodes: number,
+    opts: AtlasRecallOptions | undefined,
+    isEligibleNode: (node: AtlasNode) => boolean,
+    isEligibleEdge: (e: AtlasEdge) => boolean,
+  ): AtlasRecallResult {
+    const parsedNow = opts?.nowIso ? Date.parse(opts.nowIso) : NaN;
+    const refTimeMs = Number.isFinite(parsedNow)
+      ? parsedNow
+      : Number.isFinite(this.maxNodeUpdatedMs)
+        ? this.maxNodeUpdatedMs
+        : Date.now();
+    const topK: Array<{ node: AtlasNode; score: number }> = [];
+    const cmpRank = (a: { node: AtlasNode; score: number }, b: { node: AtlasNode; score: number }): number =>
+      b.score - a.score ||
+      fastCmpStr(b.node.updatedAt, a.node.updatedAt) ||
+      fastCmpStr(a.node.id, b.node.id);
+    for (const node of this.nodes.values()) {
+      if (!isEligibleNode(node)) continue;
+      const entry = { node, score: computeFastNodeTemporalTrust(node, refTimeMs) };
+      if (topK.length < maxNodes) {
+        topK.push(entry);
+        if (topK.length === maxNodes) topK.sort(cmpRank);
+      } else if (cmpRank(entry, topK[maxNodes - 1]!) < 0) {
+        topK[maxNodes - 1] = entry;
+        for (let i = maxNodes - 1; i > 0 && cmpRank(topK[i]!, topK[i - 1]!) < 0; i--) {
+          const tmp = topK[i - 1]!;
+          topK[i - 1] = topK[i]!;
+          topK[i] = tmp;
+        }
+      }
+    }
+    if (topK.length === 0) {
+      return { nodes: [], edges: [], crossPlaneBridges: [], markdown: "" };
+    }
+    if (topK.length < maxNodes) topK.sort(cmpRank);
+    const scoreMap = new Map<string, number>();
+    const selectedIds = new Set<string>();
+    const selectedNodes: AtlasNode[] = [];
+    for (const item of topK) {
+      scoreMap.set(item.node.id, item.score);
+      selectedIds.add(item.node.id);
+      selectedNodes.push(item.node);
+    }
+    const matchedEdges: AtlasEdge[] = [];
+    for (const e of this.edges.values()) {
+      if (!selectedIds.has(e.from) || !selectedIds.has(e.to)) continue;
+      if (!isEligibleEdge(e)) continue;
+      matchedEdges.push(e);
+    }
+    return this.finalizeRecall(selectedNodes, matchedEdges, scoreMap);
+  }
+
+  private recallFtsDirectFastPath(
+    trimmed: string,
+    maxNodes: number,
+    maxHops: number,
+    opts: AtlasRecallOptions | undefined,
+    isEligibleNode: (node: AtlasNode) => boolean,
+    isEligibleEdge: (e: AtlasEdge) => boolean,
+  ): AtlasRecallResult | undefined {
+    const queryLower = trimmed.toLowerCase();
+    const rawBaseTokens = tokenizeBaseForSearch(trimmed);
+    const baseTokens = rawBaseTokens.length > 0 ? rawBaseTokens : [queryLower];
+    const baseTokenSet = new Set<string>(baseTokens);
+    const expandedTokens = tokenizeForSearch(trimmed);
+    const synOnlyTokens = expandedTokens.filter((t) => !baseTokenSet.has(t));
+    const bm25Base = this.computeBm25Scores(baseTokens);
+    const bm25Syn =
+      synOnlyTokens.length > 0 ? this.computeBm25Scores(synOnlyTokens) : new Map<string, number>();
+    if (bm25Base.size === 0 && bm25Syn.size === 0) return undefined;
+
+    const candidateNodes = new Map<string, AtlasNode>();
+    for (const id of bm25Base.keys()) {
+      const n = this.nodes.get(id);
+      if (n && isEligibleNode(n)) candidateNodes.set(id, n);
+    }
+    for (const id of bm25Syn.keys()) {
+      if (candidateNodes.has(id)) continue;
+      const n = this.nodes.get(id);
+      if (n && isEligibleNode(n)) candidateNodes.set(id, n);
+    }
+    if (candidateNodes.size === 0) return undefined;
+
+    const parsedNow = opts?.nowIso ? Date.parse(opts.nowIso) : NaN;
+    const refTimeMs = Number.isFinite(parsedNow)
+      ? parsedNow
+      : Number.isFinite(this.maxNodeUpdatedMs)
+        ? this.maxNodeUpdatedMs
+        : Date.now();
+    const temporalTrustMap = new Map<string, number>();
+    const lexicalScoreMap = new Map<string, number>();
+    for (const node of candidateNodes.values()) {
+      temporalTrustMap.set(node.id, computeFastNodeTemporalTrust(node, refTimeMs));
+      const bm25Raw = (bm25Base.get(node.id) ?? 0) + (bm25Syn.get(node.id) ?? 0) * 0.55;
+      const hay = getCachedNodeLowerHaystack(node);
+      const hasPhrase = hay.includes(queryLower);
+      let directHits = 0;
+      for (let i = 0; i < baseTokens.length; i++) {
+        if (hay.includes(baseTokens[i]!)) directHits += 1;
+      }
+      let synHits = 0;
+      for (let i = 0; i < synOnlyTokens.length; i++) {
+        if (hay.includes(synOnlyTokens[i]!)) synHits += 1;
+      }
+      const phraseBoost = hasPhrase ? 1.5 : 0;
+      const baseCoverage = baseTokens.length > 0 ? directHits / baseTokens.length : 0;
+      const synBoost = synHits > 0 ? Math.min(1.0, synHits * 0.35) : 0;
+      const lexicalScore = bm25Raw + baseCoverage * 1.2 + synBoost + phraseBoost;
+      if (lexicalScore > 0) lexicalScoreMap.set(node.id, lexicalScore);
+    }
+    const rrfPoolLimit = Math.max(128, maxNodes * 8);
+    const lexicalRankedIds = Array.from(lexicalScoreMap.entries())
+      .sort((a, b) => {
+        const diff = b[1] - a[1];
+        if (Math.abs(diff) > 1e-9) return diff;
+        const multDiff = (temporalTrustMap.get(b[0]) ?? 1) - (temporalTrustMap.get(a[0]) ?? 1);
+        if (Math.abs(multDiff) > 1e-9) return multDiff;
+        const nodeA = candidateNodes.get(a[0])!;
+        const nodeB = candidateNodes.get(b[0])!;
+        return fastCmpStr(nodeB.updatedAt, nodeA.updatedAt) || fastCmpStr(nodeA.id, nodeB.id);
+      })
+      .slice(0, rrfPoolLimit)
+      .map(([id]) => id);
+    const rrfK = opts?.rrfK && Number.isFinite(opts.rrfK) && opts.rrfK > 0 ? opts.rrfK : 60;
+    const rrfMap = computeReciprocalRankFusion(lexicalRankedIds.length ? [lexicalRankedIds] : [], rrfK);
+    let maxLex = 1;
+    for (const val of lexicalScoreMap.values()) {
+      if (val > maxLex) maxLex = val;
+    }
+    const seedList: Array<{ node: AtlasNode; score: number }> = [];
+    for (const [nodeId, rrfScore] of rrfMap.entries()) {
+      const node = candidateNodes.get(nodeId);
+      if (!node) continue;
+      const scaledRrf = rrfScore * (rrfK + 1);
+      const normLex = (lexicalScoreMap.get(nodeId) ?? 0) / maxLex;
+      const fusedRelevance = scaledRrf * (0.2 + 0.8 * normLex);
+      const totalScore = fusedRelevance * (temporalTrustMap.get(nodeId) ?? 1);
+      seedList.push({ node, score: totalScore });
+    }
+    seedList.sort(
+      (a, b) =>
+        b.score - a.score ||
+        fastCmpStr(b.node.updatedAt, a.node.updatedAt) ||
+        fastCmpStr(a.node.id, b.node.id),
+    );
+    const topSeedScore = seedList[0]?.score ?? 0;
+    const visited = new Map<string, number>();
+    let frontier: string[] = [];
+    for (const seed of seedList.slice(0, maxNodes)) {
+      visited.set(seed.node.id, seed.score);
+      if (seed.score >= topSeedScore * 0.35) frontier.push(seed.node.id);
+    }
+    if (maxHops > 0 && frontier.length > 0 && this.edges.size > 0) {
+      for (let hop = 0; hop < maxHops && frontier.length > 0; hop++) {
+        const frontierSet = new Set(frontier);
+        const hopCandidates: Array<{ neighborId: string; score: number }> = [];
+        for (const edge of this.edges.values()) {
+          if (!isEligibleEdge(edge)) continue;
+          let neighborId: string | undefined;
+          let parentScore = 0;
+          if (frontierSet.has(edge.from)) {
+            neighborId = edge.to;
+            parentScore = visited.get(edge.from) ?? 0;
+          } else if (frontierSet.has(edge.to)) {
+            neighborId = edge.from;
+            parentScore = visited.get(edge.to) ?? 0;
+          }
+          if (!neighborId || parentScore <= 0) continue;
+          const neighbor = this.nodes.get(neighborId);
+          if (!neighbor || !isEligibleNode(neighbor)) continue;
+          const baseDecay = edge.relation === "derived_from_episode" ? 0.35 : 0.65;
+          const edgeFactor = Math.min(1.0, Math.max(0.5, edge.weight));
+          const rawHopScore = parentScore * baseDecay * (STRATUM_WEIGHT[neighbor.stratum] ?? 1.0) * edgeFactor;
+          const hopScore = Math.min(parentScore * 0.92, rawHopScore);
+          if (hopScore > (visited.get(neighborId) ?? 0)) {
+            hopCandidates.push({ neighborId, score: hopScore });
+          }
+        }
+        hopCandidates.sort((a, b) => b.score - a.score);
+        const nextFrontier: string[] = [];
+        for (const cand of hopCandidates) {
+          if (nextFrontier.length >= maxNodes) break;
+          if (cand.score <= (visited.get(cand.neighborId) ?? 0)) continue;
+          visited.set(cand.neighborId, cand.score);
+          nextFrontier.push(cand.neighborId);
+        }
+        frontier = nextFrontier;
+      }
+    }
+    const selectedNodes = Array.from(visited.keys())
+      .map((id) => this.nodes.get(id)!)
+      .filter(Boolean)
+      .sort(
+        (a, b) =>
+          (visited.get(b.id) ?? 0) - (visited.get(a.id) ?? 0) ||
+          b.reinforcements - a.reinforcements ||
+          fastCmpStr(b.updatedAt, a.updatedAt) ||
+          fastCmpStr(a.id, b.id),
+      )
+      .slice(0, maxNodes);
+    const selectedIds = new Set(selectedNodes.map((n) => n.id));
+    const matchedEdges: AtlasEdge[] = [];
+    for (const e of this.edges.values()) {
+      if (!selectedIds.has(e.from) || !selectedIds.has(e.to)) continue;
+      if (!isEligibleEdge(e)) continue;
+      matchedEdges.push(e);
+    }
+    return this.finalizeRecall(selectedNodes, matchedEdges, visited);
+  }
+
   recallStereoscopic(query: string, opts?: AtlasRecallOptions): AtlasRecallResult {
     const callerPrincipals = opts?.callerPrincipals ?? DEFAULT_CALLER_PRINCIPALS;
     const callerSet = new Set<string>(callerPrincipals);
@@ -2630,40 +2888,82 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
     const includeSuperseded = Boolean(opts?.includeSuperseded);
     const planesSet = opts?.planes?.length ? new Set<string>(opts.planes) : null;
 
+    if (maxNodes === 0 || this.nodes.size === 0) {
+      return { nodes: [], edges: [], crossPlaneBridges: [], markdown: "" };
+    }
+
+    const isEligibleNode = (node: AtlasNode): boolean => {
+      if (!includeSuperseded && (node.supersededAt || node.archivedAt)) return false;
+      if (planesSet && !planesSet.has(node.plane)) return false;
+      if (STRATUM_RANK[node.stratum] < minRank) return false;
+      return hasPrincipalAccessSet(node.principalAcl, callerSet);
+    };
+
+    const isEligibleEdge = (e: AtlasEdge): boolean => {
+      if (!includeSuperseded && e.supersededAt) return false;
+      if (e.principalAcl?.length && !hasPrincipalAccessSet(e.principalAcl, callerSet)) return false;
+      return true;
+    };
+
+    const trimmed = query.trim();
+
+    if (!trimmed && !opts?.queryVector && this.nodes.size > 256) {
+      return this.recallEmptyLargeFastPath(maxNodes, opts, isEligibleNode, isEligibleEdge);
+    }
+
+    if (
+      trimmed &&
+      !opts?.queryVector &&
+      !this.embeddingPort?.embedSync &&
+      this.fts5Enabled &&
+      this.nodes.size > 256 &&
+      !includeSuperseded &&
+      !planesSet &&
+      minRank === 0
+    ) {
+      const fast = this.recallFtsDirectFastPath(trimmed, maxNodes, maxHops, opts, isEligibleNode, isEligibleEdge);
+      if (fast) return fast;
+    }
+
     const eligibleNodes = new Map<string, AtlasNode>();
     for (const node of this.nodes.values()) {
-      if (!includeSuperseded && (node.supersededAt || node.archivedAt)) continue;
-      if (planesSet && !planesSet.has(node.plane)) continue;
-      if (STRATUM_RANK[node.stratum] < minRank) continue;
-      if (!hasPrincipalAccessSet(node.principalAcl, callerSet)) continue;
+      if (!isEligibleNode(node)) continue;
       eligibleNodes.set(node.id, node);
     }
 
-    if (maxNodes === 0 || eligibleNodes.size === 0) {
+    if (eligibleNodes.size === 0) {
       return { nodes: [], edges: [], crossPlaneBridges: [], markdown: "" };
     }
 
     const eligibleEdges: AtlasEdge[] = [];
     for (const e of this.edges.values()) {
-      if (!includeSuperseded && e.supersededAt) continue;
+      if (!isEligibleEdge(e)) continue;
       if (!eligibleNodes.has(e.from) || !eligibleNodes.has(e.to)) continue;
-      if (e.principalAcl?.length && !hasPrincipalAccessSet(e.principalAcl, callerSet)) continue;
       eligibleEdges.push(e);
     }
 
-    const refTimeMs = this.resolveReferenceTimeMs(eligibleNodes.values(), opts?.nowIso);
+    const refTimeMs =
+      opts?.nowIso && Number.isFinite(Date.parse(opts.nowIso))
+        ? Date.parse(opts.nowIso)
+        : Number.isFinite(this.maxNodeUpdatedMs)
+          ? this.maxNodeUpdatedMs
+          : this.resolveReferenceTimeMs(eligibleNodes.values(), opts?.nowIso);
     const temporalTrustMap = new Map<string, number>();
-    for (const node of eligibleNodes.values()) {
-      temporalTrustMap.set(node.id, computeFastNodeTemporalTrust(node, refTimeMs));
-    }
+    const getTemporalTrust = (nodeId: string): number => {
+      const cached = temporalTrustMap.get(nodeId);
+      if (cached !== undefined) return cached;
+      const node = eligibleNodes.get(nodeId);
+      const val = node ? computeFastNodeTemporalTrust(node, refTimeMs) : 1;
+      temporalTrustMap.set(nodeId, val);
+      return val;
+    };
 
-    const trimmed = query.trim();
     const scoreMap = new Map<string, number>();
     if (!trimmed && !opts?.queryVector) {
       const ranked = Array.from(eligibleNodes.values())
         .map((n) => ({
           node: n,
-          score: temporalTrustMap.get(n.id) ?? 1,
+          score: getTemporalTrust(n.id),
         }))
         .sort(
           (a, b) =>
@@ -2686,8 +2986,7 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
       const rawBaseTokens = tokenizeBaseForSearch(trimmed);
       const baseTokens = rawBaseTokens.length > 0 ? rawBaseTokens : [queryLower];
       const baseTokenSet = new Set<string>(baseTokens);
-      const expandedTokens = tokenizeForSearch(trimmed);
-      const synOnlyTokens = expandedTokens.filter((t) => !baseTokenSet.has(t));
+      const synOnlyTokens = tokenizeForSearch(trimmed).filter((t) => !baseTokenSet.has(t));
 
       const bm25Base = this.computeBm25Scores(baseTokens);
       const bm25Syn =
@@ -2698,13 +2997,10 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
         eligibleNodes.size > 256 &&
         (bm25Base.size > 0 || bm25Syn.size > 0);
 
-      for (const node of eligibleNodes.values()) {
+      const scoreLexicalNode = (node: AtlasNode): void => {
         const bm25Raw = (bm25Base.get(node.id) ?? 0) + (bm25Syn.get(node.id) ?? 0) * 0.55;
         const hay = getCachedNodeLowerHaystack(node);
         const hasPhrase = hay.includes(queryLower);
-        if (useFtsCandidateFilter && bm25Raw === 0 && !hasPhrase) {
-          continue;
-        }
         let directHits = 0;
         for (let i = 0; i < baseTokens.length; i++) {
           if (hay.includes(baseTokens[i]!)) directHits += 1;
@@ -2720,6 +3016,20 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
         if (lexicalScore > 0) {
           lexicalScoreMap.set(node.id, lexicalScore);
         }
+      };
+
+      if (useFtsCandidateFilter) {
+        const ftsIds = new Set<string>();
+        for (const id of bm25Base.keys()) ftsIds.add(id);
+        for (const id of bm25Syn.keys()) ftsIds.add(id);
+        for (const id of ftsIds) {
+          const node = eligibleNodes.get(id);
+          if (node) scoreLexicalNode(node);
+        }
+      } else {
+        for (const node of eligibleNodes.values()) {
+          scoreLexicalNode(node);
+        }
       }
     }
 
@@ -2728,7 +3038,7 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
       .sort((a, b) => {
         const diff = b[1] - a[1];
         if (Math.abs(diff) > 1e-9) return diff;
-        const multDiff = (temporalTrustMap.get(b[0]) ?? 1) - (temporalTrustMap.get(a[0]) ?? 1);
+        const multDiff = getTemporalTrust(b[0]) - getTemporalTrust(a[0]);
         if (Math.abs(multDiff) > 1e-9) return multDiff;
         const nodeA = eligibleNodes.get(a[0])!;
         const nodeB = eligibleNodes.get(b[0])!;
@@ -2759,12 +3069,7 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
           for (const node of eligibleNodes.values()) {
             const emb = this.embeddings.get(node.id);
             if (!emb || emb.dim !== qDim || emb.norm <= 1e-12) continue;
-            const eVec = emb.vector;
-            let dot = 0;
-            for (let i = 0; i < qDim; i++) {
-              dot += qVec[i]! * eVec[i]!;
-            }
-            const sim = dot / (qNorm * emb.norm);
+            const sim = dotProductFloat32(qVec, emb.vector) / (qNorm * emb.norm);
             if (sim > 0.15) {
               vectorSimMap.set(node.id, sim);
             }
@@ -2772,15 +3077,10 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
         } else {
           const missingFromRam: string[] = [];
           for (const node of eligibleNodes.values()) {
-            const cached = this.touchEmbeddingLru(node.id);
+            const cached = this.embeddings.get(node.id);
             if (cached) {
               if (cached.dim === qDim && cached.norm > 1e-12) {
-                const eVec = cached.vector;
-                let dot = 0;
-                for (let i = 0; i < qDim; i++) {
-                  dot += qVec[i]! * eVec[i]!;
-                }
-                const sim = dot / (qNorm * cached.norm);
+                const sim = dotProductFloat32(qVec, cached.vector) / (qNorm * cached.norm);
                 if (sim > 0.15) vectorSimMap.set(node.id, sim);
               }
             } else {
@@ -2789,21 +3089,29 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
           }
           if (missingFromRam.length > 0) {
             const rows = (
-              planesSet && planesSet.size > 0
+              missingFromRam.length <= 256
                 ? this.db
                     .prepare(
-                      `SELECT e.node_id, e.dim, e.vector_blob, e.model_id, e.updated_at
-                       FROM atlas_embeddings e
-                       JOIN atlas_nodes n ON n.id = e.node_id
-                       WHERE e.dim = ? AND n.plane IN (${Array.from(planesSet).map(() => "?").join(", ")})`,
-                    )
-                    .all(qDim, ...Array.from(planesSet))
-                : this.db
-                    .prepare(
                       `SELECT node_id, dim, vector_blob, model_id, updated_at
-                       FROM atlas_embeddings WHERE dim = ?`,
+                       FROM atlas_embeddings
+                       WHERE dim = ? AND node_id IN (${missingFromRam.map(() => "?").join(", ")})`,
                     )
-                    .all(qDim)
+                    .all(qDim, ...missingFromRam)
+                : planesSet && planesSet.size > 0
+                  ? this.db
+                      .prepare(
+                        `SELECT e.node_id, e.dim, e.vector_blob, e.model_id, e.updated_at
+                         FROM atlas_embeddings e
+                         JOIN atlas_nodes n ON n.id = e.node_id
+                         WHERE e.dim = ? AND n.plane IN (${Array.from(planesSet).map(() => "?").join(", ")})`,
+                      )
+                      .all(qDim, ...Array.from(planesSet))
+                  : this.db
+                      .prepare(
+                        `SELECT node_id, dim, vector_blob, model_id, updated_at
+                         FROM atlas_embeddings WHERE dim = ?`,
+                      )
+                      .all(qDim)
             ) as Record<string, unknown>[];
             const missingSet = new Set<string>(missingFromRam);
             for (const row of rows) {
@@ -2814,11 +3122,7 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
               if (vec.length !== qDim) continue;
               const vecNorm = computeFloat32Norm(vec);
               if (vecNorm <= 1e-12) continue;
-              let dot = 0;
-              for (let i = 0; i < qDim; i++) {
-                dot += qVec[i]! * vec[i]!;
-              }
-              const sim = dot / (qNorm * vecNorm);
+              const sim = dotProductFloat32(qVec, vec) / (qNorm * vecNorm);
               if (sim > 0.15) {
                 vectorSimMap.set(nodeId, sim);
                 this.putEmbeddingLru(nodeId, {
@@ -2839,7 +3143,7 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
       .sort((a, b) => {
         const diff = b[1] - a[1];
         if (Math.abs(diff) > 1e-9) return diff;
-        const multDiff = (temporalTrustMap.get(b[0]) ?? 1) - (temporalTrustMap.get(a[0]) ?? 1);
+        const multDiff = getTemporalTrust(b[0]) - getTemporalTrust(a[0]);
         if (Math.abs(multDiff) > 1e-9) return multDiff;
         const nodeA = eligibleNodes.get(a[0])!;
         const nodeB = eligibleNodes.get(b[0])!;
@@ -2868,7 +3172,7 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
       const vecSim = vectorSimMap.get(nodeId) ?? 0;
       const signalStrength = Math.max(normLex, vecSim);
       const fusedRelevance = scaledRrf * (0.2 + 0.8 * signalStrength);
-      const totalScore = fusedRelevance * (temporalTrustMap.get(nodeId) ?? 1);
+      const totalScore = fusedRelevance * getTemporalTrust(nodeId);
       seedList.push({ node, score: totalScore });
     }
     seedList.sort(

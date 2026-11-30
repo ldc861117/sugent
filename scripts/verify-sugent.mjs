@@ -3023,8 +3023,128 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
   }
 }
 
+// 45. Wave P9.4 实盘止血收口 (54k FTS5 直取、Web DSH 跨年原话召回、agentapi 诊断/免打扰不丢回执/云端兜底、网页贴图与代理首包超时)
+{
+  const {
+    AntigravityDispatcher,
+    LocalBudgetLedger,
+    StereoscopicAtlas,
+    SugentKnowledgeGraph,
+    SugentStewardHostService,
+    parseWebChatImages,
+  } = await import("../dist/src/sugent/index.js");
+  const { summarizeCall } = await import("../dist/src/agent/host.js");
+  const chatImgUi = await import("../ui/lib/chat-images.js");
+  const s45Dir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-p9-4-verify-"));
+  try {
+    const svc45 = new SugentStewardHostService({
+      dataDir: s45Dir,
+      homeDir: s45Dir,
+      knowledgeGraph: new SugentKnowledgeGraph(path.join(s45Dir, "kg")),
+      localBudgets: new LocalBudgetLedger(s45Dir),
+      remoteLauncherAvailable: true,
+      agyRunner: {
+        async runAgySession() {
+          return {
+            ok: true,
+            exitCode: 0,
+            launchedAsync: true,
+            conversationId: "45454545-4545-4545-8545-454545454545",
+            stdout: "Created conversation 45454545-4545-4545-8545-454545454545",
+            stderr: "",
+          };
+        },
+      },
+    });
+    svc45.chatRecall.recordDirectStewardTurn({
+      channel: "gemini_app",
+      peerId: "owner",
+      role: "user",
+      content: "和 gillna 讨论周末露营清单",
+      createdAtMs: Date.parse("2026-11-20T12:00:00.000Z"),
+    });
+    const rMem45 = await svc45.executeDshStewardFleetOp({
+      botId: "default",
+      op: "recall_memory",
+      args: { query: "gillna 露营" },
+    });
+    assert.equal(rMem45.ok, true);
+    assert.equal(String(rMem45.panoramicRecallText).includes("跨渠道历史对话原话命中"), true);
+    const rHist45 = await svc45.executeDshStewardFleetOp({
+      botId: "default",
+      op: "recall_chat_history",
+      args: { query: "gillna", channel: "all" },
+    });
+    assert.equal(rHist45.ok, true);
+    assert.equal(Number(rHist45.totalMatched) >= 1, true);
+
+    assert.equal(
+      summarizeCall("steward_fleet", JSON.stringify({ action: "panoramic_portrait" })),
+      "steward_fleet: panoramic_portrait",
+    );
+
+    const disp45 = new AntigravityDispatcher({
+      allowedWorkspaceRoots: [s45Dir],
+      runner: {
+        async getConversationMetadata() {
+          return { exists: true, workspaceUris: [`file://${s45Dir}`] };
+        },
+        async sendMessage() {
+          return { ok: false, exitCode: 1, stderr: "ipc socket closed" };
+        },
+        async newConversation() {
+          return { exitCode: 1, stderr: "desktop app offline" };
+        },
+      },
+    });
+    const dispFail45 = await disp45.startNewSession({ prompt: "test", workspacePath: s45Dir });
+    assert.equal(dispFail45.ok, false);
+    assert.equal(String(dispFail45.message).includes("desktop app offline"), true);
+
+    svc45.setQuietHours(true);
+    const cmd45 = svc45.edgeHub.enqueueCommand({
+      targetNodeId: "local-mac",
+      action: "dispatch_antigravity_new",
+      title: "贴图修复",
+      prompt: "支持粘贴截图",
+      executionTarget: "local_antigravity",
+    });
+    const ack45 = await svc45.handleEdgeCommandAck(cmd45.id, {
+      nodeId: "local-mac",
+      status: "failed",
+      summary: "agentapi new-conversation 退出码 1：desktop app offline",
+    });
+    assert.equal(ack45.fallbackLaunched, true);
+    assert.equal(ack45.deferredToMorning, true);
+    const drained45 = svc45.drainMorning({ nextDateKey: "2026-12-01" });
+    assert.equal(drained45.emitNow.length >= 1, true);
+
+    const png45 = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII=",
+      "base64",
+    );
+    const parsedImgs45 = parseWebChatImages([{ mimeType: "image/png", data: png45.toString("base64"), name: "p.png" }]);
+    assert.equal(parsedImgs45.length, 1);
+    const split45 = chatImgUi.splitPersistedInboundImages("看看图\n[图片 inbox/20261129-160000-abcdef.png]");
+    assert.equal(split45.text, "看看图");
+    assert.equal(split45.inboundImagePaths[0], "inbox/20261129-160000-abcdef.png");
+
+    const brief45 = svc45.buildOwnerAgentBrief();
+    assert.equal(brief45.includes("表达自然度铁律"), true);
+    assert.equal(brief45.includes("回环桥"), false);
+    svc45.dispose();
+
+    const chatUiJs = fs.readFileSync(path.join(process.cwd(), "ui/screens/chat.js"), "utf8");
+    assert.equal(chatUiJs.includes("onPaste=${onPaste}"), true);
+    const bridgeTs = fs.readFileSync(path.join(process.cwd(), "src/agent/bridge.ts"), "utf8");
+    assert.equal(bridgeTs.includes("SUGENT_LLM_HEADERS_TIMEOUT_MS"), true);
+  } finally {
+    fs.rmSync(s45Dir, { recursive: true, force: true });
+  }
+}
+
 console.log(
-  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包 / Wave P9.2 安全信封轻量直搜、单槽 BDI 三速内生自驱、7天轻探引子与 3 行单选卡闭环 / Andy-web P3.2 Topic Sparks 选题池与 Canon 真站签发 / Wave P9.3 诚实评测四盲区清零、384d×2000节点压测、SIM回归隔离与 #/steward 只读前置遥测)",
+  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包 / Wave P9.2 安全信封轻量直搜、单槽 BDI 三速内生自驱、7天轻探引子与 3 行单选卡闭环 / Andy-web P3.2 Topic Sparks 选题池与 Canon 真站签发 / Wave P9.3 诚实评测四盲区清零、384d×2000节点压测、SIM回归隔离与 #/steward 只读前置遥测 / Wave P9.4 实盘止血收口: 54k快查与Web原话召回、agentapi排障与云端兜底、免打扰不丢回执、网页贴图与代理首包超时)",
 );
 
 

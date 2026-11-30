@@ -63,6 +63,7 @@ export default {
   },
   menu: {
     more: "More actions",
+    attachImage: "Attach image…",
     switchModel: "Switch model…",
     newConv: "New conversation",
     reset: "Clear context",
@@ -86,7 +87,7 @@ export default {
     steer: "Add to the reply in progress",
     steerTitle: "Add to the reply in progress ({key})",
     stopping: "Stopping…",
-    placeholder: "Message {name}, or type / for commands",
+    placeholder: "Message {name} (paste screenshots), or type / for commands",
     label: "Message",
     currentModel: "Current model: {model}",
     pickModel: "Choose model",
@@ -94,6 +95,10 @@ export default {
     stopTitle: "Stop (Esc)",
     send: "Send",
     sendTitle: "Send ({key})",
+    removeImage: "Remove image",
+    imageTooMany: "Up to {max} images per message",
+    imageTooLarge: "Image exceeds the 10 MB limit",
+    imageUnsupported: "Only PNG, JPEG, GIF, and WebP images are supported",
   },
   model: {
     followBot: "Use bot default",

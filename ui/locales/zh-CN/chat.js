@@ -64,6 +64,7 @@ export default {
   },
   menu: {
     more: "更多操作",
+    attachImage: "添加图片…",
     switchModel: "切换模型…",
     newConv: "开始新的一段对话",
     reset: "清空上下文",
@@ -88,7 +89,7 @@ export default {
     steer: "补充给正在进行的回复",
     steerTitle: "补充给正在进行的回复（{key}）",
     stopping: "正在停止…",
-    placeholder: "给「{name}」发消息，/ 查看命令",
+    placeholder: "给「{name}」发消息（支持粘贴截图），/ 查看命令",
     label: "消息",
     currentModel: "当前模型：{model}",
     pickModel: "选择模型",
@@ -96,6 +97,10 @@ export default {
     stopTitle: "停止（Esc）",
     send: "发送",
     sendTitle: "发送（{key}）",
+    removeImage: "移除图片",
+    imageTooMany: "单条消息最多附加 {max} 张图片",
+    imageTooLarge: "图片过大（单张上限 10 MB）",
+    imageUnsupported: "仅支持 PNG / JPEG / GIF / WebP 图片",
   },
   model: {
     followBot: "跟随机器人默认",

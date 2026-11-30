@@ -61,14 +61,14 @@ export interface AgyCliRunner {
 
 export interface AgentApiRunner {
   getConversationMetadata(conversationId: string): Promise<AgentApiMetadataResult>;
-  sendMessage(params: { recipientId: string; content: string; title?: string }): Promise<{ ok: boolean; exitCode: number }>;
+  sendMessage(params: { recipientId: string; content: string; title?: string }): Promise<{ ok: boolean; exitCode: number; stdout?: string; stderr?: string }>;
   newConversation(params: {
     prompt: string;
     model?: "flash_lite" | "flash" | "pro" | string;
     title?: string;
     profile?: string;
     cwd?: string;
-  }): Promise<{ conversationId?: string; exitCode: number }>;
+  }): Promise<{ conversationId?: string; exitCode: number; stdout?: string; stderr?: string }>;
 }
 
 function runExecFile(
@@ -83,9 +83,13 @@ function runExecFile(
       args,
       { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, ...(cwd ? { cwd } : {}) },
       (err, stdout, stderr) => {
-      const code = err && typeof (err as { code?: unknown }).code === "number" ? Number((err as { code: number }).code) : err ? 1 : 0;
-      resolve({ exitCode: code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
-    });
+        const code = err && typeof (err as { code?: unknown }).code === "number" ? Number((err as { code: number }).code) : err ? 1 : 0;
+        const outStr = String(stdout ?? "");
+        const errStr = String(stderr ?? "");
+        const fallbackErr = err && !errStr.trim() ? String(err.message || (err as { code?: unknown }).code || "exec_failed") : errStr;
+        resolve({ exitCode: code, stdout: outStr, stderr: fallbackErr });
+      },
+    );
   });
 }
 
@@ -129,14 +133,14 @@ export function createExecFileAgentApiRunner(
         return { exists: false };
       }
     },
-    async sendMessage(params): Promise<{ ok: boolean; exitCode: number }> {
-      if (blockLiveHostInTest()) return { ok: false, exitCode: 64 };
+    async sendMessage(params): Promise<{ ok: boolean; exitCode: number; stdout?: string; stderr?: string }> {
+      if (blockLiveHostInTest()) return { ok: false, exitCode: 64, stderr: "live host agentapi blocked in test env" };
       const args = ["send-message", ...(params.title ? [`--title=${params.title}`] : []), params.recipientId, params.content];
       const res = await runExecFile(resolvedBin, args);
-      return { ok: res.exitCode === 0, exitCode: res.exitCode };
+      return { ok: res.exitCode === 0, exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
     },
-    async newConversation(params): Promise<{ conversationId?: string; exitCode: number }> {
-      if (blockLiveHostInTest()) return { exitCode: 64 };
+    async newConversation(params): Promise<{ conversationId?: string; exitCode: number; stdout?: string; stderr?: string }> {
+      if (blockLiveHostInTest()) return { exitCode: 64, stderr: "live host agentapi blocked in test env" };
       const args = [
         "new-conversation",
         ...(params.model ? [`--model=${params.model}`] : []),
@@ -147,7 +151,7 @@ export function createExecFileAgentApiRunner(
       ];
       const res = await runExecFile(resolvedBin, args, 20_000, params.cwd);
       const idMatch = res.stdout.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-      return { ...(idMatch?.[0] ? { conversationId: idMatch[0] } : {}), exitCode: res.exitCode };
+      return { ...(idMatch?.[0] ? { conversationId: idMatch[0] } : {}), exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
     },
   };
 }
@@ -844,7 +848,8 @@ export class AntigravityDispatcher {
     this.opts.causalLedger?.append({ roundId, kind: "worker_claimed", at: this.nowIsoFn(), workerId: input.conversationId, modelRole: "executor" });
     const sent = await this.runner.sendMessage({ recipientId: input.conversationId, content: input.content, ...(input.title ? { title: input.title } : {}) });
     if (!sent.ok) {
-      return { ok: false, roundId, hopCount, maxHops: this.maxHops, conversationId: input.conversationId, errorCode: "AGENTAPI_FAILED", message: `agentapi send-message 退出码 ${sent.exitCode}` };
+      const detail = firstMeaningfulLine(`${sent.stderr ?? ""}\n${sent.stdout ?? ""}`);
+      return { ok: false, roundId, hopCount, maxHops: this.maxHops, conversationId: input.conversationId, errorCode: "AGENTAPI_FAILED", message: `agentapi send-message 退出码 ${sent.exitCode}${detail ? `：${detail}` : ""}` };
     }
     this.opts.causalLedger?.append({ roundId, kind: "round_completed", at: this.nowIsoFn(), outcome: "done", summary: `已唤醒会话 ${input.conversationId}` });
     return { ok: true, roundId, hopCount, maxHops: this.maxHops, conversationId: input.conversationId, executionTarget: "local_antigravity" };
@@ -922,7 +927,8 @@ export class AntigravityDispatcher {
       ...(resolvedWorkspace ? { cwd: resolvedWorkspace } : {}),
     });
     if (res.exitCode !== 0) {
-      return { ok: false, roundId, hopCount, maxHops: this.maxHops, errorCode: "AGENTAPI_FAILED", message: `agentapi new-conversation 退出码 ${res.exitCode}` };
+      const detail = firstMeaningfulLine(`${res.stderr ?? ""}\n${res.stdout ?? ""}`);
+      return { ok: false, roundId, hopCount, maxHops: this.maxHops, errorCode: "AGENTAPI_FAILED", message: `agentapi new-conversation 退出码 ${res.exitCode}${detail ? `：${detail}` : ""}` };
     }
     this.opts.causalLedger?.append({ roundId, kind: "round_completed", at: this.nowIsoFn(), outcome: "done", summary: `已拉起新会话 ${res.conversationId ?? ""}`.trim() });
     return { ok: true, roundId, hopCount, maxHops: this.maxHops, executionTarget: "local_antigravity", ...(res.conversationId ? { conversationId: res.conversationId } : {}) };

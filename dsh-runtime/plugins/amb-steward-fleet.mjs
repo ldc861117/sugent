@@ -34,13 +34,13 @@ export function apply(ctx) {
   ctx.tools.register(defineTool({
     name: 'steward_fleet',
     description:
-      'Query real-time /ops + edge project status, gitSyncAlerts, TASKS.md queue, full roadmap stages/items, holistic owner portrait & Duo/Atlas memory, and Topic Sparks / Think Tank publishing pipeline (think_tank); read sanitized governance docs; mark human todos complete; or dispatch coding tasks.',
+      'Query real-time /ops + edge project status, gitSyncAlerts, TASKS.md queue, full roadmap stages/items, holistic owner portrait, Duo/Atlas memory, cross-channel/cross-year chat transcripts (recall_chat_history), and Topic Sparks / Think Tank publishing pipeline (think_tank); read sanitized governance docs; mark human todos complete; or dispatch coding tasks.',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'dispatch_coding', 'complete_todo', 'director_synergy', 'think_tank'],
-        description: 'Operation: overview, read_doc, panoramic_portrait, recall_memory, dispatch_coding, complete_todo, director_synergy, or think_tank.',
+        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'recall_chat_history', 'dispatch_coding', 'complete_todo', 'director_synergy', 'think_tank'],
+        description: 'Operation: overview, read_doc, panoramic_portrait, recall_memory, recall_chat_history, dispatch_coding, complete_todo, director_synergy, or think_tank.',
       },
       projectQuery: {
         type: 'string',
@@ -72,7 +72,20 @@ export function apply(ctx) {
       topicKey: { type: 'string', description: 'Optional topicKey for director_synergy correct_proxy.' },
       query: {
         type: 'string',
-        description: 'Search query for recall_memory across StereoscopicAtlas, 5D ledger, and Duo space.',
+        description: 'Search query for recall_memory or recall_chat_history across StereoscopicAtlas, 5D ledger, Duo space, and cross-year chat transcripts.',
+      },
+      channel: {
+        type: 'string',
+        enum: ['all', 'weixin', 'web', 'feishu', 'gemini_app'],
+        description: 'Optional channel filter for recall_chat_history (default all).',
+      },
+      daysBack: {
+        type: 'number',
+        description: 'Optional lookback days window for recall_chat_history (omit to search all cross-year history when query is provided).',
+      },
+      limit: {
+        type: 'number',
+        description: 'Optional result limit for recall_chat_history or think_tank list_sparks.',
       },
       docPath: {
         type: 'string',

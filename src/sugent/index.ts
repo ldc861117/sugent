@@ -87,3 +87,4 @@ export * from "./policy-and-preflight-kernel.js";
 export * from "./domain-packs.js";
 export * from "./autonomous-initiative-loop.js";
 export * from "./think-tank-canon-bridge.js";
+export * from "./web-chat-images.js";
