@@ -53,7 +53,7 @@ export function apply(ctx) {
       },
       subAction: {
         type: 'string',
-        description: 'Sub-action for director_synergy (status, respond_pause, approve_release, correct_proxy, audit_closeout) or think_tank (capture_spark, list_sparks, weekly_brief, select_spark, propose_draft, publish_confirmed).',
+        description: 'Sub-action for director_synergy (status, respond_pause, respond_completion, approve_release, correct_proxy, audit_closeout) or think_tank (capture_spark, list_sparks, weekly_brief, select_spark, propose_draft, publish_confirmed).',
       },
       sparkId: { type: 'string', description: 'Topic spark ID (SPK-...) for think_tank select_spark.' },
       targetKind: { type: 'string', description: 'Target publication genre for think_tank: insight_essay, tombstone, or radio_log.' },

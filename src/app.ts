@@ -227,6 +227,8 @@ export class App {
   private readonly notifiedOpsInboxIds = new Set<string>();
   private readonly notifiedPublicConciergeIds = new Set<string>();
   private lastOpsInboxPush?: { sig: string; atMs: number };
+  private consecutiveOpsSyncFailures = 0;
+  private lastOpsInfraAlertMs = 0;
   private notices: Array<{ at: number; level: "info" | "warn"; text: string }> = [];
   private offPwsh: (() => void) | undefined;
   private accountTimer: NodeJS.Timeout | undefined;
@@ -814,6 +816,22 @@ export class App {
     const localPulses = this.stewardService.collectLocalOpsProjectPulses();
     if (this.opsBridge.isStewardHub()) {
       const pending = await this.opsBridge.stewardPending();
+      if (!pending.ok) {
+        this.consecutiveOpsSyncFailures += 1;
+        if (
+          this.consecutiveOpsSyncFailures >= 3 &&
+          nowMs - this.lastOpsInfraAlertMs >= 6 * 3_600_000 &&
+          !this.stewardService.getWorkbench("owner_private").quietHoursActive
+        ) {
+          this.lastOpsInfraAlertMs = nowMs;
+          await this.pushToOwner(
+            `【基础设施异常告警】/ops 中枢连续 ${this.consecutiveOpsSyncFailures} 次同步失败（${pending.reason ?? "network_error"}），请检查网络或服务健康度。`,
+            { urgency: "urgent", title: "基础设施异常告警" },
+          ).catch(() => false);
+        }
+      } else {
+        this.consecutiveOpsSyncFailures = 0;
+      }
       if (pending.ok && pending.snapshot) {
         this.stewardService.setRemoteOpsSnapshot(pending.snapshot);
         const freshInbox = (pending.snapshot.pendingInbox ?? []).filter(
@@ -854,10 +872,19 @@ export class App {
         }
       }
       const pendingCommitmentUpdates = this.stewardService.peekPendingOpsCommitmentUpdates();
-      if (pendingCommitmentUpdates.length > 0) {
-        const syncRes = await this.opsBridge.stewardSync({ commitmentUpdates: pendingCommitmentUpdates });
+      const pendingConfirmedProjects = this.stewardService.peekPendingConfirmedStatusProjects();
+      if (pendingCommitmentUpdates.length > 0 || pendingConfirmedProjects.length > 0) {
+        const syncRes = await this.opsBridge.stewardSync({
+          ...(pendingCommitmentUpdates.length > 0 ? { commitmentUpdates: pendingCommitmentUpdates } : {}),
+          ...(pendingConfirmedProjects.length > 0 ? { confirmedStatusProjects: pendingConfirmedProjects } : {}),
+        });
         if (syncRes.ok) {
-          this.stewardService.ackOpsCommitmentUpdates(pendingCommitmentUpdates.map((u) => u.id));
+          if (pendingCommitmentUpdates.length > 0) {
+            this.stewardService.ackOpsCommitmentUpdates(pendingCommitmentUpdates.map((u) => u.id));
+          }
+          if (pendingConfirmedProjects.length > 0) {
+            this.stewardService.ackConfirmedStatusProjects(pendingConfirmedProjects);
+          }
         }
       }
       if (localPulses.length > 0) {
@@ -1081,7 +1108,15 @@ export class App {
   }
 
   async prewarmAgent(): Promise<void> {
-    if (process.env.AMB_AGENT_PREWARM === "0" || this.opts.noWeb || !this.agent.available) return;
+    if (
+      process.env.AMB_AGENT_PREWARM === "0" ||
+      process.env.SUGENT_LAZY_DSH === "1" ||
+      process.env.SUGENT_REMOTE_AGENT_ONLY === "1" ||
+      this.opts.noWeb ||
+      !this.agent.available
+    ) {
+      return;
+    }
     const bot = this.store.listBots()[0];
     if (!bot) return;
     try {

@@ -199,6 +199,12 @@ import {
   STEWARD_LLM_TOOLS,
   ThinkTankSparksService,
   OpsBridgeCanonPublisher,
+  SugentDecisionHub,
+  WebDialogThreadRegistry,
+  extractTrailingPlainTextQuestion,
+  inspectSessionPauseAndSummary,
+  probeLocalHostPresence,
+  confirmRepoStatusMarkdownFile,
 } from "../dist/src/sugent/index.js";
 import { normalizeSettings } from "../dist/src/agent/settings.js";
 import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/weixin/channel.js";
@@ -2223,14 +2229,23 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
     });
     assert.equal(plan.mode, "multi_repo_joint");
 
-    const env = decideExecutionEnvironment({
+    const envLocal = decideExecutionEnvironment({
       requestText: "我马上出门了，帮我跑一轮",
       delegationMode: "native_plan",
       localNodeOnline: true,
       matchedProjects: [{ projectKey: "repo:org/sugent", displayName: "sugent", tier: 2 }],
       nowIso: "2026-11-29T10:00:00+08:00",
     });
-    assert.equal(env.target, "antigravity_remote_sandbox");
+    assert.equal(envLocal.target, "local_antigravity");
+
+    const envCloud = decideExecutionEnvironment({
+      requestText: "走云端帮我跑一轮",
+      delegationMode: "native_plan",
+      localNodeOnline: true,
+      matchedProjects: [{ projectKey: "repo:org/sugent", displayName: "sugent", tier: 2 }],
+      nowIso: "2026-11-29T10:00:00+08:00",
+    });
+    assert.equal(envCloud.target, "antigravity_remote_sandbox");
 
     const mind = new EpistemicDigestionLoop({ stewardDir: path.join(s36Dir, "mind"), atlas: new StereoscopicAtlas(path.join(s36Dir, "atlas")) });
     const j = mind.recordJudgment({ topicKey: "engineering:test_isolation", surface: "coding_orchestrator", hypothesis: "单测一律隔离 CLI", rationale: "防幽灵会话" });
@@ -2240,14 +2255,17 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
       conversationId: "conv-v36",
       projectKey: "repo:org/tools",
       projectDisplayName: "tools",
+      allowAutoProxy: false,
       pulse: { isRunning: false, stepCount: 3, activeSubagentCount: 0, runningTaskSnippets: [], activeChildActivities: [], pendingAskQuestions: [{ question: "测试里是否 mock agentapi 隔离真实 CLI？", options: ["使用 mock", "不隔离"] }] },
     });
-    assert.equal(p1.decision, "auto_proxy_resume");
-    orch.recordOwnerProxyCorrection({ conversationId: "conv-v36", ownerFeedback: "以后这种先问我" });
+    assert.equal(p1.decision, "ask_owner");
+    const r1 = orch.respondToOwnerPause({ ownerReply: "1" });
+    assert.equal(r1.ok, true);
     const p2 = orch.evaluateMidFlightPause({
       conversationId: "conv-v36",
       projectKey: "repo:org/tools",
       projectDisplayName: "tools",
+      allowAutoProxy: false,
       pulse: { isRunning: false, stepCount: 6, activeSubagentCount: 0, runningTaskSnippets: [], activeChildActivities: [], pendingAskQuestions: [{ question: "测试里是否 mock agentapi 隔离真实 CLI？", options: ["使用 mock", "不隔离"] }] },
     });
     assert.equal(p2.decision, "ask_owner");
@@ -3436,8 +3454,69 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
   }
 }
 
+// 51. Wave P11: 回归私人幕僚本位、离座对讲桥、Needs you 验收回环与 GCE 懒加载保稳
+{
+  const s51Dir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-v51-"));
+  const s51Home = path.join(s51Dir, "home");
+  const s51Repo = path.join(s51Home, "Projects", "p11-demo");
+  try {
+    assert.equal(STEWARD_LLM_TOOLS.some((t) => t.function.name === "manage_vibe_coding"), false);
+    assert.equal(Boolean(extractTrailingPlainTextQuestion("改完这一步了，要不要先切到 B 方案？")?.question.includes("切到 B 方案")), true);
+    assert.equal(probeLocalHostPresence({ platform: "darwin", awayIdleThresholdMs: 180_000, execSyncFn: () => '"HIDIdleTime" = 240000000000' }).ownerAwayFromDesk, true);
+    assert.equal(probeLocalHostPresence({ platform: "darwin", awayIdleThresholdMs: 180_000, execSyncFn: () => '"HIDIdleTime" = 15000000000' }).ownerAwayFromDesk, false);
+
+    fs.mkdirSync(s51Repo, { recursive: true });
+    fs.writeFileSync(
+      path.join(s51Repo, "STATUS.md"),
+      "---\nstatus_version: 1\nproject: p11-demo\nreview_state: pending_review\nupdated_by: agent@local-mac\nupdated_at: \"2026-11-30T10:00:00+08:00\"\n---\n## 阶段目标\n收口测试\n## 下一步\n- [我] 浏览器看一眼首页效果\n",
+    );
+    const brain51 = path.join(s51Home, ".gemini", "antigravity", "brain", "conv-v51-plain");
+    fs.mkdirSync(path.join(brain51, ".system_generated", "logs"), { recursive: true });
+    fs.writeFileSync(
+      path.join(brain51, ".system_generated", "logs", "transcript.jsonl"),
+      JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", content: "已完成初版，请确认是否继续部署？" }),
+    );
+    assert.equal(inspectSessionPauseAndSummary(s51Home, { conversationId: "conv-v51-plain", isRunning: false, stepCount: 2 }).pendingQuestion?.question.includes("继续部署"), true);
+
+    const svc51 = new SugentStewardHostService({
+      dataDir: s51Dir,
+      homeDir: s51Home,
+      knowledgeGraph: new SugentKnowledgeGraph(path.join(s51Dir, "kg")),
+      localBudgets: new LocalBudgetLedger(s51Dir),
+      remoteLauncherAvailable: false,
+      nowIso: () => "2026-11-30T10:05:00+08:00",
+    });
+    svc51.upsertRepoBinding({ alias: "p11-demo", repoRoot: s51Repo });
+    const guardAdded = svc51.mutateGuardrail({ action: "add", kind: "tombstone", statement: "测试禁止自动代拍" });
+    assert.equal(guardAdded.ok, true);
+    assert.equal(svc51.mutateGuardrail({ action: "delete", id: guardAdded.guardrail.id }).ok, true);
+    const pulse51 = svc51.ingestEdgeNodePulse({
+      nodeId: "local-mac",
+      atIso: "2026-11-30T10:05:00+08:00",
+      hostPresence: { ownerAwayFromDesk: true, hostIdleMs: 240_000 },
+      projects: [{
+        projectKey: "local:local-mac:p11-demo",
+        displayName: "p11-demo",
+        statusCard: { reviewState: "pending_review", nextActions: ["[我] 浏览器看一眼首页效果"] },
+        recentSessions: [{ conversationId: "conv-v51-done", title: "首页微调", runState: "idle_completed", stepCount: 6, activeSubagentCount: 0, viewedInWindow: true, latestSummarySnippet: "已调整间距" }],
+      }],
+    });
+    assert.equal(pulse51.ownerDecisionNotifications.length, 1);
+    const composeSrc = fs.readFileSync(path.join(process.cwd(), "deploy/gce-hub/compose.yml"), "utf8");
+    assert.equal(composeSrc.includes("SUGENT_LAZY_DSH: ${SUGENT_LAZY_DSH:-1}") && composeSrc.includes("mem_limit: 1536m"), true);
+    const ack51 = await svc51.converse({ text: "1", callerDomain: "owner_private", channel: "weixin" });
+    assert.equal(ack51.intent, "director_completion_confirmed");
+    assert.equal(svc51.peekPendingConfirmedStatusProjects().includes("local:local-mac:p11-demo"), true);
+    assert.equal(confirmRepoStatusMarkdownFile(s51Repo, { confirmedBy: "owner@weixin", confirmedAtIso: "2026-11-30T10:06:00+08:00" }).ok, true);
+    assert.equal(fs.readFileSync(path.join(s51Repo, "STATUS.md"), "utf8").includes("review_state: confirmed"), true);
+    svc51.dispose();
+  } finally {
+    fs.rmSync(s51Dir, { recursive: true, force: true });
+  }
+}
+
 console.log(
-  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包 / Wave P9.2 安全信封轻量直搜、单槽 BDI 三速内生自驱、7天轻探引子与 3 行单选卡闭环 / Andy-web P3.2 Topic Sparks 选题池与 Canon 真站签发 / Wave P9.3 诚实评测四盲区清零、384d×2000节点压测、SIM回归隔离与 #/steward 只读前置遥测 / Wave P9.4 实盘止血收口: 54k快查与Web原话召回、agentapi排障与云端兜底、免打扰不丢回执、网页贴图与代理首包超时 / Wave P9.5 双人空间生产回流加固: partnerLabels金丝雀防误伤、SSE防挂死、looksDuoSecret、/duo/sync幂等存量回填与桥接诊断遥测 / Wave P10 环境自感知、Ed25519委派作用域RBAC与跨舱IFC、硅基多目标并行确定性扇入归并、防回音室派生回写与五维诚实评测门禁 / custom-openai 生图工具直连路由契约 / Needs you 参谋决策闭环与侧栏并行多对话线程契约 / 本地 Antigravity 桌面桥接边车与 CLI 假完工拦截契约)",
+  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包 / Wave P9.2 安全信封轻量直搜、单槽 BDI 三速内生自驱、7天轻探引子与 3 行单选卡闭环 / Andy-web P3.2 Topic Sparks 选题池与 Canon 真站签发 / Wave P9.3 诚实评测四盲区清零、384d×2000节点压测、SIM回归隔离与 #/steward 只读前置遥测 / Wave P9.4 实盘止血收口: 54k快查与Web原话召回、agentapi排障与云端兜底、免打扰不丢回执、网页贴图与代理首包超时 / Wave P9.5 双人空间生产回流加固: partnerLabels金丝雀防误伤、SSE防挂死、looksDuoSecret、/duo/sync幂等存量回填与桥接诊断遥测 / Wave P10 环境自感知、Ed25519委派作用域RBAC与跨舱IFC、硅基多目标并行确定性扇入归并、防回音室派生回写与五维诚实评测门禁 / custom-openai 生图工具直连路由契约 / Needs you 参谋决策闭环与侧栏并行多对话线程契约 / 本地 Antigravity 桌面桥接边车与 CLI 假完工拦截契约 / Wave P11 回归私人幕僚本位、离座对讲桥与 Needs you 验收回环)",
 );
 
 

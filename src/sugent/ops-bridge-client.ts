@@ -397,6 +397,7 @@ export interface OpsStewardSyncInput {
   commands?: OpsRemoteCommand[];
   conciergeDecisions?: OpsPublicConciergeDecision[];
   commitmentUpdates?: OpsCommitmentStatusUpdate[];
+  confirmedStatusProjects?: string[];
   topicSparks?: OpsTopicSparkInput[];
   canonProposals?: OpsCanonProposalInput[];
 }

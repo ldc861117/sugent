@@ -199,6 +199,7 @@ describe("Wave P9.2 — Enveloped search_web_brief, Single-Slot BDI Initiative, 
       knowledgeGraph: new SugentKnowledgeGraph(":memory:"),
       localBudgets: new LocalBudgetLedger(dataDir),
       remoteLauncherAvailable: true,
+      enableFleetAutoCoding: true,
       agyRunner: {
         async runAgySession(params) {
           remoteCommands.push({ prompt: params.prompt });
@@ -341,6 +342,39 @@ describe("Wave P9.2 — Enveloped search_web_brief, Single-Slot BDI Initiative, 
       expect(snapAfterMacro.telemetry.macroSandboxesAutoDispatched).toBe(1);
       expect(snapAfterMacro.macroRuns[0]?.isolatedBranch).toMatch(/^sugent\/auto-/);
       expect(host.edgeHub.listCommands({ limit: 5 }).length).toBeGreaterThanOrEqual(1);
+
+      const defaultDir = makeTmpDir("sugent-p9-2b-default-");
+      const defaultHost = new SugentStewardHostService({
+        dataDir: defaultDir,
+        homeDir: makeTmpDir("sugent-p9-2b-default-home-"),
+        knowledgeGraph: new SugentKnowledgeGraph(path.join(defaultDir, "kg")),
+        localBudgets: new LocalBudgetLedger(defaultDir),
+        nowIso: () => new Date(nowMs).toISOString(),
+      });
+      try {
+        defaultHost.setRemoteOpsSnapshot({
+          fetchedAtIso: new Date(nowMs).toISOString(),
+          projects: [
+            {
+              projectKey: "repo:owner/beta-core",
+              displayName: "beta-core",
+              status: "idle",
+              gitSync: { branch: "main", dirtyCount: 0, aheadCount: 0, behindCount: 0, needsAttention: false },
+              statusCard: {
+                stageGoal: "落盘幂等校验",
+                reviewState: "confirmed",
+                nextActions: ["1. [AI] 为账本导入增加幂等测试（AC: vitest 单测与 npm run typecheck 100% 全绿）"],
+              },
+            },
+          ],
+          pendingInbox: [],
+        });
+        const defTick = await defaultHost.runAutonomousIdleTick();
+        expect(defTick.kind).not.toBe("macro_remote_branch_dispatched");
+        expect(defaultHost.edgeHub.listCommands({ limit: 5 })).toHaveLength(0);
+      } finally {
+        defaultHost.dispose();
+      }
     } finally {
       host.dispose();
     }

@@ -752,6 +752,19 @@ export class StewardshipLedger {
     return { ...guardrail };
   }
 
+  /** 删除指定价值护栏或误记红线，并同步标记对应图谱节点为已废止。 */
+  removeGuardrail(id: string, nowIso = new Date().toISOString()): boolean {
+    const raw = String(id ?? "").trim();
+    if (!raw) return false;
+    const resolvedId = this.guardrails.has(raw) ? raw : makeId("guard", raw);
+    if (!this.guardrails.delete(resolvedId)) return false;
+    if (this.atlas) {
+      this.atlas.supersedeNode(`guard:${resolvedId}`, undefined, nowIso);
+    }
+    this.persist(nowIso, { op: "remove_guardrail", id: resolvedId });
+    return true;
+  }
+
   private buildCommitmentDelta(item: CommitmentItem): KGDelta {
     const edges = this.relationships.has(item.counterpartyOrRef)
       ? [{ from: `commit:${item.id}`, relation: "with_contact", to: `rel:${item.counterpartyOrRef}`, source: "stewardship_ledger" }]

@@ -735,17 +735,35 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         const nodeId = typeof b?.nodeId === "string" ? b.nodeId.trim() : "";
         if (!nodeId) throw new HttpError(400, "nodeId is required");
         if (!Array.isArray(b?.projects)) throw new HttpError(400, "projects array is required");
+        const hp = b.hostPresence && typeof b.hostPresence === "object"
+          ? {
+              ...(typeof b.hostPresence.hostIdleMs === "number" ? { hostIdleMs: b.hostPresence.hostIdleMs } : {}),
+              ...(typeof b.hostPresence.screenLocked === "boolean" ? { screenLocked: b.hostPresence.screenLocked } : {}),
+              ownerAwayFromDesk: Boolean(b.hostPresence.ownerAwayFromDesk),
+            }
+          : undefined;
         const pulseOut = app.stewardService.ingestEdgeNodePulse({
           nodeId,
           ...(typeof b.platform === "string" ? { platform: b.platform } : {}),
           ...(typeof b.hostname === "string" ? { hostname: b.hostname } : {}),
           ...(typeof b.atIso === "string" ? { atIso: b.atIso } : {}),
           ...(typeof b.unviewedGraceMs === "number" ? { unviewedGraceMs: b.unviewedGraceMs } : {}),
+          ...(hp ? { hostPresence: hp } : {}),
           projects: b.projects,
         });
-        if (pulseOut.ownerDecisionNotifications?.length && !app.stewardService.getWorkbench("owner_private").quietHoursActive) {
-          for (const cardText of pulseOut.ownerDecisionNotifications) {
-            void app.pushToOwner(cardText).catch(() => false);
+        if (pulseOut.ownerDecisionNotifications?.length) {
+          if (app.stewardService.getWorkbench("owner_private").quietHoursActive) {
+            for (const cardText of pulseOut.ownerDecisionNotifications) {
+              app.stewardService.recordDeferredOwnerNotice({
+                dedupeKey: `edge-pulse-away:${nodeId}:${cardText.slice(0, 64)}`,
+                title: "离席期间研发待拍板",
+                summary: cardText,
+              });
+            }
+          } else {
+            for (const cardText of pulseOut.ownerDecisionNotifications) {
+              void app.pushToOwner(cardText).catch(() => false);
+            }
           }
         }
         return send(res, 200, pulseOut);
@@ -769,12 +787,24 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           ...(typeof b.summary === "string" ? { summary: b.summary } : {}),
           ...(b.pendingQuestion && typeof b.pendingQuestion === "object" ? { pendingQuestion: b.pendingQuestion } : {}),
           ...(typeof b.viewedInWindow === "boolean" ? { viewedInWindow: b.viewedInWindow } : {}),
+          ...(typeof b.ownerAwayFromDesk === "boolean" ? { ownerAwayFromDesk: b.ownerAwayFromDesk } : {}),
           ...(typeof b.unviewedGraceMs === "number" ? { unviewedGraceMs: b.unviewedGraceMs } : {}),
           ...(typeof b.atIso === "string" ? { atIso: b.atIso } : {}),
         });
-        if (stopOut.ownerDecisionNotifications?.length && !app.stewardService.getWorkbench("owner_private").quietHoursActive) {
-          for (const cardText of stopOut.ownerDecisionNotifications) {
-            void app.pushToOwner(cardText).catch(() => false);
+        if (stopOut.ownerDecisionNotifications?.length) {
+          if (app.stewardService.getWorkbench("owner_private").quietHoursActive) {
+            for (const cardText of stopOut.ownerDecisionNotifications) {
+              app.stewardService.recordDeferredOwnerNotice({
+                dedupeKey: `edge-stop-away:${conversationId}:${cardText.slice(0, 64)}`,
+                title: "离席期间研发待拍板",
+                summary: cardText,
+                targetRefId: conversationId,
+              });
+            }
+          } else {
+            for (const cardText of stopOut.ownerDecisionNotifications) {
+              void app.pushToOwner(cardText).catch(() => false);
+            }
           }
         }
         return send(res, 200, stopOut);

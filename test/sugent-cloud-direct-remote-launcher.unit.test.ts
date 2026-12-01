@@ -180,7 +180,8 @@ setTimeout(() => {
       stdout: "",
       stderr: "",
     });
-    expect(pushed).toHaveLength(0); // idle_completed silently assimilated
+    expect(pushed).toHaveLength(1); // Wave P11: dispatched/cloud idle_completed emits 3-line review card
+    expect(pushed[0]).toContain("跑完待验收");
 
     await savedBgCallback?.({
       ok: true,
@@ -192,8 +193,8 @@ setTimeout(() => {
       stdout: "",
       stderr: "",
     });
-    expect(pushed).toHaveLength(1);
-    expect(pushed[0]).toContain("拍板");
+    expect(pushed).toHaveLength(2);
+    expect(pushed[1]).toContain("拍板");
 
     const syn = await svcCloud.executeDshStewardFleetOp({ op: "director_synergy", isGroup: false, args: { subAction: "status" } });
     expect(syn.remoteLauncherReady).toBe(true);

@@ -381,6 +381,7 @@ export interface AutonomousInitiativeLoopOptions {
   dataDir: string;
   atlas: StereoscopicAtlas & AtlasKvStorePort & PendingGateStorePort;
   mindLoop: EpistemicDigestionLoop;
+  enableFleetAutoCoding?: boolean;
   dailyBudgetUsd?: number;
   ownerIdleGraceMs?: number;
   nowIso?: () => string;
@@ -1024,9 +1025,9 @@ export class AutonomousInitiativeLoop {
       }
 
       // ------------------------------------------------------------------
-      // 轨 1B：务实欠账轨 — 全舰队 [AI] 停滞项 L · Macro 隔离分支预跑 vs 3 行请缨卡
+      // 轨 1B：务实欠账轨 — 全舰队 [AI] 停滞项 L · Macro（默认关闭，仅显式 enableFleetAutoCoding 时启用）
       // ------------------------------------------------------------------
-      const fleetItem = this.findCandidateFleetAiItem(nowMs);
+      const fleetItem = this.opts.enableFleetAutoCoding ? this.findCandidateFleetAiItem(nowMs) : undefined;
       if (fleetItem) {
         const projTier: PrivacySovereigntyTier = this.opts.getProjectPrivacyTier
           ? this.opts.getProjectPrivacyTier(fleetItem.project.projectKey)

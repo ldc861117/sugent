@@ -25,7 +25,14 @@ export type EdgeCommandAction =
   | "dispatch_antigravity_resume"
   | "sync_pulse_now"
   | "read_repo_doc"
-  | "execute_approved_inbox";
+  | "execute_approved_inbox"
+  | "confirm_repo_status";
+
+export interface HostPresenceSnapshot {
+  hostIdleMs?: number;
+  screenLocked?: boolean;
+  ownerAwayFromDesk: boolean;
+}
 
 export type EdgeCommandStatus = "pending" | "accepted" | "completed" | "failed";
 
@@ -205,6 +212,7 @@ export interface EdgeIngestPulseInput {
   platform?: string;
   hostname?: string;
   atIso?: string;
+  hostPresence?: HostPresenceSnapshot;
   projects: readonly EdgeProjectPulseItem[];
 }
 
@@ -269,6 +277,10 @@ export interface EdgeTentacleRunnerOptions {
   readRepoDoc?: (
     cmd: EdgeQueuedCommand,
   ) => Promise<{ ok: boolean; summary?: string; docPath?: string; docContent?: string }>;
+  confirmRepoStatus?: (
+    cmd: EdgeQueuedCommand,
+  ) => Promise<{ ok: boolean; summary?: string }>;
+  probeHostPresence?: () => HostPresenceSnapshot;
   onCycle?: (result: EdgeTentacleRunnerCycleResult) => void;
   intervalMs?: number;
   nowIso?: () => string;
@@ -418,6 +430,86 @@ export function parseRepoStatusMarkdown(markdown: string): ParsedRepoStatus {
     ...(updatedBy ? { updatedBy } : {}),
     ...(updatedAt ? { updatedAt } : {}),
   };
+}
+
+export function probeLocalHostPresence(opts?: {
+  awayIdleThresholdMs?: number;
+  platform?: string;
+  execSyncFn?: (cmd: string, args: string[]) => string;
+}): HostPresenceSnapshot {
+  const thresholdMs = Math.max(10_000, opts?.awayIdleThresholdMs ?? 180_000);
+  const platform = opts?.platform ?? process.platform;
+  if (platform !== "darwin") {
+    return { ownerAwayFromDesk: false };
+  }
+  const run =
+    opts?.execSyncFn ??
+    ((cmd: string, args: string[]) =>
+      execFileSync(cmd, args, { encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"] }));
+  let hostIdleMs: number | undefined;
+  let screenLocked = false;
+  try {
+    const hidOut = run("/usr/sbin/ioreg", ["-c", "IOHIDSystem", "-d", "4"]);
+    const idleMatch = /"HIDIdleTime"\s*=\s*(\d+)/.exec(hidOut);
+    if (idleMatch?.[1]) {
+      const ns = Number(idleMatch[1]);
+      if (Number.isFinite(ns) && ns >= 0) hostIdleMs = Math.floor(ns / 1_000_000);
+    }
+  } catch {
+    /* ignore HID probe failure */
+  }
+  try {
+    const rootOut = run("/usr/sbin/ioreg", ["-n", "Root", "-d1", "-a"]);
+    if (/<key>CGSSessionScreenIsLocked<\/key>\s*<true\s*\/>/i.test(rootOut)) {
+      screenLocked = true;
+    }
+  } catch {
+    /* ignore lock probe failure */
+  }
+  const ownerAwayFromDesk = Boolean(screenLocked || (hostIdleMs !== undefined && hostIdleMs >= thresholdMs));
+  return {
+    ...(hostIdleMs !== undefined ? { hostIdleMs } : {}),
+    screenLocked,
+    ownerAwayFromDesk,
+  };
+}
+
+export function confirmRepoStatusMarkdownFile(
+  repoRoot: string,
+  opts: { confirmedBy: string; confirmedAtIso: string },
+): { ok: boolean; statusPath?: string; extractedHumanTodos: string[]; error?: string } {
+  const statusPath = path.join(path.resolve(repoRoot), "STATUS.md");
+  if (!fs.existsSync(statusPath)) {
+    return { ok: false, statusPath, extractedHumanTodos: [], error: "STATUS_MD_NOT_FOUND" };
+  }
+  try {
+    const raw = fs.readFileSync(statusPath, "utf8");
+    const parsed = parseRepoStatusMarkdown(raw);
+    const extractedHumanTodos = [...parsed.inflight.map((i) => i.text), ...parsed.nextActions].filter((line) =>
+      /^\[(?:我|等外部|观察窗)(?:·[^\]]+)?\]/.test(line.trim()),
+    );
+    const fmMatch = /^---\s*\n([\s\S]*?)\n---\s*(?:\n|$)/.exec(raw);
+    if (!fmMatch) {
+      return { ok: false, statusPath, extractedHumanTodos, error: "STATUS_MD_NO_FRONTMATTER" };
+    }
+    const fmLines = (fmMatch[1] ?? "").split("\n");
+    const upsertFm = (key: string, val: string) => {
+      const idx = fmLines.findIndex((l) => l.trim().startsWith(`${key}:`));
+      const line = `${key}: ${val}`;
+      if (idx >= 0) fmLines[idx] = line;
+      else fmLines.push(line);
+    };
+    upsertFm("review_state", "confirmed");
+    upsertFm("confirmed_by", JSON.stringify(opts.confirmedBy));
+    upsertFm("confirmed_at", JSON.stringify(opts.confirmedAtIso));
+    const nextContent = `---\n${fmLines.join("\n")}\n---\n${raw.slice(fmMatch[0].length)}`;
+    const tmp = `${statusPath}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
+    fs.writeFileSync(tmp, nextContent, { encoding: "utf8", mode: 0o644 });
+    fs.renameSync(tmp, statusPath);
+    return { ok: true, statusPath, extractedHumanTodos };
+  } catch (err) {
+    return { ok: false, statusPath, extractedHumanTodos: [], error: (err as Error).message };
+  }
 }
 
 interface RawRoadmapSection {
@@ -2220,6 +2312,7 @@ export class EdgeTentacleRunner {
     });
 
     let pulseOk = false;
+    const hostPresence = this.opts.probeHostPresence?.();
     try {
       const pulseRes = await this.fetchWithTransientRetry(`${this.hubUrl}/amb/api/steward/edge/pulse`, () => ({
         method: "POST",
@@ -2229,6 +2322,7 @@ export class EdgeTentacleRunner {
           platform: this.opts.platform ?? process.platform,
           hostname: this.opts.hostname ?? os.hostname(),
           atIso: this.nowIsoFn(),
+          ...(hostPresence ? { hostPresence } : {}),
           projects,
         }),
         signal: AbortSignal.timeout(20_000),
@@ -2275,6 +2369,17 @@ export class EdgeTentacleRunner {
                 };
               } else {
                 ackBody = { nodeId: this.nodeId, status: "failed", summary: "READ_REPO_DOC_UNAVAILABLE" };
+              }
+            } else if (cmd.action === "confirm_repo_status") {
+              if (this.opts.confirmRepoStatus) {
+                const out = await this.opts.confirmRepoStatus(cmd);
+                ackBody = {
+                  nodeId: this.nodeId,
+                  status: out.ok ? "completed" : "failed",
+                  ...(out.summary ? { summary: out.summary } : {}),
+                };
+              } else {
+                ackBody = { nodeId: this.nodeId, status: "failed", summary: "CONFIRM_REPO_STATUS_UNAVAILABLE" };
               }
             } else if (this.opts.dispatchAntigravity) {
               const out = await this.opts.dispatchAntigravity(cmd);

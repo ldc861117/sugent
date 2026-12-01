@@ -696,9 +696,12 @@ export class SugentDecisionHub {
       });
     }
 
-    for (const r of syStatus.pendingReleases ?? []) {
-      const id = `steward:ag-release:${r.releaseId}`;
+    for (const r of syStatus.pendingCompletionReviews ?? []) {
+      const id = `steward:ag-completion:${r.reviewId}`;
       const linked = linkedMap.get(id);
+      const todoHint = r.extractedHumanTodos.length
+        ? [`待入账真人事项：${clip(r.extractedHumanTodos.join("；"), 120)}`]
+        : [];
       out.push({
         id,
         source: "steward",
@@ -706,22 +709,25 @@ export class SugentDecisionHub {
         severity: "warn",
         botId: bot.id,
         botName: bot.name,
-        title: `完工交卷待签发 · ${r.title}`,
-        summary: clip(r.threeLineCompletionCard.join(" / "), 200),
+        title: `完工交卷待验收 · ${r.projectDisplayName}`,
+        summary: clip(r.summaryLine || r.threeLineReviewCard.join(" / "), 200),
         createdAt: Date.parse(r.createdAtIso || "") || this.nowFn(),
         whyAndOrigin: {
-          triggerSource: `Antigravity 完工门禁 · ${r.projectDisplayNames.join(" + ")}`,
-          stepsTaken: r.threeLineCompletionCard.filter(Boolean).map((l) => clip(l, 120)),
-          detailText: r.reasons.join("；"),
+          triggerSource: `Antigravity 完工验收 · ${r.projectDisplayName}`,
+          stepsTaken: [...r.threeLineReviewCard.filter(Boolean).map((l) => clip(l, 120)), ...todoHint],
+          detailText: r.gitSyncLine ? `Git: ${r.gitSyncLine}${r.summaryLine ? ` · ${r.summaryLine}` : ""}` : r.summaryLine,
         },
-        contextAndGuardrails: getCtx(`${r.title} ${r.reasons.join(" ")}`),
-        recommendation: { recommendedActionId: "approve", rationale: "多仓收尾防漏点验已就绪，审阅三行简报后可放行签发。" },
+        contextAndGuardrails: getCtx(`${r.projectDisplayName} ${r.title} ${r.summaryLine}`),
+        recommendation: { recommendedActionId: "approve", rationale: "离席/远端任务已完成本轮交卷，确认后将置 STATUS.md 为 confirmed 并将真人待办入账。" },
         options: [
-          { actionId: "approve", label: "批准上线交卷", variant: "primary", recommended: true, consequencePreview: "签署放行记录并将关联改动标记为已验收" },
-          { actionId: "reject", label: "打回返工", variant: "danger", consequencePreview: "拒绝交卷并留存驳回意见供继续修复" },
+          { actionId: "approve", label: "确认交卷并签批 STATUS.md", variant: "primary", recommended: true, consequencePreview: "将对应仓库 STATUS.md 置为 confirmed，并将 [我] 真人待办记入五维账本与 /ops" },
+          { actionId: "rework", label: "打回原会话继续改", variant: "danger", consequencePreview: "将修改意见发回原 Antigravity 会话继续调整" },
         ],
+        allowCustomInput: true,
+        customInputLabel: "验收修改意见",
+        customInputPlaceholder: "若需打回修改，在此填写具体返工指令…",
         ...(linked ? { linkedThreadId: linked.threadId, linkedConversationId: linked.conversationId } : {}),
-        metadata: { releaseId: r.releaseId },
+        metadata: { reviewId: r.reviewId, projectKey: r.projectKey, conversationId: r.conversationId },
       });
     }
 
@@ -1146,14 +1152,20 @@ export class SugentDecisionHub {
     }
 
     if (item.category === "ag_pause") {
-      if (meta.releaseId) {
-        const approve = actionId !== "reject" && actionId !== "deny";
-        const res = await this.deps.stewardService.executeDirectorSynergyOp("approve_release", {
-          releaseId: String(meta.releaseId),
-          approve,
-          ...(customText ? { replyText: customText } : {}),
+      if (meta.reviewId || meta.releaseId) {
+        const isApprove = actionId === "approve" && !customText;
+        const replyText = isApprove ? "1" : (customText || "请继续完善并重新验证");
+        const res = await this.deps.stewardService.executeDirectorSynergyOp("respond_completion", {
+          reviewId: String(meta.reviewId ?? meta.releaseId),
+          replyText,
         });
-        return { ok: Boolean(res.ok), resultSummary: approve ? "已签署完工交卷放行。" : "已打回交卷并记录修改意见。" };
+        return {
+          ok: Boolean(res.ok),
+          resultSummary: isApprove
+            ? String(res.message || "已确认完工交卷、签批 STATUS.md 并将真人待办入账。")
+            : String(res.message || "已将返工修改意见传回原会话继续调整。"),
+          nextStateHint: isApprove ? "STATUS.md 已置为 confirmed" : "目标会话正在返工续跑",
+        };
       }
       const rawOpts = Array.isArray(meta.rawOptions) ? (meta.rawOptions as string[]) : [];
       const idx = /^opt_(\d+)$/.exec(actionId)?.[1];
