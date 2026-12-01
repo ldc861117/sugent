@@ -1476,6 +1476,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         const botId = typeof b?.botId === "string" && b.botId.trim() ? b.botId.trim() : "default";
         const thread = app.stewardService.dialogThreads.createThread({
           botId,
+          ...(typeof b?.threadId === "string" && b.threadId.trim() ? { threadId: b.threadId.trim() } : {}),
           ...(typeof b?.title === "string" ? { title: b.title } : {}),
           ...(typeof b?.linkedDecisionId === "string" ? { linkedDecisionId: b.linkedDecisionId } : {}),
           ...(typeof b?.linkedDecisionTitle === "string" ? { linkedDecisionTitle: b.linkedDecisionTitle } : {}),
@@ -2394,13 +2395,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         const cut = turns[0]?.afterMessageId ?? Infinity;
         const meta = app.stewardService.dialogThreads.getMeta(id, resolved.threadId);
         const linkedDecision = meta?.linkedDecisionId
-          ? (() => {
-              const snap = app.decisionHub.listDecisions();
-              const active = snap.items.find((x) => x.id === meta.linkedDecisionId);
-              if (active) return { status: "pending", item: active };
-              const receipt = snap.receipts.find((r) => r.decisionId === meta.linkedDecisionId);
-              return receipt ? { status: "resolved", receipt } : { status: "resolved", title: meta.linkedDecisionTitle || meta.linkedDecisionId };
-            })()
+          ? app.decisionHub.resolveLinkedDecisionStatus(meta.linkedDecisionId, meta.linkedDecisionTitle)
           : undefined;
         return send(res, 200, {
           threadId: resolved.threadId,

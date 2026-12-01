@@ -3340,6 +3340,49 @@ export class StereoscopicAtlas implements PendingGateStorePort, AtlasKvStorePort
     return { nodes, edges, crossPlaneBridges, markdown: lines.join("\n") };
   }
 
+  /**
+   * 亚毫秒级决策上下文快查：仅走 FTS5 BM25（或内存倒排），绝不触发全图扫描与向量余弦计算。
+   */
+  searchOwnerLexicalPreview(
+    query: string,
+    maxNodes = 3,
+  ): Array<{ id: string; plane: string; name: string; summary: string }> {
+    const trimmed = String(query ?? "").trim();
+    if (!trimmed || maxNodes <= 0 || this.nodes.size === 0) return [];
+    const tokens = tokenizeBaseForSearch(trimmed).slice(0, 8);
+    const effective = tokens.length > 0 ? tokens : [trimmed.toLowerCase()];
+    const scores = this.computeBm25Scores(effective);
+    const ownerSet = new Set<string>(["public", "sugent_self", "owner:M"]);
+    const ranked: Array<{ score: number; node: AtlasNode }> = [];
+    for (const [id, score] of scores.entries()) {
+      const node = this.nodes.get(id);
+      if (!node || node.supersededAt || node.archivedAt) continue;
+      if (!hasPrincipalAccessSet(node.principalAcl, ownerSet)) continue;
+      ranked.push({ score, node });
+    }
+    if (ranked.length === 0 && !this.fts5Enabled) {
+      const lower = trimmed.toLowerCase();
+      let scanned = 0;
+      for (const node of this.nodes.values()) {
+        if (scanned++ >= 120) break;
+        if (node.supersededAt || node.archivedAt) continue;
+        if (!hasPrincipalAccessSet(node.principalAcl, ownerSet)) continue;
+        const hay = getCachedNodeLowerHaystack(node);
+        if (hay.includes(lower) || effective.some((tok) => tok.length >= 2 && hay.includes(tok))) {
+          ranked.push({ score: 1, node });
+          if (ranked.length >= maxNodes * 3) break;
+        }
+      }
+    }
+    ranked.sort((a, b) => b.score - a.score);
+    return ranked.slice(0, maxNodes).map(({ node }) => ({
+      id: node.id,
+      plane: node.plane,
+      name: node.name,
+      summary: node.summary,
+    }));
+  }
+
   getPlaneSummary(): AtlasPlaneSummary {
     const byPlane: AtlasPlaneSummary["byPlane"] = {};
     const byStratum: Record<EpistemicStratum, number> = {

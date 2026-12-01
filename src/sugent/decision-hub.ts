@@ -122,9 +122,18 @@ function clip(text: string, max = 220): string {
 
 export class SugentDecisionHub {
   private readonly nowFn: () => number;
+  private attentionCache: { at: number; items: AttentionItem[] } | null = null;
+  private skillCandidatesCache: { at: number; candidates: ReturnType<SugentStewardHostService["listSkillCandidates"]>["candidates"] } | null = null;
+  private readonly contextCache = new Map<string, { at: number; value: { relatedFacts: string[]; guardrails: string[] } }>();
 
   constructor(private readonly deps: SugentDecisionHubDeps) {
     this.nowFn = deps.nowFn ?? (() => Date.now());
+  }
+
+  invalidateCache(): void {
+    this.attentionCache = null;
+    this.skillCandidatesCache = null;
+    this.contextCache.clear();
   }
 
   private primaryBot(): { id: string; name: string } {
@@ -159,13 +168,24 @@ export class SugentDecisionHub {
     return this.loadReceipts();
   }
 
-  private recallContextAndGuardrails(queryText: string, peerName?: string): {
+  private recallContextAndGuardrails(
+    queryText: string,
+    peerName?: string,
+    preloadedSnap?: ReturnType<SugentStewardHostService["ledger"]["snapshotForCaller"]>,
+  ): {
     relatedFacts: string[];
     guardrails: string[];
   } {
+    const now = this.nowFn();
+    const cacheKey = `${clip(queryText, 80)}||${peerName ?? ""}`;
+    const cached = this.contextCache.get(cacheKey);
+    if (cached && now - cached.at < 60_000) {
+      return cached.value;
+    }
+
     const relatedFacts: string[] = [];
     const guardrails: string[] = [];
-    const snap = this.deps.stewardService.ledger.snapshotForCaller("owner_private");
+    const snap = preloadedSnap ?? this.deps.stewardService.ledger.snapshotForCaller("owner_private");
     const q = `${queryText} ${peerName ?? ""}`.toLowerCase();
 
     for (const g of snap.guardrails) {
@@ -207,11 +227,8 @@ export class SugentDecisionHub {
 
     if (relatedFacts.length < 3 && queryText.trim()) {
       try {
-        const atlasRes = this.deps.stewardService.queryAtlas({
-          q: clip(queryText, 80),
-          maxNodes: 3,
-        });
-        for (const node of atlasRes.recall?.nodes ?? []) {
+        const nodes = this.deps.stewardService.atlas.searchOwnerLexicalPreview(clip(queryText, 80), 3);
+        for (const node of nodes) {
           if (relatedFacts.length >= 3) break;
           relatedFacts.push(`[${node.plane}] ${node.name}：${clip(node.summary, 90)}`);
         }
@@ -219,15 +236,30 @@ export class SugentDecisionHub {
         // Ignore cold index errors in fallback lookup
       }
     }
-    return { relatedFacts: relatedFacts.slice(0, 3), guardrails: guardrails.slice(0, 3) };
+    const result = { relatedFacts: relatedFacts.slice(0, 3), guardrails: guardrails.slice(0, 3) };
+    if (this.contextCache.size >= 256) {
+      const oldestKey = this.contextCache.keys().next().value;
+      if (oldestKey !== undefined) this.contextCache.delete(oldestKey);
+    }
+    this.contextCache.set(cacheKey, { at: now, value: result });
+    return result;
   }
 
-  private enrichAmbItem(item: AttentionItem): DecisionBriefItem {
+  private enrichAmbItem(
+    item: AttentionItem,
+    opts: {
+      includeContext?: boolean;
+      ledgerSnap?: ReturnType<SugentStewardHostService["ledger"]["snapshotForCaller"]>;
+      linkedMap?: Map<string, { threadId: string; conversationId: string; title: string }>;
+    } = {},
+  ): DecisionBriefItem {
     const task = item.taskId ? this.deps.store.getTask(item.taskId) : undefined;
     const rule = item.ruleId ? this.deps.store.getRule(item.ruleId) : undefined;
     const appr = item.approvalId ? this.deps.store.getApproval(item.approvalId) : undefined;
     const latestRun = task ? this.deps.store.latestRun(task.id) : undefined;
-    const linked = this.deps.dialogThreads.findThreadByDecision(item.botId || DEFAULT_BOT_ID, item.id);
+    const linked = opts.linkedMap
+      ? opts.linkedMap.get(item.id)
+      : this.deps.dialogThreads.findThreadByDecision(item.botId || DEFAULT_BOT_ID, item.id);
     const stepsTaken: string[] = [];
 
     if (task) {
@@ -255,7 +287,10 @@ export class SugentDecisionHub {
       originHash = "/settings/connections";
     }
 
-    const { relatedFacts, guardrails } = this.recallContextAndGuardrails(`${item.subject} ${item.line}`);
+    const { relatedFacts, guardrails } =
+      opts.includeContext === false
+        ? { relatedFacts: [], guardrails: [] }
+        : this.recallContextAndGuardrails(`${item.subject} ${item.line}`, undefined, opts.ledgerSnap);
     const categoryMap: Record<AttentionKind, DecisionCategory> = {
       approval: "approval",
       question: "question",
@@ -406,14 +441,29 @@ export class SugentDecisionHub {
     };
   }
 
-  buildStewardDecisions(): DecisionBriefItem[] {
+  buildStewardDecisions(
+    opts: {
+      includeContext?: boolean;
+      ledgerSnap?: ReturnType<SugentStewardHostService["ledger"]["snapshotForCaller"]>;
+    } = {},
+  ): DecisionBriefItem[] {
     const bot = this.primaryBot();
     const out: DecisionBriefItem[] = [];
-    const conciergeWb = this.deps.conciergeBridge?.getWorkbench(this.nowFn());
+    const includeContext = opts.includeContext !== false;
+    const now = this.nowFn();
+    const linkedMap = this.deps.dialogThreads.mapActiveThreadsByDecision(bot.id);
+    const ledgerSnap = includeContext
+      ? (opts.ledgerSnap ?? this.deps.stewardService.ledger.snapshotForCaller("owner_private"))
+      : undefined;
+    const getCtx = (queryText: string, peerName?: string) =>
+      includeContext
+        ? this.recallContextAndGuardrails(queryText, peerName, ledgerSnap)
+        : { relatedFacts: [], guardrails: [] };
+    const conciergeWb = this.deps.conciergeBridge?.getWorkbench(now);
 
     for (const d of conciergeWb?.pendingDispatches ?? []) {
       const id = `steward:cooling:${d.dispatchId}`;
-      const linked = this.deps.dialogThreads.findThreadByDecision(bot.id, id);
+      const linked = linkedMap.get(id);
       const sec = Math.max(1, Math.ceil((d.remainingMs || 0) / 1000));
       out.push({
         id,
@@ -431,7 +481,7 @@ export class SugentDecisionHub {
           stepsTaken: [`你已拍板选定回复版本（${d.resolutionTag}）`, `当前处于 15 秒防社死反悔窗（剩 ${sec}s）`],
           detailText: d.finalBody,
         },
-        contextAndGuardrails: this.recallContextAndGuardrails(d.finalBody, d.peerDisplayName),
+        contextAndGuardrails: getCtx(d.finalBody, d.peerDisplayName),
         recommendation: {
           rationale: "若内容与措辞核对无误无需操作，倒计时结束将自动发出；发现不妥可立即撤回。",
         },
@@ -445,8 +495,8 @@ export class SugentDecisionHub {
 
     for (const c of conciergeWb?.cards ?? []) {
       const id = `steward:concierge:${c.cardId}`;
-      const linked = this.deps.dialogThreads.findThreadByDecision(bot.id, id);
-      const ctx = this.recallContextAndGuardrails(`${c.summary} ${c.briefDigest}`, c.peerDisplayName);
+      const linked = linkedMap.get(id);
+      const ctx = getCtx(`${c.summary} ${c.briefDigest}`, c.peerDisplayName);
       const guardrails = [...c.matchedRedLines.map((r) => `[命中红线] ${r}`), ...ctx.guardrails].slice(0, 3);
       const stepsTaken = [
         `来信摘要：${clip(c.summary, 140)}`,
@@ -485,7 +535,7 @@ export class SugentDecisionHub {
 
     for (const d of this.deps.stewardService.groupScribe.listDigests({ status: "pending_approval" })) {
       const id = `steward:group-digest:${d.digestId}`;
-      const linked = this.deps.dialogThreads.findThreadByDecision(bot.id, id);
+      const linked = linkedMap.get(id);
       const summaryLines = Array.isArray(d.threeLineSummary) ? d.threeLineSummary : [String(d.threeLineSummary || "")];
       out.push({
         id,
@@ -502,7 +552,7 @@ export class SugentDecisionHub {
           originChannel: "wechat_envoy",
           stepsTaken: summaryLines.map((l) => clip(l, 120)),
         },
-        contextAndGuardrails: this.recallContextAndGuardrails(`${d.groupName} ${summaryLines.join(" ")}`),
+        contextAndGuardrails: getCtx(`${d.groupName} ${summaryLines.join(" ")}`),
         recommendation: {
           recommendedActionId: "approve",
           rationale: "提炼的承诺与干系人偏好已过隐私隔离筛选，建议入账五维账本以便后续自动提醒。",
@@ -519,7 +569,7 @@ export class SugentDecisionHub {
     for (const p of this.deps.stewardService.vibePipeline.listPipelines()) {
       if (p.stage !== "awaiting_plan_approval" && p.stage !== "awaiting_restart_approval") continue;
       const id = `steward:vibe:${p.pipelineId}:${p.stage}`;
-      const linked = this.deps.dialogThreads.findThreadByDecision(bot.id, id);
+      const linked = linkedMap.get(id);
       const isPlan = p.stage === "awaiting_plan_approval";
       const primaryAction = isPlan ? "approve" : "relaunch_now";
       out.push({
@@ -540,7 +590,7 @@ export class SugentDecisionHub {
             `当前阶段：${p.stage}`,
           ],
         },
-        contextAndGuardrails: this.recallContextAndGuardrails(`${p.repoAlias} ${p.requirementText}`),
+        contextAndGuardrails: getCtx(`${p.repoAlias} ${p.requirementText}`),
         recommendation: {
           recommendedActionId: primaryAction,
           rationale: isPlan ? "方案已拆解完毕且在隔离 Worktree 内执行，批准后将自动进入编码与门禁。" : "客观门禁已通过，确认重启将应用最新构建。",
@@ -563,7 +613,7 @@ export class SugentDecisionHub {
     const syStatus = this.deps.stewardService.directorSynergy.getStatusSnapshot();
     for (const p of syStatus.pendingPauses ?? []) {
       const id = `steward:ag-pause:${p.pauseId}`;
-      const linked = this.deps.dialogThreads.findThreadByDecision(bot.id, id);
+      const linked = linkedMap.get(id);
       const rawOpts = p.options.length > 0 ? p.options : ["1", "2", "3"];
       const options: DecisionOptionSpec[] = rawOpts.map((label, idx) => {
         const isRec = p.suggestedOption ? label === p.suggestedOption : idx === 0;
@@ -590,7 +640,7 @@ export class SugentDecisionHub {
           stepsTaken: p.threeLineAskCard.filter(Boolean).map((l) => clip(l, 120)),
           detailText: p.question,
         },
-        contextAndGuardrails: this.recallContextAndGuardrails(`${p.projectDisplayName} ${p.question}`),
+        contextAndGuardrails: getCtx(`${p.projectDisplayName} ${p.question}`),
         recommendation: {
           ...(options.find((o) => o.recommended)?.actionId ? { recommendedActionId: options.find((o) => o.recommended)!.actionId } : {}),
           rationale: p.suggestedOption ? `按过往认知与项目脉络，建议优先选「${p.suggestedOption}」。` : "请拍板后由 Sugent 自动传话并恢复施工。",
@@ -607,7 +657,7 @@ export class SugentDecisionHub {
     const aiSnap = this.deps.stewardService.autonomousLoop.getStatusSnapshot(new Date(this.nowFn()).toISOString());
     for (const esc of aiSnap.pendingEscalations ?? []) {
       const id = `steward:autonomy:${esc.gateId}`;
-      const linked = this.deps.dialogThreads.findThreadByDecision(bot.id, id);
+      const linked = linkedMap.get(id);
       const opts = Array.isArray(esc.options) ? esc.options : ["同意推进", "产只读草案", "暂缓"];
       const options: DecisionOptionSpec[] = opts.map((label, idx) => ({
         actionId: `opt_${idx + 1}`,
@@ -635,7 +685,7 @@ export class SugentDecisionHub {
           stepsTaken: String(esc.renderedWeChatCard || esc.question || "").split("\n").filter(Boolean).slice(0, 3),
           detailText: esc.renderedWeChatCard || esc.question,
         },
-        contextAndGuardrails: this.recallContextAndGuardrails(`${esc.taskTitle} ${esc.question}`),
+        contextAndGuardrails: getCtx(`${esc.taskTitle} ${esc.question}`),
         recommendation: {
           recommendedActionId: "opt_1",
           rationale: "已齐备基础上下文；拍板后将记录你的偏好并自动执行。",
@@ -648,7 +698,7 @@ export class SugentDecisionHub {
 
     for (const r of syStatus.pendingReleases ?? []) {
       const id = `steward:ag-release:${r.releaseId}`;
-      const linked = this.deps.dialogThreads.findThreadByDecision(bot.id, id);
+      const linked = linkedMap.get(id);
       out.push({
         id,
         source: "steward",
@@ -664,7 +714,7 @@ export class SugentDecisionHub {
           stepsTaken: r.threeLineCompletionCard.filter(Boolean).map((l) => clip(l, 120)),
           detailText: r.reasons.join("；"),
         },
-        contextAndGuardrails: this.recallContextAndGuardrails(`${r.title} ${r.reasons.join(" ")}`),
+        contextAndGuardrails: getCtx(`${r.title} ${r.reasons.join(" ")}`),
         recommendation: { recommendedActionId: "approve", rationale: "多仓收尾防漏点验已就绪，审阅三行简报后可放行签发。" },
         options: [
           { actionId: "approve", label: "批准上线交卷", variant: "primary", recommended: true, consequencePreview: "签署放行记录并将关联改动标记为已验收" },
@@ -675,9 +725,15 @@ export class SugentDecisionHub {
       });
     }
 
-    for (const sc of this.deps.stewardService.listSkillCandidates(3).candidates ?? []) {
+    if (!this.skillCandidatesCache || now - this.skillCandidatesCache.at >= 5_000) {
+      this.skillCandidatesCache = {
+        at: now,
+        candidates: this.deps.stewardService.listSkillCandidates(3).candidates ?? [],
+      };
+    }
+    for (const sc of this.skillCandidatesCache.candidates) {
       const id = `steward:skill:${sc.nodeId}`;
-      const linked = this.deps.dialogThreads.findThreadByDecision(bot.id, id);
+      const linked = linkedMap.get(id);
       out.push({
         id,
         source: "steward",
@@ -692,7 +748,7 @@ export class SugentDecisionHub {
           triggerSource: `技能沙盒观察（已复用 ${sc.reinforcements} 次）`,
           stepsTaken: [`工作流摘要：${clip(sc.summary, 140)}`, `已达 3 次稳定验证门限`],
         },
-        contextAndGuardrails: this.recallContextAndGuardrails(`${sc.name} ${sc.summary}`),
+        contextAndGuardrails: getCtx(`${sc.name} ${sc.summary}`),
         recommendation: { recommendedActionId: "approve", rationale: "该流程已跨会话稳定复用，转正后将在同类任务中自动激活。" },
         options: [
           { actionId: "approve", label: "批准转正技能", variant: "primary", recommended: true, consequencePreview: "生成 SKILL.md 挂载进工作区技能目录（Prompt Cache 受控）" },
@@ -705,7 +761,7 @@ export class SugentDecisionHub {
 
     for (const card of this.deps.stewardService.gardenerStore.getState().pendingDisambiguationCards ?? []) {
       const id = `steward:disambig:${card.cardId}`;
-      const linked = this.deps.dialogThreads.findThreadByDecision(bot.id, id);
+      const linked = linkedMap.get(id);
       out.push({
         id,
         source: "steward",
@@ -721,7 +777,7 @@ export class SugentDecisionHub {
           stepsTaken: [`记忆 A：${clip(card.nodeA.summary, 90)}`, `记忆 B：${clip(card.nodeB.summary, 90)}`],
           detailText: card.conflictReason,
         },
-        contextAndGuardrails: this.recallContextAndGuardrails(`${card.topicKey} ${card.nodeA.summary} ${card.nodeB.summary}`),
+        contextAndGuardrails: getCtx(`${card.topicKey} ${card.nodeA.summary} ${card.nodeB.summary}`),
         recommendation: { recommendedActionId: "keep_b", rationale: `「${clip(card.nodeB.summary, 32)}」时间较新，通常代表最新状态；可按实际情况二选一。` },
         options: [
           { actionId: "keep_a", label: "保留前者 A", consequencePreview: `保留「${clip(card.nodeA.name, 24)}」并将 B 标记为已更替` },
@@ -739,7 +795,7 @@ export class SugentDecisionHub {
       .slice(0, 5);
     for (const entry of sandboxMind) {
       const id = `steward:mind:${entry.id}`;
-      const linked = this.deps.dialogThreads.findThreadByDecision(bot.id, id);
+      const linked = linkedMap.get(id);
       out.push({
         id,
         source: "steward",
@@ -758,7 +814,7 @@ export class SugentDecisionHub {
           ],
           detailText: entry.hypothesis,
         },
-        contextAndGuardrails: this.recallContextAndGuardrails(`${entry.topicKey} ${entry.hypothesis}`),
+        contextAndGuardrails: getCtx(`${entry.topicKey} ${entry.hypothesis}`),
         recommendation: { recommendedActionId: "confirmed", rationale: `当前置信度 ${Math.round(entry.confidence * 100)}%，确认后将结晶为你的显式工作准则。` },
         options: [
           { actionId: "confirmed", label: "确认有效", variant: "primary", recommended: true, consequencePreview: "升格为 crystallized 准则并写入日常提醒上下文" },
@@ -773,7 +829,11 @@ export class SugentDecisionHub {
   }
 
   toAttentionItems(): AttentionItem[] {
-    return this.buildStewardDecisions().map((d) => {
+    const now = this.nowFn();
+    if (this.attentionCache && now - this.attentionCache.at < 2_000) {
+      return this.attentionCache.items;
+    }
+    const items: AttentionItem[] = this.buildStewardDecisions({ includeContext: false }).map((d) => {
       const kind: AttentionKind =
         d.category === "mind" || d.category === "skill"
           ? "suggest"
@@ -790,20 +850,17 @@ export class SugentDecisionHub {
         head: d.title,
         line: d.summary,
         since: d.createdAt,
-        severity: d.severity === "err" ? "err" : "warn",
+        severity: d.severity === "err" ? ("err" as const) : ("warn" as const),
         actions: ["approve", "deny", "answer", "act", "dismiss"],
         ...(d.linkedConversationId ? { conversationId: d.linkedConversationId } : {}),
         ...(d.whyAndOrigin.originChannel ? { channel: d.whyAndOrigin.originChannel } : {}),
       };
     });
+    this.attentionCache = { at: now, items };
+    return items;
   }
 
-  listDecisions(): { items: DecisionBriefItem[]; receipts: DecisionReceiptRecord[] } {
-    const ambItems = this.deps.attention
-      .list()
-      .filter((x) => !x.id.startsWith("steward:"))
-      .map((x) => this.enrichAmbItem(x));
-    const stewardItems = this.buildStewardDecisions();
+  private sortDecisionItems(items: DecisionBriefItem[]): DecisionBriefItem[] {
     const priority: Record<DecisionCategory, number> = {
       cooling: 0,
       concierge: 1,
@@ -822,10 +879,52 @@ export class SugentDecisionHub {
       skill: 6,
       mind: 7,
     };
-    const items = [...ambItems, ...stewardItems].sort(
-      (a, b) => priority[a.category] - priority[b.category] || a.createdAt - b.createdAt,
-    );
-    return { items, receipts: this.loadReceipts() };
+    return items.sort((a, b) => priority[a.category] - priority[b.category] || a.createdAt - b.createdAt);
+  }
+
+  private listDecisionsLight(): DecisionBriefItem[] {
+    const bot = this.primaryBot();
+    const linkedMap = this.deps.dialogThreads.mapActiveThreadsByDecision(bot.id);
+    const ambItems = this.deps.attention
+      .list()
+      .filter((x) => !x.id.startsWith("steward:"))
+      .map((x) => this.enrichAmbItem(x, { includeContext: false, linkedMap }));
+    const stewardItems = this.buildStewardDecisions({ includeContext: false });
+    return this.sortDecisionItems([...ambItems, ...stewardItems]);
+  }
+
+  getDecisionById(decisionId: string): DecisionBriefItem | undefined {
+    const cleanId = String(decisionId ?? "").trim();
+    if (!cleanId) return undefined;
+    const hit = this.listDecisionsLight().find((x) => x.id === cleanId);
+    if (!hit) return undefined;
+    const ctx = this.recallContextAndGuardrails(`${hit.title} ${hit.summary}`);
+    return {
+      ...hit,
+      contextAndGuardrails: {
+        relatedFacts: hit.contextAndGuardrails.relatedFacts.length ? hit.contextAndGuardrails.relatedFacts : ctx.relatedFacts,
+        guardrails: hit.contextAndGuardrails.guardrails.length ? hit.contextAndGuardrails.guardrails : ctx.guardrails,
+      },
+    };
+  }
+
+  resolveLinkedDecisionStatus(decisionId: string, fallbackTitle?: string): Record<string, unknown> {
+    const active = this.getDecisionById(decisionId);
+    if (active) return { status: "pending", item: active };
+    const receipt = this.loadReceipts().find((r) => r.decisionId === decisionId);
+    return receipt ? { status: "resolved", receipt } : { status: "resolved", title: fallbackTitle || decisionId };
+  }
+
+  listDecisions(): { items: DecisionBriefItem[]; receipts: DecisionReceiptRecord[] } {
+    const bot = this.primaryBot();
+    const linkedMap = this.deps.dialogThreads.mapActiveThreadsByDecision(bot.id);
+    const ledgerSnap = this.deps.stewardService.ledger.snapshotForCaller("owner_private");
+    const ambItems = this.deps.attention
+      .list()
+      .filter((x) => !x.id.startsWith("steward:"))
+      .map((x) => this.enrichAmbItem(x, { includeContext: true, ledgerSnap, linkedMap }));
+    const stewardItems = this.buildStewardDecisions({ includeContext: true, ledgerSnap });
+    return { items: this.sortDecisionItems([...ambItems, ...stewardItems]), receipts: this.loadReceipts() };
   }
 
   async act(
@@ -841,8 +940,7 @@ export class SugentDecisionHub {
     const cleanId = String(decisionId ?? "").trim();
     const actionId = String(input.actionId ?? "").trim();
     const by = String(input.by || "web").trim() || "web";
-    const { items } = this.listDecisions();
-    const item = items.find((x) => x.id === cleanId);
+    const item = this.getDecisionById(cleanId);
     if (!item) {
       return { ok: false, error: "DECISION_NOT_FOUND", ...this.listDecisions() };
     }
@@ -903,6 +1001,7 @@ export class SugentDecisionHub {
           /* Ignore if linked conversation missing */
         }
       }
+      this.invalidateCache();
       this.deps.attention.kick();
       this.deps.onChanged?.();
     }
@@ -1120,8 +1219,7 @@ export class SugentDecisionHub {
     created?: boolean;
   } {
     const cleanId = String(decisionId ?? "").trim();
-    const { items } = this.listDecisions();
-    const decision = items.find((x) => x.id === cleanId);
+    const decision = this.getDecisionById(cleanId);
     if (!decision) return { ok: false, error: "DECISION_NOT_FOUND" };
 
     const targetBot = decision.botId || botId || DEFAULT_BOT_ID;
@@ -1135,6 +1233,7 @@ export class SugentDecisionHub {
       linkedDecisionId: decision.id,
       linkedDecisionTitle: decision.title,
     });
+    this.invalidateCache();
     const briefing = [
       `我们来讨论待拍板事项：**${decision.title}**`,
       `- **前因**：${decision.whyAndOrigin.triggerSource}${decision.whyAndOrigin.stepsTaken.length ? `（${decision.whyAndOrigin.stepsTaken.join("；")}）` : ""}`,
@@ -1160,8 +1259,7 @@ export class SugentDecisionHub {
     const [botId, threadId] = parts;
     const meta = this.deps.dialogThreads.getMeta(botId, threadId);
     if (!meta?.linkedDecisionId) return "";
-    const { items, receipts } = this.listDecisions();
-    const active = items.find((x) => x.id === meta.linkedDecisionId);
+    const active = this.getDecisionById(meta.linkedDecisionId);
     if (active) {
       return [
         "【当前议题绑定的「Needs you」待决策事项】",
@@ -1175,7 +1273,7 @@ export class SugentDecisionHub {
         "- 当主理人在对话中明确拍板或确认修改稿件时，务必调用 `steward_fleet(action='decision_hub', subAction='act', decisionId='" + active.id + "', decisionAction='<actionId>', customText='<可选改稿或回答>')` 完成闭环核销，不要只口头答应。",
       ].join("\n");
     }
-    const done = receipts.find((r) => r.decisionId === meta.linkedDecisionId);
+    const done = this.loadReceipts().find((r) => r.decisionId === meta.linkedDecisionId);
     if (done) {
       return `【当前议题关联的决策事项已结项】${done.title} → 已执行「${done.actionLabel}」（${done.resultSummary}）。`;
     }

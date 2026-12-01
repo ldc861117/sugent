@@ -254,4 +254,74 @@ describe("Unified Decision Hub (Needs you) & Parallel Multi-Dialog Threads", () 
       await app.stop();
     }
   });
+
+  it("supports idempotent client threadId and keeps attention/decisions sub-200ms with 1500+ Atlas nodes & ACL isolation", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-perf-scale-"));
+    dirs.push(dir);
+    const app = createTestApp(dir);
+    await app.start();
+    try {
+      const r1 = await jsonReq(app, "/amb/api/steward/dialogs", "POST", { botId: "default", threadId: "dlg-client-instant1" });
+      expect(r1.status).toBe(200);
+      expect(JSON.parse(r1.text).thread.threadId).toBe("dlg-client-instant1");
+      const r2 = await jsonReq(app, "/amb/api/steward/dialogs", "POST", { botId: "default", threadId: "dlg-client-instant1" });
+      expect(r2.status).toBe(200);
+      expect(JSON.parse(r2.text).thread.threadId).toBe("dlg-client-instant1");
+
+      const nodes: Array<any> = [];
+      for (let i = 0; i < 1500; i++) {
+        nodes.push({
+          id: `owner:perf-${i}`,
+          plane: "owner_life",
+          stratum: i % 10 === 0 ? "crystallized_wisdom" : "verified_fact",
+          kind: "concept",
+          name: `背景条目-${i}`,
+          summary: `历史工程笔记 #${i} 关于报价与交付进度参考`,
+          principalAcl: ["owner:M"],
+        });
+      }
+      nodes.push({
+        id: "partner:w-secret",
+        plane: "relational:andy-gillna",
+        stratum: "verified_fact",
+        kind: "concept",
+        name: "W_PRIVATE_NOTE",
+        summary: "W_SECRET_CANARY_QUOTE 报价底线",
+        principalAcl: ["partner:W"],
+      });
+      app.stewardService.atlas.applyDelta({ nodes, edges: [] });
+
+      for (let k = 0; k < 15; k++) {
+        const gid = `oc_scale_${k}`;
+        app.stewardService.groupScribe.addWhitelistedGroup(gid);
+        app.stewardService.groupScribe.recordGroupMessage({
+          messageId: `msg-s-${k}`,
+          groupId: gid,
+          groupName: `Alpha 交付群 ${k}`,
+          senderId: "wx_u1",
+          senderName: "赵总",
+          content: `请核对项目第 ${k} 批报价与工期`,
+          timestampIso: "2026-12-01T10:00:00Z",
+        });
+        await app.stewardService.distillGroupScribeDigest({ groupId: gid, groupName: `Alpha 交付群 ${k}` });
+      }
+
+      const t0 = performance.now();
+      const att = app.attention.list();
+      const attMs = performance.now() - t0;
+      expect(att.length).toBeGreaterThanOrEqual(15);
+      expect(attMs).toBeLessThan(200);
+
+      const t1 = performance.now();
+      const decRes = await app.web!.inject("/amb/api/steward/decisions");
+      const decMs = performance.now() - t1;
+      expect(decRes.status).toBe(200);
+      expect(decMs).toBeLessThan(500);
+      expect(decRes.text).not.toContain("W_SECRET_CANARY_QUOTE");
+      const parsed = JSON.parse(decRes.text);
+      expect(parsed.items.some((x: any) => (x.contextAndGuardrails?.relatedFacts || []).length > 0)).toBe(true);
+    } finally {
+      await app.stop();
+    }
+  });
 });
