@@ -779,7 +779,7 @@ export class AgentManager {
     if (/^(task|rule)-/.test(String(b?.sessionId ?? ""))) return { error: "生成图片和视频暂时只能在聊天里用，后台任务里不行；需要的话在结果里告诉用户。" };
     if (!this.hosts.has(botId) || !this.activeConvs.get(botId)?.size) return { error: "unknown bot" };
     const media = this.o.media;
-    if (!media) return { error: "生成图片和视频需要连接 Modelflare" };
+    if (!media) return { error: "生成图片和视频需要连接 Modelflare 或配置 custom-openai 生图模型" };
     const op = String(b?.op ?? "");
     const args = (b?.args ?? {}) as Record<string, unknown>;
     try {

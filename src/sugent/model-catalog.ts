@@ -14,6 +14,7 @@ export interface CatalogModelInfo {
   vision?: boolean;
   tools?: boolean;
   reasoning?: boolean;
+  imageGen?: boolean;
   endpoints?: string[];
   rates?: CatalogModelRates;
 }
@@ -23,6 +24,7 @@ export interface ModelOverridePatch {
   vision?: boolean;
   tools?: boolean;
   reasoning?: boolean;
+  imageGen?: boolean;
   endpoints?: string[];
   rates?: Partial<CatalogModelRates>;
 }
@@ -583,6 +585,9 @@ function applyOverridePatch(base: CatalogModelInfo, patch: ModelOverridePatch): 
   if (typeof patch.reasoning === "boolean") {
     next.reasoning = patch.reasoning;
   }
+  if (typeof patch.imageGen === "boolean") {
+    next.imageGen = patch.imageGen;
+  }
   if (Array.isArray(patch.endpoints) && patch.endpoints.length > 0) {
     next.endpoints = [...patch.endpoints];
   }
@@ -836,10 +841,14 @@ export function classifyModelProfile(
     : resolveBuiltinModelInfo(modelId);
   const m = meta.normalized;
   const modalities: ModelModality[] = [];
-  if (/(embedding|embed|rerank)/.test(m)) {
+  if (info.imageGen === true) {
+    modalities.push("image_gen");
+  } else if (/(embedding|embed|rerank)/.test(m)) {
     modalities.push("embedding");
   } else if (
-    /(dall-e|imagen|gemini-image|image-gen|gpt-image|-image-preview|-image$)/.test(m)
+    /(dall-e|imagen|(^|[\/_-])flux(?:[-_.\d]|$)|gemini[-_.].*image|gemini-image|image-gen|gpt-image|-image-preview|-image$)/.test(
+      m,
+    )
   ) {
     modalities.push("image_gen");
   } else if (/(tts|whisper|lyria|gemini-music|audio)/.test(m)) {

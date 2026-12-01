@@ -43,7 +43,7 @@ export function apply(ctx) {
 
   ctx.tools.register(defineTool({
     name: 'media_models',
-    description: 'List the image and video models this bot may use on Modelflare, with the default model, parameter ranges (sizes, ratios, resolutions, seconds, reference media) and reference prices. Free; call it before choosing a model.',
+    description: 'List the image and video models this bot may use on Modelflare or configured custom-openai providers, with the default model, parameter ranges (sizes, ratios, resolutions, seconds, reference media) and reference prices. Free; call it before choosing a model.',
     parameters: {
       kind: { type: 'string', enum: ['image', 'video'], description: 'Only this kind. Omit for both.' },
     },
@@ -53,9 +53,9 @@ export function apply(ctx) {
 
   ctx.tools.register(defineTool({
     name: 'media_docs',
-    description: "Read the live documentation page of one image or video model from docs.modelflare.dev: endpoint, exact request body, parameter table, reference-media fields and limits. Every model has its own format; read it before passing a body to generate_image or generate_video.",
+    description: "Read the documentation page of one image or video model (local usage docs for custom-openai image models, or live docs from docs.modelflare.dev for Modelflare models): endpoint, exact request body, parameter table, reference-media fields and limits. Every model has its own format; read it before passing a body to generate_image or generate_video.",
     parameters: {
-      model: { type: 'string', required: true, description: 'Exact model id, e.g. kling-3.0-turbo.' },
+      model: { type: 'string', required: true, description: 'Exact model id, e.g. gemini-3.1-flash-image or kling-3.0-turbo.' },
     },
     output: TEXT_OUT,
     execute: (args, exec) => run('docs', args, exec),
@@ -63,7 +63,7 @@ export function apply(ctx) {
 
   ctx.tools.register(defineTool({
     name: 'generate_image',
-    description: 'Generate or edit an image with an image model on Modelflare. It generates right away; only a high estimated cost (or a bot set to always ask) makes the app ask the user to confirm the model first, who may pick another one or cancel. The image is saved in the workspace under media/; deliver it with the present tool when the user should receive it. Write the prompt in detail (subject, style, composition, text in the image).',
+    description: 'Generate or edit an image with a configured image model (Modelflare or custom-openai). It generates right away; only a high estimated cost (or a bot set to always ask) makes the app ask the user to confirm the model first, who may pick another one or cancel. The image is saved in the workspace under media/; deliver it with the present tool when the user should receive it. Write the prompt in detail (subject, style, composition, text in the image).',
     parameters: {
       prompt: { type: 'string', required: true, description: 'What the image should show, in detail. Shown to the user when asked; keep it in sync with the prompt inside body.' },
       model: { type: 'string', description: 'Image model id. Omit to use the default model.' },

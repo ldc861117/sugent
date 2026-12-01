@@ -104,6 +104,16 @@ export interface MagpieApiBases {
   anthropic: string;
 }
 
+export type CustomOpenAIImageProtocol =
+  | "auto"
+  | "chat_completions"
+  | "images_api";
+
+export interface ProviderModelCapability {
+  image?: boolean;
+  imageProtocol?: CustomOpenAIImageProtocol;
+}
+
 export interface ProviderRecord {
   id: string;
   name: string;
@@ -113,6 +123,9 @@ export interface ProviderRecord {
   enabled: boolean;
   models?: string[];
   defaultModel?: string;
+  imageModels?: string[];
+  imageProtocol?: CustomOpenAIImageProtocol;
+  modelCapabilities?: Record<string, ProviderModelCapability>;
   createdAt: number;
   updatedAt: number;
 }
@@ -126,6 +139,9 @@ export interface UpsertProviderInput {
   enabled?: boolean;
   models?: string[];
   defaultModel?: string;
+  imageModels?: string[];
+  imageProtocol?: CustomOpenAIImageProtocol;
+  modelCapabilities?: Record<string, ProviderModelCapability>;
   setDefault?: boolean;
 }
 
@@ -141,6 +157,9 @@ export interface PublicProviderItem {
   isDefault: boolean;
   models?: string[];
   defaultModel?: string;
+  imageModels?: string[];
+  imageProtocol?: CustomOpenAIImageProtocol;
+  modelCapabilities?: Record<string, ProviderModelCapability>;
   createdAt: number;
   updatedAt: number;
 }
@@ -338,6 +357,51 @@ function writeAtomicJson600(targetPath: string, data: unknown): void {
   }
 }
 
+export function normalizeCustomOpenAIImageProtocol(
+  value: unknown,
+): CustomOpenAIImageProtocol | undefined {
+  if (
+    value === "auto" ||
+    value === "chat_completions" ||
+    value === "images_api"
+  ) {
+    return value;
+  }
+  return undefined;
+}
+
+function normalizeModelCapabilities(
+  raw: unknown,
+): Record<string, ProviderModelCapability> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const out: Record<string, ProviderModelCapability> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const modelId = k.trim();
+    if (!modelId || !v || typeof v !== "object" || Array.isArray(v)) continue;
+    const item = v as Record<string, unknown>;
+    const cap: ProviderModelCapability = {};
+    if (typeof item.image === "boolean") cap.image = item.image;
+    const proto = normalizeCustomOpenAIImageProtocol(item.imageProtocol);
+    if (proto) cap.imageProtocol = proto;
+    if (cap.image !== undefined || cap.imageProtocol !== undefined) {
+      out[modelId] = cap;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function cloneModelCapabilities(
+  caps: Record<string, ProviderModelCapability>,
+): Record<string, ProviderModelCapability> {
+  const out: Record<string, ProviderModelCapability> = {};
+  for (const [k, v] of Object.entries(caps)) {
+    out[k] = { ...v };
+  }
+  return out;
+}
+
 function cloneProvider(record: ProviderRecord): ProviderRecord {
   const copy: ProviderRecord = {
     id: record.id,
@@ -354,6 +418,15 @@ function cloneProvider(record: ProviderRecord): ProviderRecord {
   }
   if (record.defaultModel !== undefined) {
     copy.defaultModel = record.defaultModel;
+  }
+  if (record.imageModels !== undefined) {
+    copy.imageModels = [...record.imageModels];
+  }
+  if (record.imageProtocol !== undefined) {
+    copy.imageProtocol = record.imageProtocol;
+  }
+  if (record.modelCapabilities !== undefined) {
+    copy.modelCapabilities = cloneModelCapabilities(record.modelCapabilities);
   }
   return copy;
 }
@@ -496,6 +569,32 @@ export class ProviderRegistry {
       record.defaultModel = defaultModel;
     }
 
+    const imageModels =
+      input.imageModels !== undefined ? input.imageModels : existing?.imageModels;
+    if (imageModels !== undefined) {
+      record.imageModels = Array.from(
+        new Set(imageModels.map((m) => m.trim()).filter(Boolean)),
+      );
+    }
+
+    const imageProtocol =
+      input.imageProtocol !== undefined
+        ? normalizeCustomOpenAIImageProtocol(input.imageProtocol)
+        : existing?.imageProtocol;
+    if (imageProtocol) {
+      record.imageProtocol = imageProtocol;
+    }
+
+    const modelCapabilities =
+      input.modelCapabilities !== undefined
+        ? normalizeModelCapabilities(input.modelCapabilities)
+        : existing?.modelCapabilities
+          ? cloneModelCapabilities(existing.modelCapabilities)
+          : undefined;
+    if (modelCapabilities) {
+      record.modelCapabilities = modelCapabilities;
+    }
+
     this.providers.set(id, record);
 
     if (
@@ -602,6 +701,15 @@ export class ProviderRegistry {
       }
       if (record.defaultModel !== undefined) {
         item.defaultModel = record.defaultModel;
+      }
+      if (record.imageModels !== undefined) {
+        item.imageModels = [...record.imageModels];
+      }
+      if (record.imageProtocol !== undefined) {
+        item.imageProtocol = record.imageProtocol;
+      }
+      if (record.modelCapabilities !== undefined) {
+        item.modelCapabilities = cloneModelCapabilities(record.modelCapabilities);
       }
       items.push(item);
     }
@@ -715,6 +823,28 @@ export class ProviderRegistry {
           }
           if (typeof entry.defaultModel === "string" && entry.defaultModel.trim()) {
             record.defaultModel = entry.defaultModel.trim();
+          }
+          if (Array.isArray(entry.imageModels)) {
+            record.imageModels = Array.from(
+              new Set(
+                entry.imageModels
+                  .filter((m): m is string => typeof m === "string")
+                  .map((m) => m.trim())
+                  .filter(Boolean),
+              ),
+            );
+          }
+          const parsedImageProtocol = normalizeCustomOpenAIImageProtocol(
+            entry.imageProtocol,
+          );
+          if (parsedImageProtocol) {
+            record.imageProtocol = parsedImageProtocol;
+          }
+          const parsedCapabilities = normalizeModelCapabilities(
+            entry.modelCapabilities,
+          );
+          if (parsedCapabilities) {
+            record.modelCapabilities = parsedCapabilities;
           }
           this.providers.set(cleanId, record);
         }

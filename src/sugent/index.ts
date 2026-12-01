@@ -93,6 +93,7 @@ export * from "./environment-source-manifest.js";
 export * from "./parallel-goal-reconciler.js";
 export * from "./p10-framework-eval.js";
 export * from "./owner-timezone.js";
+export * from "./custom-openai-media.js";
 export { canonicalJsonStringify, type ExecutionCompartment } from "./scoped-capability-ifc.js";
 export type { SourceAdapter } from "./sources.js";
 export type { SourceAdapter as EnvironmentSourceAdapter } from "./environment-source-manifest.js";
