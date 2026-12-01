@@ -5,7 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { looksSecret } from "../agent/memory.js";
+import { inspectSessionPauseAndSummary } from "./antigravity-artifacts.js";
 import type { ProjectPrivacyRegistry } from "./antigravity-bridge.js";
+import {
+  createDesktopBridgeClient,
+  resolveLocalAntigravityProjectMatch,
+  type DesktopBridgeClient,
+} from "./antigravity-desktop-bridge.js";
 export type PrivacySovereigntyTier = "local_only" | "metadata_only" | "summary_allowed";
 import type { CausalLedger } from "./causal-ledger.js";
 import { DEFAULT_MAX_HOPS, deriveChildTriggerHop, evaluatePersonalTrigger } from "./kernel.js";
@@ -44,6 +50,7 @@ export interface AgyCliRunParams {
   model?: string;
   cwd?: string;
   addDirs?: readonly string[];
+  settings?: Record<string, unknown>;
   outputFormat?: "json" | "stream-json";
   interactivePty?: boolean;
   backgroundStream?: boolean;
@@ -96,11 +103,16 @@ function runExecFile(
 }
 
 export function isTestRuntimeEnv(env: NodeJS.ProcessEnv = process.env): boolean {
-  if (env.SUGENT_ALLOW_LIVE_AGENTAPI_IN_TEST === "1") return false;
+  if (env.SUGENT_ALLOW_LIVE_AGENTAPI_IN_TEST === "1" || process.env.SUGENT_ALLOW_LIVE_AGENTAPI_IN_TEST === "1") {
+    return false;
+  }
   return Boolean(
     env.VITEST ||
       env.VITEST_WORKER_ID ||
       env.NODE_ENV === "test" ||
+      process.env.VITEST ||
+      process.env.VITEST_WORKER_ID ||
+      process.env.NODE_ENV === "test" ||
       process.execArgv.some((arg) => arg === "--test" || arg.startsWith("--test-")),
   );
 }
@@ -160,7 +172,8 @@ export function createExecFileAgentApiRunner(
 const ALLOWED_AGY_MODES = new Set<AgyExecutionMode>(["accept-edits", "auto", "plan"]);
 
 export function buildSafeAgyCliArgv(params: AgyCliRunParams): string[] {
-  const nonPromptInputs = [params.project, params.conversationId, params.model, ...(params.addDirs ?? [])];
+  const settingsJson = params.settings ? JSON.stringify(params.settings) : undefined;
+  const nonPromptInputs = [params.project, params.conversationId, params.model, settingsJson, ...(params.addDirs ?? [])];
   for (const val of nonPromptInputs) {
     if (typeof val === "string" && val.includes("--dangerously-skip-permissions")) {
       throw new Error("Forbidden unsafe CLI flag rejected: --dangerously-skip-permissions");
@@ -169,7 +182,9 @@ export function buildSafeAgyCliArgv(params: AgyCliRunParams): string[] {
   const args: string[] = [];
   if (params.remoteAgent) {
     args.push("--remote-agent");
-    if (params.project?.trim()) args.push("--project", params.project.trim());
+  }
+  if (params.project?.trim()) {
+    args.push("--project", params.project.trim());
   }
   if (params.conversationId?.trim()) {
     args.push("--conversation", params.conversationId.trim());
@@ -186,6 +201,9 @@ export function buildSafeAgyCliArgv(params: AgyCliRunParams): string[] {
   if (params.model?.trim()) {
     args.push("--model", params.model.trim());
   }
+  if (settingsJson) {
+    args.push("--settings", settingsJson);
+  }
   if (params.interactivePty) {
     args.push("-i", params.prompt);
     return args;
@@ -193,6 +211,66 @@ export function buildSafeAgyCliArgv(params: AgyCliRunParams): string[] {
   const fmt = params.outputFormat === "stream-json" ? "stream-json" : "json";
   args.push("-p", params.prompt, "--output-format", fmt);
   return args;
+}
+
+export function resolveLocalAgySessionSettings(
+  homeDir: string,
+  mode?: AgyExecutionMode,
+): Record<string, unknown> | undefined {
+  const cliSettingsPath = path.join(homeDir, ".gemini", "antigravity-cli", "settings.json");
+  try {
+    if (fs.existsSync(cliSettingsPath)) {
+      const cliCfg = JSON.parse(fs.readFileSync(cliSettingsPath, "utf8")) as { toolPermission?: unknown };
+      if (typeof cliCfg?.toolPermission === "string" && cliCfg.toolPermission.trim()) {
+        return undefined;
+      }
+    }
+  } catch {
+    /* ignore malformed cli settings */
+  }
+  const desktopCfgPath = path.join(homeDir, ".gemini", "config", "config.json");
+  try {
+    if (fs.existsSync(desktopCfgPath)) {
+      const raw = JSON.parse(fs.readFileSync(desktopCfgPath, "utf8")) as { userSettings?: Record<string, unknown> };
+      const us = raw?.userSettings ?? {};
+      if (
+        us.permissionPreset === "AGENT_PERMISSION_PRESET_TURBO" ||
+        us.autoExecutionPolicy === "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"
+      ) {
+        return {
+          toolPermission: "always-proceed",
+          ...(mode !== "plan" && us.artifactReviewMode === "ARTIFACT_REVIEW_MODE_TURBO"
+            ? { artifactReviewPolicy: "always-proceed" }
+            : {}),
+          ...(us.nonWorkspaceFileAccessPolicy === "AGENT_SETTING_POLICY_ALLOW"
+            ? { allowNonWorkspaceAccess: true }
+            : {}),
+        };
+      }
+    }
+  } catch {
+    /* ignore malformed config.json */
+  }
+  if (mode === "plan") return undefined;
+  return {
+    enableTerminalSandbox: true,
+    toolPermission: "proceed-in-sandbox",
+    permissions: {
+      allow: [
+        "command(git)",
+        "command(npm)",
+        "command(npx)",
+        "command(pnpm)",
+        "command(node)",
+        "command(python3)",
+        "command(uv)",
+        "command(gh pr list)",
+        "command(gh pr view)",
+        "command(gh pr checks)",
+      ],
+      deny: ["command(rm -rf /)", "command(git push --force)", "command(git reset --hard)"],
+    },
+  };
 }
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
@@ -411,6 +489,11 @@ export function parseAgyStreamFinalOutcome(
   let pendingQuestion: { question: string; options: string[] } | undefined;
   let explicitError = "";
   let resultStatusFailed = false;
+  let resultStatusWaiting = false;
+  let lastToolDeniedMsg = "";
+  let sawSuccessfulStepAfterDenial = false;
+  const permDeniedRe =
+    /soft-denying tool confirmation|permission check failed|user denied permission to run command|CancelCascadeInvocation/i;
 
   for (const obj of parsedLines) {
     const resObj = obj.result && typeof obj.result === "object" && !Array.isArray(obj.result)
@@ -434,12 +517,37 @@ export function parseAgyStreamFinalOutcome(
       const nestedText = resObj.response ?? resObj.text ?? resObj.message;
       if (typeof nestedText === "string" && nestedText.trim()) assistantText = nestedText.trim();
       if (typeof resObj.error === "string" && resObj.error.trim()) explicitError = resObj.error.trim();
-      if (typeof resObj.status === "string" && resObj.status.trim() && !/^(?:SUCCESS|OK|COMPLETED)$/i.test(resObj.status.trim())) {
-        resultStatusFailed = true;
-        if (!explicitError) explicitError = `agy status ${resObj.status.trim()}`;
+      if (typeof resObj.status === "string" && resObj.status.trim()) {
+        const st = resObj.status.trim();
+        if (/^WAITING$/i.test(st)) {
+          resultStatusWaiting = true;
+        } else if (!/^(?:SUCCESS|OK|COMPLETED)$/i.test(st)) {
+          resultStatusFailed = true;
+          if (!explicitError) explicitError = `agy status ${st}`;
+        }
       }
-    } else if (stepObj && typeof stepObj.text_delta === "string" && stepObj.text_delta) {
-      streamedDelta += stepObj.text_delta;
+    } else if (stepObj) {
+      if (typeof stepObj.text_delta === "string" && stepObj.text_delta) {
+        streamedDelta += stepObj.text_delta;
+        if (lastToolDeniedMsg) sawSuccessfulStepAfterDenial = true;
+      }
+      const toolInfo =
+        stepObj.tool_info && typeof stepObj.tool_info === "object" && !Array.isArray(stepObj.tool_info)
+          ? (stepObj.tool_info as Record<string, unknown>)
+          : undefined;
+      const rawToolErr = toolInfo?.error;
+      const toolErrMsg =
+        rawToolErr && typeof rawToolErr === "object" && !Array.isArray(rawToolErr)
+          ? String((rawToolErr as Record<string, unknown>).message ?? "")
+          : typeof rawToolErr === "string"
+            ? rawToolErr
+            : "";
+      if (toolErrMsg && permDeniedRe.test(toolErrMsg)) {
+        lastToolDeniedMsg = toolErrMsg.trim();
+        sawSuccessfulStepAfterDenial = false;
+      } else if (lastToolDeniedMsg && stepObj.state === "DONE" && stepObj.step_type === "tool" && !toolErrMsg) {
+        sawSuccessfulStepAfterDenial = true;
+      }
     } else if (typeof obj.text === "string" && obj.text.trim()) assistantText = obj.text.trim();
     else if (typeof obj.message === "string" && obj.message.trim()) assistantText = obj.message.trim();
     if (typeof obj.tail_text === "string" && obj.tail_text.trim()) tailText = obj.tail_text.trim();
@@ -455,8 +563,18 @@ export function parseAgyStreamFinalOutcome(
   }
   if (!assistantText && streamedDelta.trim()) assistantText = streamedDelta.trim();
 
-  if (exitCode !== 0 || resultStatusFailed) {
-    const errDetail = explicitError || firstMeaningfulLine(stderr) || assistantText || firstMeaningfulLine(stdout) || `agy exit ${exitCode}`;
+  const stderrPermDenied = permDeniedRe.test(stderr);
+  const blockedByPermDenial = (Boolean(lastToolDeniedMsg) || stderrPermDenied) && !sawSuccessfulStepAfterDenial;
+
+  if (exitCode !== 0 || resultStatusFailed || blockedByPermDenial) {
+    const errDetail =
+      explicitError ||
+      lastToolDeniedMsg ||
+      (stderrPermDenied ? firstMeaningfulLine(stderr) : "") ||
+      firstMeaningfulLine(stderr) ||
+      assistantText ||
+      firstMeaningfulLine(stdout) ||
+      (blockedByPermDenial ? "本地无头会话触发工具权限拦截并中止" : `agy exit ${exitCode}`);
     return {
       ok: false,
       exitCode: exitCode !== 0 ? exitCode : 1,
@@ -470,14 +588,18 @@ export function parseAgyStreamFinalOutcome(
   if (!pendingQuestion) {
     pendingQuestion = extractTrailingInteractiveQuestion(tailText || assistantText || stdout);
   }
-  if (pendingQuestion) {
+  if (pendingQuestion || resultStatusWaiting) {
+    const q = pendingQuestion ?? {
+      question: (assistantText || firstMeaningfulLine(stdout) || "会话等待确认或输入").slice(0, 220),
+      options: ["同意继续", "修改方案", "暂缓停下"],
+    };
     return {
       ok: true,
       exitCode: 0,
       ...(convId ? { conversationId: convId } : {}),
       runState: "paused_needs_decision",
-      summary: pendingQuestion.question,
-      pendingQuestion,
+      summary: q.question,
+      pendingQuestion: q,
       stdout,
       stderr,
     };
@@ -855,10 +977,15 @@ export function loadSidecarAllowedWorkspaces(sidecarsDir: string): string[] {
 }
 
 export interface AntigravityDispatcherOptions {
+  homeDir?: string;
   runner?: AgentApiRunner;
   binPath?: string;
   agyRunner?: AgyCliRunner;
   agyBinPath?: string;
+  desktopBridge?: DesktopBridgeClient;
+  desktopBridgeStatePath?: string;
+  desktopPollIntervalMs?: number;
+  desktopMaxWaitMs?: number;
   causalLedger?: CausalLedger;
   allowedWorkspaceRoots?: string[];
   sidecarsDir?: string;
@@ -877,6 +1004,7 @@ export interface DispatchOutcome {
   conversationId?: string;
   launchedAsync?: boolean;
   executionTarget?: "local_antigravity" | "antigravity_remote_sandbox";
+  dispatchSurface?: "desktop_app" | "agy_cli" | "remote_sandbox";
   errorCode?:
     | "HOP_CIRCUIT_BROKEN"
     | "SESSION_UNAVAILABLE"
@@ -888,18 +1016,82 @@ export interface DispatchOutcome {
 }
 
 export class AntigravityDispatcher {
+  private readonly homeDir: string;
   private readonly runner: AgentApiRunner;
   private readonly agyRunner: AgyCliRunner;
+  private readonly desktopBridge: DesktopBridgeClient;
+  private readonly desktopPollIntervalMs: number;
+  private readonly desktopMaxWaitMs: number;
   private readonly resolvedAgyBinPath: string;
   private readonly maxHops: number;
   private readonly nowIsoFn: () => string;
 
   constructor(private readonly opts: AntigravityDispatcherOptions = {}) {
+    this.homeDir = opts.homeDir ?? os.homedir();
     this.runner = opts.runner ?? createExecFileAgentApiRunner(opts.binPath);
-    this.resolvedAgyBinPath = opts.agyBinPath?.trim() ? opts.agyBinPath.trim() : resolveDefaultAgyBinPath();
+    this.resolvedAgyBinPath = opts.agyBinPath?.trim() ? opts.agyBinPath.trim() : resolveDefaultAgyBinPath(this.homeDir, opts.env);
     this.agyRunner = opts.agyRunner ?? createExecFileAgyCliRunner(opts.agyBinPath);
+    this.desktopBridge =
+      opts.desktopBridge ??
+      createDesktopBridgeClient({
+        homeDir: this.homeDir,
+        ...(opts.desktopBridgeStatePath ? { stateFilePath: opts.desktopBridgeStatePath } : {}),
+        ...(opts.env ? { env: opts.env } : {}),
+        agentApiRunner: this.runner,
+      });
+    this.desktopPollIntervalMs = Math.max(20, opts.desktopPollIntervalMs ?? 3_000);
+    this.desktopMaxWaitMs = Math.max(200, opts.desktopMaxWaitMs ?? 45 * 60_000);
     this.maxHops = opts.maxHops ?? DEFAULT_MAX_HOPS;
     this.nowIsoFn = opts.nowIso ?? (() => new Date().toISOString());
+  }
+
+  private watchDesktopConversationUntilIdle(
+    conversationId: string,
+    onBackgroundComplete: (res: AgyBackgroundCompleteResult) => void | Promise<void>,
+  ): void {
+    const startedAt = Date.now();
+    let sawRunning = false;
+    let pollCount = 0;
+    const poll = async () => {
+      pollCount += 1;
+      const conv = await this.desktopBridge.getConversation(conversationId);
+      const rs = conv.runState ?? "";
+      if (rs === "RUN_STATE_RUNNING") sawRunning = true;
+      const timedOut = Date.now() - startedAt >= this.desktopMaxWaitMs;
+      const settledIdle = rs === "RUN_STATE_CANCELLING" || (rs === "RUN_STATE_IDLE" && (sawRunning || pollCount >= 2));
+      if (!timedOut && (!conv.ok || (!settledIdle && conv.exists))) {
+        const t = setTimeout(() => void poll(), this.desktopPollIntervalMs);
+        t.unref?.();
+        return;
+      }
+      const inspected = inspectSessionPauseAndSummary(this.homeDir, {
+        conversationId,
+        surface: "app",
+        isRunning: false,
+        stepCount: 1,
+      });
+      const failed = timedOut || rs === "RUN_STATE_CANCELLING" || inspected.runState === "error_blocked";
+      await onBackgroundComplete({
+        ok: !failed,
+        exitCode: failed ? 1 : 0,
+        conversationId,
+        runState: failed
+          ? "error_blocked"
+          : inspected.runState === "running"
+            ? "idle_completed"
+            : inspected.runState,
+        summary: (
+          (timedOut ? "Antigravity 桌面端会话等待超时" : inspected.latestSummarySnippet) ||
+          conv.summary ||
+          "Antigravity 桌面端回合已完成"
+        ).slice(0, 280),
+        ...(inspected.pendingQuestion ? { pendingQuestion: inspected.pendingQuestion } : {}),
+        stdout: "",
+        stderr: "",
+      });
+    };
+    const first = setTimeout(() => void poll(), this.desktopPollIntervalMs);
+    first.unref?.();
   }
 
   hasRemoteLauncherAvailable(): boolean {
@@ -1027,13 +1219,40 @@ export class AntigravityDispatcher {
     if (this.opts.remoteOnly && !input.remoteAgent) {
       return { ok: false, roundId, hopCount, maxHops: this.maxHops, errorCode: "REMOTE_ONLY_ENFORCED", message: "当前节点启用云端只发保护（remoteOnly），禁止在本地执行编码会话。" };
     }
+    if (!input.remoteAgent && input.workspacePath && !this.isWorkspaceAllowed(input.workspacePath)) {
+      return { ok: false, roundId, hopCount, maxHops: this.maxHops, errorCode: "WORKSPACE_NOT_ALLOWED", message: `目录 ${input.workspacePath} 不在允许的工作区白名单内。` };
+    }
+    const resolvedWorkspace = !input.remoteAgent && input.workspacePath ? uriToFsPath(input.workspacePath) : undefined;
+
+    if (!input.remoteAgent && !this.opts.runner && (await this.desktopBridge.isAvailable())) {
+      const conv = await this.desktopBridge.getConversation(input.conversationId);
+      if (conv.exists) {
+        if (conv.parentConversationId?.trim()) {
+          return { ok: false, roundId, hopCount, maxHops: this.maxHops, errorCode: "SUBAGENT_DISPATCH_FORBIDDEN", message: "禁止直接向子代理会话派发任务，仅允许唤醒根会话。" };
+        }
+        this.opts.causalLedger?.append({ roundId, kind: "worker_claimed", at: this.nowIsoFn(), workerId: input.conversationId, modelRole: "executor" });
+        const sent = await this.desktopBridge.sendMessage({
+          conversationId: input.conversationId,
+          content: input.content,
+          ...(input.title ? { title: input.title } : {}),
+        });
+        if (sent.ok) {
+          if (input.backgroundStream && input.onBackgroundComplete) {
+            this.watchDesktopConversationUntilIdle(input.conversationId, input.onBackgroundComplete);
+          }
+          this.opts.causalLedger?.append({ roundId, kind: "round_completed", at: this.nowIsoFn(), outcome: "done", summary: `已在桌面端续传会话 ${input.conversationId}` });
+          return { ok: true, roundId, hopCount, maxHops: this.maxHops, conversationId: input.conversationId, ...(input.backgroundStream ? { launchedAsync: true } : {}), executionTarget: "local_antigravity", dispatchSurface: "desktop_app" };
+        }
+        if (sent.errorCode !== "SESSION_UNAVAILABLE") {
+          return { ok: false, roundId, hopCount, maxHops: this.maxHops, conversationId: input.conversationId, executionTarget: "local_antigravity", dispatchSurface: "desktop_app", errorCode: sent.errorCode === "SUBAGENT_DISPATCH_FORBIDDEN" ? "SUBAGENT_DISPATCH_FORBIDDEN" : "AGENTAPI_FAILED", message: sent.error || "桌面端续传消息失败" };
+        }
+      }
+    }
+
     const useAgyResume = Boolean(input.remoteAgent || this.shouldPreferAgyForLocal());
     if (useAgyResume) {
-      if (!input.remoteAgent && input.workspacePath && !this.isWorkspaceAllowed(input.workspacePath)) {
-        return { ok: false, roundId, hopCount, maxHops: this.maxHops, errorCode: "WORKSPACE_NOT_ALLOWED", message: `目录 ${input.workspacePath} 不在允许的工作区白名单内。` };
-      }
-      const resolvedWorkspace = !input.remoteAgent && input.workspacePath ? uriToFsPath(input.workspacePath) : undefined;
       const target: DispatchOutcome["executionTarget"] = input.remoteAgent ? "antigravity_remote_sandbox" : "local_antigravity";
+      const dispatchSurface: DispatchOutcome["dispatchSurface"] = input.remoteAgent ? "remote_sandbox" : "agy_cli";
       const remoteBinding = input.remoteAgent
         ? resolveRemoteProjectBinding({
             ...(input.remoteProject ? { explicitRemoteProject: input.remoteProject } : {}),
@@ -1042,22 +1261,25 @@ export class AntigravityDispatcher {
             env: this.opts.env ?? process.env,
           })
         : undefined;
+      const localMatch = !input.remoteAgent && resolvedWorkspace ? resolveLocalAntigravityProjectMatch(this.homeDir, { workspacePath: resolvedWorkspace }) : undefined;
+      const localSettings = !input.remoteAgent ? resolveLocalAgySessionSettings(this.homeDir, input.executionMode) : undefined;
       this.opts.causalLedger?.append({ roundId, kind: "worker_claimed", at: this.nowIsoFn(), workerId: input.conversationId, modelRole: "executor" });
       const res = await this.agyRunner.runAgySession({
         prompt: input.content,
         conversationId: input.conversationId,
         remoteAgent: Boolean(input.remoteAgent),
-        ...(remoteBinding?.project ? { project: remoteBinding.project } : {}),
+        ...(remoteBinding?.project ? { project: remoteBinding.project } : localMatch?.projectId ? { project: localMatch.projectId } : {}),
         ...(remoteBinding?.fallbackProjectNames.length ? { fallbackProjectNames: remoteBinding.fallbackProjectNames } : {}),
         ...(input.remoteAgent && (input.strictProject ?? remoteBinding?.strictProject) ? { strictProject: true } : {}),
         ...(input.executionMode ? { mode: input.executionMode } : {}),
+        ...(localSettings ? { settings: localSettings } : {}),
         ...(resolvedWorkspace ? { cwd: resolvedWorkspace } : {}),
         ...(input.backgroundStream ? { backgroundStream: true } : {}),
         ...(input.onBackgroundComplete ? { onBackgroundComplete: input.onBackgroundComplete } : {}),
       });
       if (!res.ok) {
         const detail = firstMeaningfulLine(res.stderr || res.stdout);
-        return { ok: false, roundId, hopCount, maxHops: this.maxHops, conversationId: input.conversationId, executionTarget: target, errorCode: "AGENTAPI_FAILED", message: `${input.remoteAgent ? "agy --remote-agent" : "agy"} 退出码 ${res.exitCode}${detail ? `：${detail}` : ""}` };
+        return { ok: false, roundId, hopCount, maxHops: this.maxHops, conversationId: input.conversationId, executionTarget: target, dispatchSurface, errorCode: "AGENTAPI_FAILED", message: `${input.remoteAgent ? "agy --remote-agent" : "agy"} 退出码 ${res.exitCode}${detail ? `：${detail}` : ""}` };
       }
       if (!res.launchedAsync && input.onBackgroundComplete) {
         const parsed = parseAgyStreamFinalOutcome(res.stdout, res.stderr, res.exitCode);
@@ -1067,7 +1289,7 @@ export class AntigravityDispatcher {
         });
       }
       this.opts.causalLedger?.append({ roundId, kind: "round_completed", at: this.nowIsoFn(), outcome: "done", summary: `已在${input.remoteAgent ? "云端沙盒" : "本地 agy"}续传会话 ${input.conversationId}` });
-      return { ok: true, roundId, hopCount, maxHops: this.maxHops, conversationId: res.conversationId ?? input.conversationId, ...(res.launchedAsync ? { launchedAsync: true } : {}), executionTarget: target };
+      return { ok: true, roundId, hopCount, maxHops: this.maxHops, conversationId: res.conversationId ?? input.conversationId, ...(res.launchedAsync ? { launchedAsync: true } : {}), executionTarget: target, dispatchSurface };
     }
 
     const meta = await this.runner.getConversationMetadata(input.conversationId);
@@ -1129,8 +1351,37 @@ export class AntigravityDispatcher {
       }
     }
     const resolvedWorkspace = input.workspacePath ? uriToFsPath(input.workspacePath) : undefined;
+    const localMatch = !input.remoteAgent
+      ? resolveLocalAntigravityProjectMatch(this.homeDir, {
+          ...(resolvedWorkspace ? { workspacePath: resolvedWorkspace } : {}),
+          ...(extraDirs.length > 0 ? { additionalWorkspacePaths: extraDirs } : {}),
+        })
+      : undefined;
+    const localSettings = !input.remoteAgent ? resolveLocalAgySessionSettings(this.homeDir, input.executionMode) : undefined;
+
+    if (!input.remoteAgent && !this.opts.runner && (extraDirs.length === 0 || localMatch?.exactSetMatch) && (await this.desktopBridge.isAvailable())) {
+      const effectivePrompt =
+        input.executionMode === "plan" && !/^\s*\/plan\b/i.test(input.prompt) ? `/plan\n\n${input.prompt}` : input.prompt;
+      this.opts.causalLedger?.append({ roundId, kind: "worker_claimed", at: this.nowIsoFn(), workerId: "desktop-bridge-new", modelRole: "executor" });
+      const created = await this.desktopBridge.createConversation({
+        prompt: effectivePrompt,
+        ...(localMatch?.projectId ? { projectId: localMatch.projectId } : {}),
+        ...(input.title ? { title: input.title } : {}),
+        ...(input.model ? { model: input.model } : {}),
+        tags: ["sugent-dispatch"],
+      });
+      if (created.ok && created.conversationId) {
+        if (input.backgroundStream && input.onBackgroundComplete) {
+          this.watchDesktopConversationUntilIdle(created.conversationId, input.onBackgroundComplete);
+        }
+        this.opts.causalLedger?.append({ roundId, kind: "round_completed", at: this.nowIsoFn(), outcome: "done", summary: `已在桌面端拉起会话 ${created.conversationId}` });
+        return { ok: true, roundId, hopCount, maxHops: this.maxHops, executionTarget: "local_antigravity", dispatchSurface: "desktop_app", ...(input.backgroundStream ? { launchedAsync: true } : {}), conversationId: created.conversationId };
+      }
+    }
+
     const useAgyCli = Boolean(input.remoteAgent || extraDirs.length > 0 || input.executionMode === "plan" || this.shouldPreferAgyForLocal());
     if (useAgyCli) {
+      const dispatchSurface: DispatchOutcome["dispatchSurface"] = input.remoteAgent ? "remote_sandbox" : "agy_cli";
       const remoteBinding = input.remoteAgent
         ? resolveRemoteProjectBinding({
             ...(input.remoteProject ? { explicitRemoteProject: input.remoteProject } : {}),
@@ -1143,11 +1394,12 @@ export class AntigravityDispatcher {
       const res = await this.agyRunner.runAgySession({
         prompt: input.prompt,
         remoteAgent: Boolean(input.remoteAgent),
-        ...(remoteBinding?.project ? { project: remoteBinding.project } : {}),
+        ...(remoteBinding?.project ? { project: remoteBinding.project } : localMatch?.projectId ? { project: localMatch.projectId } : {}),
         ...(remoteBinding?.fallbackProjectNames.length ? { fallbackProjectNames: remoteBinding.fallbackProjectNames } : {}),
         ...(input.remoteAgent && (input.strictProject ?? remoteBinding?.strictProject) ? { strictProject: true } : {}),
         ...(input.executionMode ? { mode: input.executionMode } : {}),
         ...(input.model ? { model: input.model } : {}),
+        ...(localSettings ? { settings: localSettings } : {}),
         ...(resolvedWorkspace && !input.remoteAgent ? { cwd: resolvedWorkspace } : {}),
         ...(!input.remoteAgent && extraDirs.length > 0 ? { addDirs: extraDirs } : {}),
         ...(input.backgroundStream ? { backgroundStream: true } : {}),
@@ -1155,7 +1407,7 @@ export class AntigravityDispatcher {
       });
       if (!res.ok) {
         const detail = firstMeaningfulLine(res.stderr || res.stdout);
-        return { ok: false, roundId, hopCount, maxHops: this.maxHops, executionTarget: input.remoteAgent ? "antigravity_remote_sandbox" : "local_antigravity", errorCode: "AGENTAPI_FAILED", message: `agy 执行失败（退出码 ${res.exitCode}${detail ? `）：${detail}` : "）"}` };
+        return { ok: false, roundId, hopCount, maxHops: this.maxHops, executionTarget: input.remoteAgent ? "antigravity_remote_sandbox" : "local_antigravity", dispatchSurface, errorCode: "AGENTAPI_FAILED", message: `agy 执行失败（退出码 ${res.exitCode}${detail ? `）：${detail}` : "）"}` };
       }
       if (!res.launchedAsync && input.onBackgroundComplete) {
         const parsed = parseAgyStreamFinalOutcome(res.stdout, res.stderr, res.exitCode);
@@ -1165,7 +1417,7 @@ export class AntigravityDispatcher {
         });
       }
       this.opts.causalLedger?.append({ roundId, kind: "round_completed", at: this.nowIsoFn(), outcome: "done", summary: `已拉起 ${input.remoteAgent ? "Antigravity Remote" : "agy"} 会话 ${res.conversationId ?? ""}`.trim() });
-      return { ok: true, roundId, hopCount, maxHops: this.maxHops, executionTarget: input.remoteAgent ? "antigravity_remote_sandbox" : "local_antigravity", ...(res.launchedAsync ? { launchedAsync: true } : {}), ...(res.conversationId ? { conversationId: res.conversationId } : {}) };
+      return { ok: true, roundId, hopCount, maxHops: this.maxHops, executionTarget: input.remoteAgent ? "antigravity_remote_sandbox" : "local_antigravity", dispatchSurface, ...(res.launchedAsync ? { launchedAsync: true } : {}), ...(res.conversationId ? { conversationId: res.conversationId } : {}) };
     }
     this.opts.causalLedger?.append({ roundId, kind: "worker_claimed", at: this.nowIsoFn(), workerId: "agentapi-new", modelRole: "executor" });
     const res = await this.runner.newConversation({
@@ -1181,15 +1433,17 @@ export class AntigravityDispatcher {
         const agyFallback = await this.agyRunner.runAgySession({
           prompt: input.prompt,
           remoteAgent: false,
+          ...(localMatch?.projectId ? { project: localMatch.projectId } : {}),
           ...(input.executionMode ? { mode: input.executionMode } : {}),
           ...(input.model ? { model: input.model } : {}),
+          ...(localSettings ? { settings: localSettings } : {}),
           ...(resolvedWorkspace ? { cwd: resolvedWorkspace } : {}),
           ...(input.backgroundStream ? { backgroundStream: true } : {}),
           ...(input.onBackgroundComplete ? { onBackgroundComplete: input.onBackgroundComplete } : {}),
         });
         if (agyFallback.ok) {
           this.opts.causalLedger?.append({ roundId, kind: "round_completed", at: this.nowIsoFn(), outcome: "done", summary: `agentapi 不可用，已回退本地 agy 拉起会话 ${agyFallback.conversationId ?? ""}`.trim() });
-          return { ok: true, roundId, hopCount, maxHops: this.maxHops, executionTarget: "local_antigravity", ...(agyFallback.launchedAsync ? { launchedAsync: true } : {}), ...(agyFallback.conversationId ? { conversationId: agyFallback.conversationId } : {}) };
+          return { ok: true, roundId, hopCount, maxHops: this.maxHops, executionTarget: "local_antigravity", dispatchSurface: "agy_cli", ...(agyFallback.launchedAsync ? { launchedAsync: true } : {}), ...(agyFallback.conversationId ? { conversationId: agyFallback.conversationId } : {}) };
         }
       }
       return { ok: false, roundId, hopCount, maxHops: this.maxHops, errorCode: "AGENTAPI_FAILED", message: `agentapi new-conversation 退出码 ${res.exitCode}${detail ? `：${detail}` : ""}` };

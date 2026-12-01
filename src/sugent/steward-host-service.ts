@@ -812,6 +812,7 @@ export class SugentStewardHostService {
     const remoteOnlyDispatcher =
       opts.remoteOnlyDispatcher ?? (nodeId === "gce-hub" || process.env.SUGENT_REMOTE_AGENT_ONLY === "1");
     this.dispatcher = new AntigravityDispatcher({
+      homeDir,
       runner: opts.agentApiRunner,
       ...(opts.agyRunner ? { agyRunner: opts.agyRunner } : {}),
       ...(opts.homeDir && !opts.agentApiRunner
@@ -3470,7 +3471,7 @@ export class SugentStewardHostService {
   }) {
     const nowIso = input.atIso ?? this.nowIsoFn();
     const isRemote = /(?:remote|cloud)/i.test(input.nodeId);
-    const graceMs = input.unviewedGraceMs ?? (isRemote ? 0 : 60_000);
+    const graceMs = input.unviewedGraceMs ?? (isRemote || input.runState === "error_blocked" ? 0 : 60_000);
     const lastMs = Date.parse(nowIso) || Date.now();
     const ambient = this.processAmbientSessionsAndNotify(
       input.nodeId,
@@ -5075,7 +5076,9 @@ export class SugentStewardHostService {
 
     const failureText = `${input.summary ?? ""} ${cmd.summary ?? ""}`.trim();
     const isEnvOrAgentApiFailure =
-      /(?:agentapi|退出码|enoent|not found|start_failed|econnrefused|spawn|timeout)/i.test(failureText);
+      /(?:agentapi|退出码|enoent|not found|start_failed|econnrefused|spawn|timeout|permission check failed|user denied permission|soft-denying|canceled|agy 执行失败)/i.test(
+        failureText,
+      );
 
     if (isLocalNewCodingFailure && isEnvOrAgentApiFailure) {
       if (!this.dispatcher.hasRemoteLauncherAvailable()) {

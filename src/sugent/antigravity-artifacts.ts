@@ -50,6 +50,7 @@ export interface LiveExecutionPulse {
   pendingAskQuestions?: PendingAskQuestionItem[];
   pendingPlanApproval?: { planPath: string; summarySnippet: string };
   previewScreenshots?: string[];
+  terminalStepError?: string;
 }
 
 export type ComprehensionModelPort = (ctx: {
@@ -104,6 +105,7 @@ interface TranscriptTailInfo {
   latestCreatedAt?: string;
   latestToolNames: string[];
   pendingAskQuestions: PendingAskQuestionItem[];
+  terminalStepError?: string;
 }
 
 function parseAskQuestionsFromToolCalls(toolCalls: unknown): PendingAskQuestionItem[] {
@@ -136,6 +138,7 @@ function readTranscriptTailInfo(brainDir: string, maxLines = 30): TranscriptTail
     let lastUserStep = -1;
     let latestAskStep = -1;
     let latestAskItems: PendingAskQuestionItem[] = [];
+    let sawNonErrorDonePlanner = false;
     for (let i = lines.length - 1; i >= 0; i--) {
       const d = JSON.parse(lines[i]!) as {
         step_index?: unknown;
@@ -143,6 +146,7 @@ function readTranscriptTailInfo(brainDir: string, maxLines = 30): TranscriptTail
         status?: unknown;
         created_at?: unknown;
         content?: unknown;
+        error?: unknown;
         tool_calls?: Array<{ name?: unknown; args?: unknown }>;
       };
       const stepIdx = typeof d.step_index === "number" ? d.step_index : -1;
@@ -152,6 +156,15 @@ function readTranscriptTailInfo(brainDir: string, maxLines = 30): TranscriptTail
       const content = typeof d.content === "string" ? d.content.trim() : "";
       if (d.status === "RUNNING" && content && info.runningTaskSnippets.length < 3) {
         info.runningTaskSnippets.push(content.replace(/\s+/g, " ").slice(0, 140));
+      }
+      if (lastUserStep < 0 && !sawNonErrorDonePlanner && !info.terminalStepError) {
+        const errText = typeof d.error === "string" ? d.error.trim() : "";
+        if (d.status === "ERROR" || errText.length > 0) {
+          info.terminalStepError = (errText || content || "step execution error").replace(/\s+/g, " ").slice(0, 240);
+        }
+      }
+      if (d.type === "PLANNER_RESPONSE" && d.status === "DONE" && content) {
+        sawNonErrorDonePlanner = true;
       }
       if (d.type === "PLANNER_RESPONSE" && latestAskItems.length === 0) {
         const parsedAsk = parseAskQuestionsFromToolCalls(d.tool_calls);
@@ -225,6 +238,7 @@ function collectLiveExecutionPulse(
     activeChildActivities,
     ...(taskChecklist ? { taskChecklist } : {}),
     ...(!isRunning && rootTail.pendingAskQuestions.length > 0 ? { pendingAskQuestions: rootTail.pendingAskQuestions } : {}),
+    ...(!isRunning && rootTail.terminalStepError ? { terminalStepError: rootTail.terminalStepError } : {}),
   };
   const lines = [
     `## live_execution_pulse`,
@@ -545,9 +559,12 @@ export function inspectSessionPauseAndSummary(
   let pendingQuestion: InspectedSessionPauseSummary["pendingQuestion"];
   if (input.isRunning || pulse.isRunning) {
     runState = "running";
-  } else if (input.hasError) {
+  } else if (input.hasError || pulse.terminalStepError) {
     runState = "error_blocked";
     pauseKind = "error";
+    if (pulse.terminalStepError) {
+      latestSummarySnippet = pulse.terminalStepError.slice(0, 200);
+    }
   } else if (pulse.pendingAskQuestions?.length) {
     runState = "paused_needs_decision";
     pauseKind = "ask_question";

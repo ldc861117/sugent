@@ -3394,8 +3394,50 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
   }
 }
 
+// 50. 本地 Antigravity 桌面桥接边车、CLI 权限同步与假完工拦截契约
+{
+  const {
+    AntigravityDispatcher,
+    buildSafeAgyCliArgv,
+    parseAgyStreamFinalOutcome,
+    resolveLocalAgySessionSettings,
+    resolveLocalAntigravityProjectMatch,
+    stageSugentDesktopBridgeSidecar,
+  } = await import("../dist/src/sugent/index.js");
+  const s50Dir = fs.mkdtempSync(path.join(os.tmpdir(), "verify-sugent-s50-"));
+  try {
+    const repoDir = path.join(s50Dir, "Projects", "sugent");
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.mkdirSync(path.join(s50Dir, ".gemini", "config", "projects"), { recursive: true });
+    fs.writeFileSync(
+      path.join(s50Dir, ".gemini", "config", "projects", "522706a6.json"),
+      JSON.stringify({ id: "522706a6", name: "sugent", projectResources: { resources: [{ gitFolder: { folderUri: `file://${repoDir}` } }] } }),
+    );
+    fs.writeFileSync(
+      path.join(s50Dir, ".gemini", "config", "config.json"),
+      JSON.stringify({ userSettings: { permissionPreset: "AGENT_PERMISSION_PRESET_TURBO" } }),
+    );
+    assert.equal(resolveLocalAntigravityProjectMatch(s50Dir, { workspacePath: repoDir })?.projectId, "522706a6");
+    const settings50 = resolveLocalAgySessionSettings(s50Dir, "accept-edits");
+    assert.equal(settings50?.toolPermission, "always-proceed");
+    const argv50 = buildSafeAgyCliArgv({ prompt: "hi", project: "522706a6", mode: "accept-edits", settings: settings50 });
+    assert.equal(argv50.includes("--project") && argv50.includes("--settings") && !argv50.includes("--dangerously-skip-permissions"), true);
+    const denied50 = parseAgyStreamFinalOutcome("", 'Print mode: soft-denying tool confirmation "Bash" at step 2\n', 0);
+    assert.equal(denied50.ok, false);
+    assert.equal(denied50.runState, "error_blocked");
+    const staged50 = stageSugentDesktopBridgeSidecar({ homeDir: s50Dir, repoRootDir: path.resolve("."), enableInConfigJson: true });
+    assert.equal(fs.existsSync(staged50.sidecarJsonPath), true);
+    const disp50 = new AntigravityDispatcher({ homeDir: s50Dir, allowedWorkspaceRoots: [s50Dir], env: {}, agyRunner: { async runAgySession(p) { return { ok: true, exitCode: 0, conversationId: "c50", stdout: JSON.stringify(p), stderr: "" }; } } });
+    const out50 = await disp50.startNewSession({ prompt: "ping", workspacePath: repoDir, executionMode: "accept-edits" });
+    assert.equal(out50.ok, true);
+    assert.equal(out50.dispatchSurface, "agy_cli");
+  } finally {
+    fs.rmSync(s50Dir, { recursive: true, force: true });
+  }
+}
+
 console.log(
-  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包 / Wave P9.2 安全信封轻量直搜、单槽 BDI 三速内生自驱、7天轻探引子与 3 行单选卡闭环 / Andy-web P3.2 Topic Sparks 选题池与 Canon 真站签发 / Wave P9.3 诚实评测四盲区清零、384d×2000节点压测、SIM回归隔离与 #/steward 只读前置遥测 / Wave P9.4 实盘止血收口: 54k快查与Web原话召回、agentapi排障与云端兜底、免打扰不丢回执、网页贴图与代理首包超时 / Wave P9.5 双人空间生产回流加固: partnerLabels金丝雀防误伤、SSE防挂死、looksDuoSecret、/duo/sync幂等存量回填与桥接诊断遥测 / Wave P10 环境自感知、Ed25519委派作用域RBAC与跨舱IFC、硅基多目标并行确定性扇入归并、防回音室派生回写与五维诚实评测门禁 / custom-openai 生图工具直连路由契约 / Needs you 参谋决策闭环与侧栏并行多对话线程契约)",
+  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包 / Wave P9.2 安全信封轻量直搜、单槽 BDI 三速内生自驱、7天轻探引子与 3 行单选卡闭环 / Andy-web P3.2 Topic Sparks 选题池与 Canon 真站签发 / Wave P9.3 诚实评测四盲区清零、384d×2000节点压测、SIM回归隔离与 #/steward 只读前置遥测 / Wave P9.4 实盘止血收口: 54k快查与Web原话召回、agentapi排障与云端兜底、免打扰不丢回执、网页贴图与代理首包超时 / Wave P9.5 双人空间生产回流加固: partnerLabels金丝雀防误伤、SSE防挂死、looksDuoSecret、/duo/sync幂等存量回填与桥接诊断遥测 / Wave P10 环境自感知、Ed25519委派作用域RBAC与跨舱IFC、硅基多目标并行确定性扇入归并、防回音室派生回写与五维诚实评测门禁 / custom-openai 生图工具直连路由契约 / Needs you 参谋决策闭环与侧栏并行多对话线程契约 / 本地 Antigravity 桌面桥接边车与 CLI 假完工拦截契约)",
 );
 
 

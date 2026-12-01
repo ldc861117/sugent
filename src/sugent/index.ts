@@ -37,6 +37,7 @@ export * from "./self-improvement-memory.js";
 export * from "./memory-gardener.js";
 export * from "./antigravity-artifacts.js";
 export * from "./antigravity-bridge.js";
+export * from "./antigravity-desktop-bridge.js";
 export * from "./antigravity-dispatcher.js";
 export * from "./repo-binding.js";
 export * from "./handoff-file-bridge.js";
