@@ -230,19 +230,21 @@ export function NeedsYouScreen({ multiBot, onChanged, onOpenChat, onOpenHash, on
   const [items, setItems] = useState(null);
   const [receipts, setReceipts] = useState([]);
   const [showReceipts, setShowReceipts] = useState(true);
-  const load = useCallback(
-    () =>
-      api("/steward/decisions")
-        .then((d) => {
-          setItems(d.items || []);
-          setReceipts(d.receipts || []);
-        })
-        .catch(() => api("/attention").then((d) => setItems(d.items || [])).catch(() => setItems((v) => v || []))),
-    [],
-  );
+  const inFlightRef = useRef(false);
+  const load = useCallback(() => {
+    if (inFlightRef.current) return Promise.resolve();
+    inFlightRef.current = true;
+    return api("/steward/decisions")
+      .then((d) => {
+        setItems(d.items || []);
+        setReceipts(d.receipts || []);
+      })
+      .catch(() => api("/attention").then((d) => setItems(d.items || [])).catch(() => setItems((v) => v || [])))
+      .finally(() => { inFlightRef.current = false; });
+  }, []);
   useEffect(() => {
     load();
-    const timer = setInterval(() => document.visibilityState === "visible" && load(), 2500);
+    const timer = setInterval(() => document.visibilityState === "visible" && load(), 4000);
     return () => clearInterval(timer);
   }, [load]);
 

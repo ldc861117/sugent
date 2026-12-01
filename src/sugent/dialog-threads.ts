@@ -143,30 +143,52 @@ export class WebDialogThreadRegistry {
     return this.loadState().threads[this.keyOf(botId, clean)];
   }
 
+  mapActiveThreadsByDecision(
+    botId: string,
+  ): Map<string, { threadId: string; conversationId: string; title: string }> {
+    const cleanBot = String(botId || "default").trim() || "default";
+    const state = this.loadState();
+    const out = new Map<string, { threadId: string; conversationId: string; title: string }>();
+    for (const m of Object.values(state.threads)) {
+      if (m.botId !== cleanBot || !m.linkedDecisionId || m.archivedAt || m.deletedAt) continue;
+      out.set(m.linkedDecisionId, {
+        threadId: m.threadId,
+        conversationId: this.keyOf(cleanBot, m.threadId),
+        title: m.title,
+      });
+    }
+    return out;
+  }
+
   findThreadByDecision(botId: string, decisionId: string): WebDialogThreadView | undefined {
     const cleanDecision = String(decisionId ?? "").trim();
     if (!cleanDecision) return undefined;
-    const state = this.loadState();
-    const match = Object.values(state.threads).find(
-      (m) =>
-        m.botId === botId &&
-        m.linkedDecisionId === cleanDecision &&
-        !m.archivedAt &&
-        !m.deletedAt,
-    );
-    if (!match) return undefined;
-    return this.listThreads(botId, { includeArchived: true }).find((t) => t.threadId === match.threadId);
+    const hit = this.mapActiveThreadsByDecision(botId).get(cleanDecision);
+    if (!hit) return undefined;
+    return this.listThreads(botId, { includeArchived: true }).find((t) => t.threadId === hit.threadId);
   }
 
   createThread(input: {
     botId: string;
+    threadId?: string;
     title?: string;
     linkedDecisionId?: string;
     linkedDecisionTitle?: string;
   }): WebDialogThreadView {
     const botId = String(input.botId || "default").trim() || "default";
     const now = this.nowFn();
-    const threadId = `dlg-${now.toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
+    const requested = typeof input.threadId === "string" ? input.threadId.trim() : "";
+    if (requested && !/^dlg-[a-zA-Z0-9_-]{3,60}$/.test(requested)) {
+      throw new Error(`Invalid web dialog threadId: ${requested}`);
+    }
+    const threadId = requested || `dlg-${now.toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
+    const key = this.keyOf(botId, threadId);
+    const state = this.loadState();
+    const existing = state.threads[key];
+    if (existing && !existing.deletedAt) {
+      this.storePort?.ensureConversation(botId, "web", threadId, existing.title, "dm");
+      return this.toView(existing);
+    }
     const rawTitle = String(input.title ?? "").trim();
     const title = rawTitle || (input.linkedDecisionTitle ? `研讨：${input.linkedDecisionTitle.slice(0, 22)}` : "新议题");
     const autoTitled = !rawTitle && !input.linkedDecisionTitle;
@@ -180,8 +202,7 @@ export class WebDialogThreadRegistry {
       ...(input.linkedDecisionId ? { linkedDecisionId: input.linkedDecisionId } : {}),
       ...(input.linkedDecisionTitle ? { linkedDecisionTitle: input.linkedDecisionTitle } : {}),
     };
-    const state = this.loadState();
-    state.threads[this.keyOf(botId, threadId)] = meta;
+    state.threads[key] = meta;
     this.saveState(state);
     this.storePort?.ensureConversation(botId, "web", threadId, title, "dm");
     return this.toView(meta);

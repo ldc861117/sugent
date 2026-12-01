@@ -168,6 +168,10 @@ function App() {
   const [lastThreadByBot, setLastThreadByBot] = useState({});
   const prevConsoleHeadRef = useRef({});
   const prevWebHeadsRef = useRef({});
+  const inFlightSideRef = useRef(null);
+  const inFlightWorkingRef = useRef(null);
+  const dialogMutSeqRef = useRef(0);
+  const lastCreateAtRef = useRef(0);
   const [infoOpen, setInfoOpen] = useState(false);
   const [isMobileNav, setIsMobileNav] = useState(() => window.matchMedia?.("(max-width: 760px)").matches ?? false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -270,61 +274,75 @@ function App() {
       })
       .catch(failed);
 
-  // 侧栏的预览、待审批数与"工作中"
-  const pollSide = useCallback(() => {
-    if (!connected) return;
-    api(`/steward/dialogs?bot=${encodeURIComponent(activeBotId)}`)
-      .then((d) => Array.isArray(d?.threads) && setDialogs(d.threads))
-      .catch(() => {});
-    api("/conversations")
-      .then((d) => {
-        const latest = {};
-        for (const c of d.conversations || []) if (!latest[c.botId] || c.updatedAt > latest[c.botId].updatedAt) latest[c.botId] = c;
-        setPreviews(Object.fromEntries(Object.entries(latest).map(([k, c]) => [k, { text: (c.lastMessage || "").replace(/^⚠️\s*/, "").replace(/\s+/g, " "), at: c.updatedAt }])));
-      })
-      .catch(() => {});
-    api("/approvals?status=pending")
-      .then((d) => {
-        const n = {};
-        for (const a of d.approvals || []) n[a.botId] = (n[a.botId] || 0) + 1;
-        setPending(n);
-      })
-      .catch(() => {});
-  }, [connected, activeBotId]);
-  useEffect(pollSide, [pollSide]);
-  useInterval(pollSide, 6000, connected);
-  // 服务端的"正在工作"：代理回合，以及任何渠道正在处理（含排队、等代理启动、纯对话）的消息
-  const pollWorking = useCallback(
-    () =>
-      api("/agent")
-        .then((a) => {
-          const map = {};
-          for (const [id, h] of Object.entries(a.hosts || {})) map[id] = Number(h.activeTurns || 0) > 0;
-          for (const id of a.busy || []) map[id] = true;
-          setAgentWorking(map);
-          setBusyConversations(Array.isArray(a.busyConversations) ? a.busyConversations : []);
-          const bg = {};
-          for (const [id, n] of Object.entries(a.background || {})) if (Number(n) > 0) bg[id] = true;
-          setBgWorking(bg);
-          setNeeds({ n: Number(a.attention) || 0, bots: a.needs || {} });
-          const nextHeads = a.consoleHead || {};
-          const nextWebHeads = a.webHeads || {};
-          const prevHeads = prevConsoleHeadRef.current || {};
-          const prevWebHeads = prevWebHeadsRef.current || {};
-          const headChanged = Object.keys(nextHeads).some(
-            (id) => prevHeads[id]?.id && nextHeads[id]?.id && nextHeads[id].id !== prevHeads[id].id,
-          ) || Object.keys(nextWebHeads).some(
-            (cid) => prevWebHeads[cid]?.id && nextWebHeads[cid]?.id && nextWebHeads[cid].id !== prevWebHeads[cid].id,
-          );
-          prevConsoleHeadRef.current = nextHeads;
-          prevWebHeadsRef.current = nextWebHeads;
-          setConsoleHead(nextHeads);
-          setWebHeads(nextWebHeads);
-          if (headChanged) pollSide();
+  // 侧栏的预览、待审批数与"工作中"（单飞防堆积 + 版本防回写）
+  const pollSide = useCallback((force = false) => {
+    if (!connected) return Promise.resolve();
+    if (!force && inFlightSideRef.current) return inFlightSideRef.current;
+    const seq = dialogMutSeqRef.current;
+    const p = Promise.allSettled([
+      api(`/steward/dialogs?bot=${encodeURIComponent(activeBotId)}`)
+        .then((d) => {
+          if (dialogMutSeqRef.current === seq && Array.isArray(d?.threads)) setDialogs(d.threads);
         })
         .catch(() => {}),
-    [pollSide],
-  );
+      api("/conversations")
+        .then((d) => {
+          const latest = {};
+          for (const c of d.conversations || []) if (!latest[c.botId] || c.updatedAt > latest[c.botId].updatedAt) latest[c.botId] = c;
+          setPreviews(Object.fromEntries(Object.entries(latest).map(([k, c]) => [k, { text: (c.lastMessage || "").replace(/^⚠️\s*/, "").replace(/\s+/g, " "), at: c.updatedAt }])));
+        })
+        .catch(() => {}),
+      api("/approvals?status=pending")
+        .then((d) => {
+          const n = {};
+          for (const a of d.approvals || []) n[a.botId] = (n[a.botId] || 0) + 1;
+          setPending(n);
+        })
+        .catch(() => {}),
+    ]).finally(() => {
+      if (inFlightSideRef.current === p) inFlightSideRef.current = null;
+    });
+    inFlightSideRef.current = p;
+    return p;
+  }, [connected, activeBotId]);
+  useEffect(() => { void pollSide(); }, [pollSide]);
+  useInterval(() => void pollSide(false), 6000, connected);
+  // 服务端的"正在工作"：单飞保护避免慢网络下请求堆积拖死浏览器连接池
+  const pollWorking = useCallback(() => {
+    if (inFlightWorkingRef.current) return inFlightWorkingRef.current;
+    const p = api("/agent")
+      .then((a) => {
+        const map = {};
+        for (const [id, h] of Object.entries(a.hosts || {})) map[id] = Number(h.activeTurns || 0) > 0;
+        for (const id of a.busy || []) map[id] = true;
+        setAgentWorking(map);
+        setBusyConversations(Array.isArray(a.busyConversations) ? a.busyConversations : []);
+        const bg = {};
+        for (const [id, n] of Object.entries(a.background || {})) if (Number(n) > 0) bg[id] = true;
+        setBgWorking(bg);
+        setNeeds({ n: Number(a.attention) || 0, bots: a.needs || {} });
+        const nextHeads = a.consoleHead || {};
+        const nextWebHeads = a.webHeads || {};
+        const prevHeads = prevConsoleHeadRef.current || {};
+        const prevWebHeads = prevWebHeadsRef.current || {};
+        const headChanged = Object.keys(nextHeads).some(
+          (id) => prevHeads[id]?.id && nextHeads[id]?.id && nextHeads[id].id !== prevHeads[id].id,
+        ) || Object.keys(nextWebHeads).some(
+          (cid) => prevWebHeads[cid]?.id && nextWebHeads[cid]?.id && nextWebHeads[cid].id !== prevWebHeads[cid].id,
+        );
+        prevConsoleHeadRef.current = nextHeads;
+        prevWebHeadsRef.current = nextWebHeads;
+        setConsoleHead(nextHeads);
+        setWebHeads(nextWebHeads);
+        if (headChanged) void pollSide(true);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (inFlightWorkingRef.current === p) inFlightWorkingRef.current = null;
+      });
+    inFlightWorkingRef.current = p;
+    return p;
+  }, [pollSide]);
   useInterval(pollWorking, 3000, connected);
   useEffect(() => void (connected && pollWorking()), [connected]);
   const working = useMemo(() => {
@@ -361,30 +379,77 @@ function App() {
     go(`/chat/${encodeURIComponent(targetBot)}${suffix}`);
   };
   const createDialog = async () => {
+    const now = Date.now();
+    if (now - lastCreateAtRef.current < 120) return;
+    lastCreateAtRef.current = now;
     const targetBot = activeBotId;
+    const threadId = `dlg-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    dialogMutSeqRef.current += 1;
+    const optimistic = {
+      threadId,
+      conversationId: `${targetBot}:web:${threadId}`,
+      botId: targetBot,
+      title: t("sidebar.dialogUntitled"),
+      isPrimary: false,
+      autoTitled: true,
+      createdAt: now,
+      updatedAt: now,
+      messageCount: 0,
+      lastMessage: "",
+      working: false,
+      pendingCount: 0,
+    };
+    setDialogs((prev) => {
+      const base = prev.length > 0 ? prev : [{
+        threadId: "console",
+        conversationId: `${targetBot}:web:console`,
+        botId: targetBot,
+        title: t("sidebar.mainDialog"),
+        isPrimary: true,
+        autoTitled: false,
+        createdAt: now,
+        updatedAt: now,
+        messageCount: 0,
+        lastMessage: "",
+        working: false,
+        pendingCount: 0,
+      }];
+      const primary = base.filter((x) => x.isPrimary);
+      const rest = base.filter((x) => !x.isPrimary && x.threadId !== threadId);
+      return [...primary, optimistic, ...rest];
+    });
+    openChat(targetBot, threadId);
     try {
-      const res = await api("/steward/dialogs", { method: "POST", body: { botId: targetBot } });
-      await pollSide();
-      if (res?.thread?.threadId) openChat(targetBot, res.thread.threadId);
+      await api("/steward/dialogs", { method: "POST", body: { botId: targetBot, threadId } });
+      void pollSide(true);
     } catch (e) {
+      dialogMutSeqRef.current += 1;
+      setDialogs((prev) => prev.filter((x) => x.threadId !== threadId));
+      openChat(targetBot, "console");
       failed(e);
     }
   };
   const renameDialog = async (threadId, title) => {
+    dialogMutSeqRef.current += 1;
+    setDialogs((prev) => prev.map((x) => (x.threadId === threadId ? { ...x, title, autoTitled: false } : x)));
     try {
       await api(`/steward/dialogs/${encodeURIComponent(threadId)}`, { method: "PATCH", body: { botId: activeBotId, title } });
-      await pollSide();
+      void pollSide(true);
     } catch (e) {
+      void pollSide(true);
       failed(e);
     }
   };
   const deleteDialog = async (threadId) => {
+    dialogMutSeqRef.current += 1;
+    setDialogs((prev) => prev.filter((x) => x.threadId !== threadId));
+    if (activeThreadId === threadId) openChat(activeBotId, "console");
     try {
       await api(`/steward/dialogs/${encodeURIComponent(threadId)}?bot=${encodeURIComponent(activeBotId)}`, { method: "DELETE" });
-      await pollSide();
-      if (activeThreadId === threadId) openChat(activeBotId, "console");
+      void pollSide(true);
       toast(t("sidebar.dialogDeleted"));
     } catch (e) {
+      void pollSide(true);
       failed(e);
     }
   };
@@ -582,7 +647,7 @@ function App() {
         onWorking=${onWorking} pending=${pending[bot.id] || 0}
         serverBusy=${busyConversations.includes(`${bot.id}:web:${activeThreadId}`)}
         serverConsoleHead=${webHeads[`${bot.id}:web:${activeThreadId}`] || (activeThreadId === "console" ? consoleHead[bot.id] : null) || null}
-        onOpenNeeds=${openNeeds} onDialogActivity=${pollSide}
+        onOpenNeeds=${openNeeds} onDialogActivity=${() => pollSide(true)}
         onOpenSettings=${openSettings} onOpenBotSettings=${openBotSettings} onBotUpdated=${onBotUpdated} />`}
       ${view === "steward" && html`<${StewardHubScreen} onOpenNeeds=${openNeeds} pendingCount=${needs.n} />`}
       ${view === "atlas" && html`<${MemoryAtlasScreen} />`}
