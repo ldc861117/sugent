@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AntigravityStateReader } from "../sugent/antigravity-bridge.js";
+import { stageSugentDesktopBridgeSidecar } from "../sugent/antigravity-desktop-bridge.js";
 import { AntigravityDispatcher } from "../sugent/antigravity-dispatcher.js";
 import { CausalLedger } from "../sugent/causal-ledger.js";
 import {
@@ -22,6 +23,7 @@ export interface EdgeTentacleCliConfig {
   intervalSec: number;
   once: boolean;
   dryRunScan: boolean;
+  installDesktopSidecar?: boolean;
   envFile?: string;
 }
 
@@ -80,11 +82,13 @@ export function parseEdgeTentacleCliConfig(
   const flagProjectsDirs: string[] = [];
   let once = false;
   let dryRunScan = false;
+  let installDesktopSidecar = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     if (arg === "--once") once = true;
     else if (arg === "--dry-run-scan") dryRunScan = true;
+    else if (arg === "--install-desktop-sidecar") installDesktopSidecar = true;
     else if (arg === "--hub-url" && argv[i + 1]) {
       flagHubUrl = argv[i + 1]!;
       i += 1;
@@ -129,7 +133,7 @@ export function parseEdgeTentacleCliConfig(
   const parsedInterval = Number.parseInt(flagInterval || merged("SUGENT_EDGE_INTERVAL_SEC") || "15", 10);
   const intervalSec = Math.max(10, Number.isFinite(parsedInterval) ? parsedInterval : 15);
 
-  if (!dryRunScan && (!hubUrl || !edgeToken)) {
+  if (!dryRunScan && !installDesktopSidecar && (!hubUrl || !edgeToken)) {
     throw new Error("Missing SUGENT_HUB_URL or SUGENT_EDGE_TOKEN (or pass --dry-run-scan for local check).");
   }
 
@@ -141,6 +145,7 @@ export function parseEdgeTentacleCliConfig(
     intervalSec,
     once,
     dryRunScan,
+    ...(installDesktopSidecar ? { installDesktopSidecar: true } : {}),
     ...(resolvedEnvFile ? { envFile: resolvedEnvFile } : {}),
   };
 }
@@ -178,7 +183,7 @@ export async function runEdgeTentacleMain(
   deps: EdgeTentacleRuntimeDeps = {},
 ): Promise<{
   exitCode: number;
-  mode: "dry-run-scan" | "once" | "daemon";
+  mode: "dry-run-scan" | "install-desktop-sidecar" | "once" | "daemon";
   config: EdgeTentacleCliConfig;
   projects?: EdgeProjectPulseItem[];
 }> {
@@ -186,6 +191,23 @@ export async function runEdgeTentacleMain(
   const out = deps.stdout ?? ((line: string) => console.log(line));
   const errOut = deps.stderr ?? ((line: string) => console.error(line));
   const cfg = parseEdgeTentacleCliConfig(argv, env, homeDir);
+
+  if (cfg.installDesktopSidecar) {
+    const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+    const repoRootDir =
+      [
+        path.resolve(moduleDir, "../.."),
+        path.resolve(moduleDir, "../../.."),
+        path.resolve(moduleDir, "../../../.."),
+      ].find((cand) => fs.existsSync(path.join(cand, "package.json"))) ?? path.resolve(moduleDir, "../..");
+    const staged = stageSugentDesktopBridgeSidecar({
+      homeDir,
+      repoRootDir,
+      enableInConfigJson: true,
+    });
+    out(JSON.stringify({ ok: true, mode: "install-desktop-sidecar", ...staged }, null, 2));
+    return { exitCode: 0, mode: "install-desktop-sidecar", config: cfg };
+  }
 
   const stateReader = new AntigravityStateReader({
     homeDir,
@@ -222,6 +244,7 @@ export async function runEdgeTentacleMain(
   const fileVars = cfg.envFile ? loadDotEnvFile(cfg.envFile) : {};
   const runtimeEnv: NodeJS.ProcessEnv = { ...fileVars, ...env };
   const dispatcher = new AntigravityDispatcher({
+    homeDir,
     causalLedger: new CausalLedger(ledgerDir),
     sidecarsDir: path.join(homeDir, ".gemini", "config", "sidecars"),
     allowedWorkspaceRoots: cfg.projectsDirs,
@@ -235,14 +258,31 @@ export async function runEdgeTentacleMain(
     summary: string;
     pendingQuestion?: { question: string; options: string[] };
   }) => {
+    const headers = {
+      "content-type": "application/json",
+      authorization: `Bearer ${cfg.edgeToken}`,
+      "x-sugent-edge-token": cfg.edgeToken,
+    };
+    const terminalStatus = bg.ok && bg.runState !== "error_blocked" ? "completed" : "failed";
+    try {
+      await fetch(`${cfg.hubUrl}/amb/api/steward/edge/commands/${encodeURIComponent(cmd.id)}/ack`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          nodeId: cfg.nodeId,
+          status: terminalStatus,
+          summary: bg.summary,
+          ...(bg.conversationId ? { conversationId: bg.conversationId } : {}),
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      /* ignore transient network error from terminal ack */
+    }
     try {
       await fetch(`${cfg.hubUrl}/amb/api/steward/edge/session-stop`, {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${cfg.edgeToken}`,
-          "x-sugent-edge-token": cfg.edgeToken,
-        },
+        headers,
         body: JSON.stringify({
           nodeId: cfg.nodeId,
           conversationId: bg.conversationId || cmd.id,
@@ -254,6 +294,7 @@ export async function runEdgeTentacleMain(
           summary: bg.summary,
           ...(bg.pendingQuestion ? { pendingQuestion: bg.pendingQuestion } : {}),
           viewedInWindow: false,
+          unviewedGraceMs: 0,
         }),
         signal: AbortSignal.timeout(15_000),
       });
@@ -303,14 +344,21 @@ export async function runEdgeTentacleMain(
               backgroundStream: true,
               onBackgroundComplete: (bg) => postRemoteSessionStop(cmd, bg),
             });
+            const surfaceLabel = isRemote
+              ? "云端沙盒"
+              : res.dispatchSurface === "desktop_app"
+                ? `${cfg.nodeId} Antigravity 桌面端`
+                : `${cfg.nodeId} 本地 agy CLI（桌面桥未连接）`;
             return {
               ok: res.ok,
               summary: res.ok
                 ? res.launchedAsync
-                  ? `已在${isRemote ? "云端沙盒" : `${cfg.nodeId} 本地 Antigravity `}续传会话 ${res.conversationId ?? cmd.conversationId}`
+                  ? `已在${surfaceLabel}续传会话 ${res.conversationId ?? cmd.conversationId}`
                   : `已唤醒会话 ${cmd.conversationId.slice(0, 8)}`
                 : (res.message ?? res.errorCode ?? "resume_failed"),
               conversationId: res.conversationId ?? cmd.conversationId,
+              ...(res.launchedAsync ? { launchedAsync: true } : {}),
+              ...(res.dispatchSurface ? { dispatchSurface: res.dispatchSurface } : {}),
             };
           }
           const additionalWorkspacePaths = (cmd.additionalWorkspaceHints ?? [])
@@ -329,14 +377,21 @@ export async function runEdgeTentacleMain(
             onBackgroundComplete: (bg) => postRemoteSessionStop(cmd, bg),
             ...(cmd.remoteProject ? { remoteProject: cmd.remoteProject } : {}),
           });
+          const surfaceLabel = isRemote
+            ? "Antigravity Remote 云端沙盒"
+            : res.dispatchSurface === "desktop_app"
+              ? `${cfg.nodeId} Antigravity 桌面端`
+              : `${cfg.nodeId} 本地 agy CLI（桌面桥未连接）`;
           return {
             ok: res.ok,
             summary: res.ok
               ? res.launchedAsync
-                ? `已在 ${isRemote ? "Antigravity Remote 云端沙盒" : `${cfg.nodeId} 本地 Antigravity`} 拉起后台异步执行`
-                : `已在 ${isRemote ? "Antigravity Remote" : cfg.nodeId} 启动新会话`
+                ? `已在 ${surfaceLabel} 拉起后台异步执行`
+                : `已在 ${surfaceLabel} 启动新会话`
               : (res.message ?? res.errorCode ?? "start_failed"),
             ...(res.conversationId ? { conversationId: res.conversationId } : {}),
+            ...(res.launchedAsync ? { launchedAsync: true } : {}),
+            ...(res.dispatchSurface ? { dispatchSurface: res.dispatchSurface } : {}),
           };
         },
         readRepoDoc: async (cmd) => {

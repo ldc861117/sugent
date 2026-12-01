@@ -280,6 +280,7 @@ export interface AntigravityProjectCatalogEntry {
   id: string;
   name: string;
   isSidecar: boolean;
+  folderCount: number;
 }
 
 export interface AntigravityProjectCatalog {
@@ -293,7 +294,7 @@ export function loadAntigravityProjectCatalog(homeDir: string): AntigravityProje
   const dir = path.join(homeDir, ".gemini", "config", "projects");
   try {
     if (!fs.existsSync(dir)) return { byId, byFolder };
-    for (const file of fs.readdirSync(dir)) {
+    for (const file of fs.readdirSync(dir).sort()) {
       if (!file.endsWith(".json")) continue;
       try {
         const parsed = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as {
@@ -306,8 +307,7 @@ export function loadAntigravityProjectCatalog(homeDir: string): AntigravityProje
         const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
         if (!id || !name) continue;
         const isSidecar = Boolean(parsed.sidecar) || /-(?:review|sidecar)$/i.test(name);
-        const entry: AntigravityProjectCatalogEntry = { id, name, isSidecar };
-        byId.set(id, entry);
+        const folders: string[] = [];
         for (const res of parsed.projectResources?.resources ?? []) {
           const uri =
             typeof res.gitFolder?.folderUri === "string"
@@ -315,10 +315,22 @@ export function loadAntigravityProjectCatalog(homeDir: string): AntigravityProje
               : typeof res.folderUri === "string"
                 ? res.folderUri
                 : "";
-          if (!uri) continue;
-          const folder = normalizeWorkspaceRoot(uri);
+          if (uri) folders.push(normalizeWorkspaceRoot(uri));
+        }
+        const entry: AntigravityProjectCatalogEntry = { id, name, isSidecar, folderCount: folders.length };
+        byId.set(id, entry);
+        for (const folder of folders) {
           const prev = byFolder.get(folder);
-          if (!prev || (prev.isSidecar && !entry.isSidecar)) byFolder.set(folder, entry);
+          const base = path.basename(folder).toLowerCase();
+          const shouldReplace =
+            !prev ||
+            (prev.isSidecar && !entry.isSidecar) ||
+            (prev.isSidecar === entry.isSidecar &&
+              (entry.folderCount < prev.folderCount ||
+                (entry.folderCount === prev.folderCount &&
+                  entry.name.toLowerCase() === base &&
+                  prev.name.toLowerCase() !== base)));
+          if (shouldReplace) byFolder.set(folder, entry);
         }
       } catch {
         // ignore single malformed project file
@@ -436,6 +448,7 @@ interface RawSummaryRow {
   last_modified_time: string;
   workspace_uris: string;
   status: string;
+  source?: string;
   project_id: string;
   agent_name: string;
   parent_conversation_id: string;
@@ -530,14 +543,29 @@ function resolveSurfaceLocations(
 function readSurfaceRows(dbPath: string): RawSummaryRow[] {
   const db = new DatabaseSync(`${pathToFileURL(dbPath).href}?mode=ro`, { readOnly: true });
   try {
+    const cols = db.prepare("PRAGMA table_info(conversation_summaries)").all() as Array<{ name?: unknown }>;
+    const hasSource = cols.some((c) => c?.name === "source");
     const sql =
       "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, " +
-      "status, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, " +
+      `status, ${hasSource ? "source, " : ""}project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, ` +
       "killed, last_user_input_time, last_user_input_step_index FROM conversation_summaries";
     return db.prepare(sql).all() as unknown as RawSummaryRow[];
   } finally {
     db.close();
   }
+}
+
+export function deriveSessionDisplayTitle(rawTitle: string | undefined, rawPreview: string | undefined): string {
+  const explicit = String(rawTitle ?? "").trim();
+  if (explicit) return explicit;
+  const cleaned = String(rawPreview ?? "")
+    .replace(/<USER_REQUEST>/gi, " ")
+    .replace(/\[Sugent\s+甲方委托书[^\]]*\]/gi, " ")
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[#>*`\-\s]+/, "").trim())
+    .find(Boolean);
+  if (!cleaned) return "";
+  return cleaned.length <= 80 ? cleaned : `${cleaned.slice(0, 79)}…`;
 }
 
 interface ChildRollup {
@@ -708,6 +736,7 @@ export class AntigravityStateReader {
     const sessions: AntigravitySessionSnapshot[] = [];
     const catalog = loadAntigravityProjectCatalog(this.homeDir);
 
+    const byConvId = new Map<string, { snap: AntigravitySessionSnapshot; nativeSurface: AntigravitySurface }>();
     for (const surface of ["app", "cli", "ide"] as const) {
       const { dbPath, annotationsDir } = resolveSurfaceLocations(surface, this.homeDir, this.surfacePaths[surface]);
       if (!fs.existsSync(dbPath)) continue;
@@ -716,11 +745,19 @@ export class AntigravityStateReader {
       const rollups = buildChildRollups(rows);
       for (const row of rows) {
         if (Number(row.nesting_depth ?? 0) !== 0 || toFlagBool(row.killed)) continue;
-        const snap = this.buildRootSnapshot(row, surface, annotationsDir, rollups, cutoverMs, watermarks, catalog, options.previousByUid);
-        sessions.push(snap);
-        this.previousSnapshots.set(snap.uid, snap);
-        if (!snap.volumeOffline) this.lastKnownOnlineByUid.set(snap.uid, snap);
+        const effectiveSurface: AntigravitySurface =
+          surface === "app" && /SOURCE_CLI/i.test(String(row.source ?? "")) ? "cli" : surface;
+        const snap = this.buildRootSnapshot(row, effectiveSurface, annotationsDir, rollups, cutoverMs, watermarks, catalog, options.previousByUid);
+        const existing = byConvId.get(snap.conversationId);
+        if (!existing || (surface === "cli" && existing.nativeSurface === "app")) {
+          byConvId.set(snap.conversationId, { snap, nativeSurface: surface });
+        }
       }
+    }
+    for (const { snap } of byConvId.values()) {
+      sessions.push(snap);
+      this.previousSnapshots.set(snap.uid, snap);
+      if (!snap.volumeOffline) this.lastKnownOnlineByUid.set(snap.uid, snap);
     }
 
     const cadenceEvents = sessions.map(sessionToCadenceEvent).filter((e): e is BridgeFleetCadenceEvent => Boolean(e));
@@ -806,7 +843,7 @@ export class AntigravityStateReader {
       uid, nodeId: this.nodeId, surface, conversationId, projectKey,
       ...(projectId ? { projectId } : {}), projectDisplayName,
       ...(workspaceRoot ? { workspaceRoot } : {}), workspaceUris,
-      title: String(row.title ?? ""), preview: String(row.preview ?? ""), status, notFullyIdle, isRunning, sessionRole,
+      title: deriveSessionDisplayTitle(row.title, row.preview), preview: String(row.preview ?? ""), status, notFullyIdle, isRunning, sessionRole,
       stepCount, lastUserInputStepIndex, ...(lastModifiedMs !== undefined ? { lastModifiedMs } : {}),
       ...(effectiveLastModifiedMs !== undefined ? { effectiveLastModifiedMs } : {}),
       lastModifiedIso, ...(lastUserInputMs !== undefined ? { lastUserInputMs } : {}),

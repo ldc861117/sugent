@@ -259,7 +259,13 @@ export interface EdgeTentacleRunnerOptions {
   scanSessions?: () => ReadonlyArray<EdgeSessionPulseInput>;
   dispatchAntigravity?: (
     cmd: EdgeQueuedCommand,
-  ) => Promise<{ ok: boolean; summary?: string; conversationId?: string }>;
+  ) => Promise<{
+    ok: boolean;
+    summary?: string;
+    conversationId?: string;
+    launchedAsync?: boolean;
+    dispatchSurface?: "desktop_app" | "agy_cli" | "remote_sandbox";
+  }>;
   readRepoDoc?: (
     cmd: EdgeQueuedCommand,
   ) => Promise<{ ok: boolean; summary?: string; docPath?: string; docContent?: string }>;
@@ -2274,7 +2280,7 @@ export class EdgeTentacleRunner {
               const out = await this.opts.dispatchAntigravity(cmd);
               ackBody = {
                 nodeId: this.nodeId,
-                status: out.ok ? "completed" : "failed",
+                status: !out.ok ? "failed" : out.launchedAsync ? "accepted" : "completed",
                 ...(out.summary ? { summary: out.summary } : {}),
                 ...(out.conversationId ? { conversationId: out.conversationId } : {}),
               };

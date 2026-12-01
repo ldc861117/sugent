@@ -37,6 +37,7 @@ describe("Antigravity Local/Cloud Dispatch & Stop-Hang Regression Guards", () =>
     const calls: AgyCliRunParams[] = [];
 
     const disp = new AntigravityDispatcher({
+      homeDir: tmp,
       env: {}, // launchd environment without ANTIGRAVITY_LS_ADDRESS
       allowedWorkspaceRoots: [tmp],
       agyRunner: {
