@@ -29,6 +29,8 @@ export default {
     quietHours: "免打扰",
     quietOn: "已开启免打扰",
     quietOff: "已关闭免打扰",
+    needsConsolidatedLead: "当前共有 {count} 项待拍板决策已统一收口至「需要你」",
+    needsConsolidatedBtn: "前往需要你处理 →",
     coolingLead: "{sec}s 后发往「{peer}」",
     undoNow: "立即撤回",
     undoToast: "已拦下外发消息，对方无感知",

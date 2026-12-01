@@ -36,6 +36,11 @@ import {
   parseWebChatImages,
   type ParsedWebChatImage,
 } from "../sugent/web-chat-images.js";
+import {
+  PRIMARY_WEB_THREAD_ID,
+  isUserWebThreadId,
+  webConversationId,
+} from "../sugent/dialog-threads.js";
 import { SEARCH_PROVIDERS, normalizeSearxUrl, type SearchProvider } from "../agent/search.js";
 import { ConnectionError } from "../agent/accounts.js";
 import { scopeLabel } from "../agent/memory.js";
@@ -157,7 +162,7 @@ class CollectReply implements ReplySession {
   }
 }
 
-function webEvent(botId: string, text: string, images: readonly ParsedWebChatImage[] = []): InboundEvent {
+function webEvent(botId: string, text: string, images: readonly ParsedWebChatImage[] = [], threadId = PRIMARY_WEB_THREAD_ID): InboundEvent {
   const parts: InboundEvent["parts"] = [];
   if (text) parts.push({ type: "text", text });
   for (const img of images) {
@@ -167,14 +172,14 @@ function webEvent(botId: string, text: string, images: readonly ParsedWebChatIma
     id: crypto.randomUUID(),
     channel: "web",
     botId,
-    conversation: { kind: "dm", id: "console" },
+    conversation: { kind: "dm", id: threadId },
     sender: { id: "owner", name: "控制台" },
     parts,
     replyHandle: {},
     receivedAt: Date.now(),
   };
 }
-const consoleConvId = (botId: string) => `${botId}:web:console`;
+const consoleConvId = (botId: string, threadId?: string | null) => webConversationId(botId, threadId).conversationId;
 
 function publicApproval(r: ApprovalRow, store?: Store) {
   const { payload, result, ...rest } = r;
@@ -257,20 +262,20 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
     app.desktop?.notifyCompanion?.({ ...signal });
     return signal;
   };
-  function startLive(botId: string, text: string): LiveTurn {
-    const convId = consoleConvId(botId);
+  function startLive(botId: string, text: string, threadId = PRIMARY_WEB_THREAD_ID): LiveTurn {
+    const convId = consoleConvId(botId, threadId);
     const last = app.store.getConversation(convId) ? (app.store.listMessages(convId, 1).at(-1)?.id ?? 0) : 0;
     return live.start(convId, botId, text, last);
   }
   app.runtime.registerReplier("*", "web", (conv) => {
-    if (conv.id !== consoleConvId(conv.botId)) return undefined;
-    const t = startLive(conv.botId, "");
+    if (conv.channel !== "web" || !isUserWebThreadId(conv.peerId)) return undefined;
+    const t = startLive(conv.botId, "", conv.peerId);
     return { out: t, done: () => live.end(t, "done", { conversationId: conv.id }) };
   });
 
   async function runLive(t: LiveTurn, ev: InboundEvent, out: ReplySession = t): Promise<void> {
     let err: Error | undefined;
-    await app.queue.run(`web:${t.botId}:console`, async () => {
+    await app.queue.run(`web:${t.botId}:${ev.conversation.id}`, async () => {
       try {
         await app.runtime.handle(ev, out, { signal: t.abort.signal });
       } catch (e) {
@@ -288,7 +293,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
     return app.runtime.stop(convId) || n > 0;
   }
   function interceptWeb(ev: InboundEvent): { handled: boolean; ack?: string } {
-    if (eventText(ev).trim().toLowerCase() === "/stop") live.stop(consoleConvId(ev.botId));
+    if (eventText(ev).trim().toLowerCase() === "/stop") live.stop(consoleConvId(ev.botId, ev.conversation.id));
     return app.runtime.interceptReply(ev);
   }
 
@@ -1447,6 +1452,84 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         }
         return send(res, 200, { ok: true, signal });
       }
+      if (sub === "dialogs" && m === "GET") {
+        const botId = String(url.searchParams.get("bot") || "default").trim() || "default";
+        const busySet = new Set<string>([
+          ...live.conversations(),
+          ...app.agent.turnsInProgress.keys(),
+        ]);
+        const pendingByConv = new Map<string, number>();
+        for (const it of app.attention.list()) {
+          if (it.conversationId) pendingByConv.set(it.conversationId, (pendingByConv.get(it.conversationId) ?? 0) + 1);
+        }
+        return send(res, 200, {
+          ok: true,
+          threads: app.stewardService.dialogThreads.listThreads(botId, {
+            includeArchived: url.searchParams.get("includeArchived") === "1",
+            busyConversations: busySet,
+            pendingByConv,
+          }),
+        });
+      }
+      if (sub === "dialogs" && m === "POST") {
+        const b = await readJson(req);
+        const botId = typeof b?.botId === "string" && b.botId.trim() ? b.botId.trim() : "default";
+        const thread = app.stewardService.dialogThreads.createThread({
+          botId,
+          ...(typeof b?.title === "string" ? { title: b.title } : {}),
+          ...(typeof b?.linkedDecisionId === "string" ? { linkedDecisionId: b.linkedDecisionId } : {}),
+          ...(typeof b?.linkedDecisionTitle === "string" ? { linkedDecisionTitle: b.linkedDecisionTitle } : {}),
+        });
+        return send(res, 200, { ok: true, thread });
+      }
+      if (seg[1] === "dialogs" && seg[2] && seg.length === 3) {
+        const threadId = decodeURIComponent(seg[2]);
+        const botId = String(url.searchParams.get("bot") || "default").trim() || "default";
+        if (m === "PATCH") {
+          const b = await readJson(req);
+          const updated = app.stewardService.dialogThreads.updateThread(typeof b?.botId === "string" && b.botId.trim() ? b.botId.trim() : botId, threadId, {
+            ...(typeof b?.title === "string" ? { title: b.title } : {}),
+            ...(typeof b?.archived === "boolean" ? { archived: b.archived } : {}),
+          });
+          if (!updated) throw new HttpError(404, "dialog thread not found");
+          return send(res, 200, { ok: true, thread: updated });
+        }
+        if (m === "DELETE") {
+          const deleted = app.stewardService.dialogThreads.deleteThread(botId, threadId, (convId) => {
+            stopConversation(convId);
+            app.store.clearMessages(convId);
+            app.agent.resetConversation(convId);
+          });
+          if (!deleted) throw new HttpError(400, "cannot delete dialog thread");
+          return send(res, 200, { ok: true });
+        }
+      }
+      if (sub === "decisions" && m === "GET") {
+        return send(res, 200, { ok: true, ...app.decisionHub.listDecisions() });
+      }
+      if (seg[1] === "decisions" && seg[2] && seg.length === 4 && m === "POST") {
+        const decisionId = decodeURIComponent(seg[2]);
+        const op = seg[3];
+        const b = await readJson(req);
+        if (op === "act") {
+          const actionId = typeof b?.actionId === "string" ? b.actionId.trim() : "";
+          if (!actionId) throw new HttpError(400, "actionId is required");
+          const out = await app.decisionHub.act(decisionId, {
+            actionId,
+            ...(typeof b.text === "string" ? { text: b.text } : {}),
+            ...(Array.isArray(b.answers) ? { answers: b.answers } : {}),
+            by: "web",
+          });
+          if (!out.ok && out.error === "DECISION_NOT_FOUND") throw new HttpError(409, tr("web.alreadyHandled"));
+          return send(res, 200, out);
+        }
+        if (op === "discuss") {
+          const botId = typeof b?.botId === "string" && b.botId.trim() ? b.botId.trim() : "default";
+          const out = app.decisionHub.startDiscussion(decisionId, botId);
+          if (!out.ok) throw new HttpError(404, out.error || "DECISION_NOT_FOUND");
+          return send(res, 200, out);
+        }
+      }
       throw new HttpError(404, "not found");
     }
     if (p === "/modelflare" || p === "/modelflare/line") {
@@ -1674,13 +1757,22 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
     if (p === "/agent" && m === "GET") {
       const items = app.attention.list();
       const consoleHead: Record<string, { id: number; at: number; role: string }> = {};
+      const webHeads: Record<string, { id: number; at: number; role: string }> = {};
       for (const b of app.store.listBots()) {
         const conv = app.store.getConversation(consoleConvId(b.id));
-        if (!conv) continue;
-        const last = app.store.listMessages(conv.id, 1).at(-1);
-        if (last) consoleHead[b.id] = { id: last.id, at: last.createdAt, role: last.role };
+        if (conv) {
+          const last = app.store.listMessages(conv.id, 1).at(-1);
+          if (last) consoleHead[b.id] = { id: last.id, at: last.createdAt, role: last.role };
+        }
+        for (const c of app.store.listConversations(b.id)) {
+          if (c.channel !== "web" || !isUserWebThreadId(c.peerId)) continue;
+          const last = app.store.listMessages(c.id, 1).at(-1);
+          if (last) webHeads[c.id] = { id: last.id, at: last.createdAt, role: last.role };
+        }
       }
-      return send(res, 200, { ...app.agent.status(), busy: [...new Set([...live.bots(), ...app.runtime.busyBots()])], background: app.tasks.background(), attention: items.length, needs: app.attention.byBot(items), consoleHead });
+      const agentStatus = app.agent.status();
+      const busyConversations = [...new Set([...live.conversations(), ...app.agent.turnsInProgress.keys()])];
+      return send(res, 200, { ...agentStatus, busy: [...new Set([...live.bots(), ...app.runtime.busyBots()])], busyConversations, background: app.tasks.background(), attention: items.length, needs: app.attention.byBot(items), consoleHead, webHeads });
     }
     if (seg[0] === "channel-accounts") {
       if (seg.length === 1 && m === "GET") return send(res, 200, { accounts: app.channelAccounts() });
@@ -1858,6 +1950,16 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       if (!item) throw new HttpError(409, tr("web.alreadyHandled"));
       if (!(item.actions as string[]).includes(action)) throw new HttpError(400, tr("web.unsupportedAction"));
       const b = await readJson(req);
+      if (id.startsWith("steward:")) {
+        const resAct = await app.decisionHub.act(id, {
+          actionId: action,
+          ...(typeof b.text === "string" ? { text: b.text } : {}),
+          ...(Array.isArray(b.answers) ? { answers: b.answers } : {}),
+          by: "web",
+        });
+        if (!resAct.ok) throw new HttpError(409, resAct.error || tr("web.couldntComplete"));
+        return send(res, 200, { ok: true, items: app.attention.list() });
+      }
       let ok = false;
       if (action === "approve" || action === "deny") ok = app.agent.approvals.decide(item.approvalId!, action === "approve", "web");
       else if (action === "answer") {
@@ -2281,22 +2383,46 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         }
       }
       if (sub === "chat" && m === "GET") {
-        const conv = app.store.getConversation(consoleConvId(id));
-        const turns = live.list(consoleConvId(id));
+        let resolved: { threadId: string; conversationId: string };
+        try {
+          resolved = webConversationId(id, url.searchParams.get("thread"));
+        } catch (err) {
+          throw new HttpError(400, (err as Error).message);
+        }
+        const conv = app.store.getConversation(resolved.conversationId);
+        const turns = live.list(resolved.conversationId);
         const cut = turns[0]?.afterMessageId ?? Infinity;
+        const meta = app.stewardService.dialogThreads.getMeta(id, resolved.threadId);
+        const linkedDecision = meta?.linkedDecisionId
+          ? (() => {
+              const snap = app.decisionHub.listDecisions();
+              const active = snap.items.find((x) => x.id === meta.linkedDecisionId);
+              if (active) return { status: "pending", item: active };
+              const receipt = snap.receipts.find((r) => r.decisionId === meta.linkedDecisionId);
+              return receipt ? { status: "resolved", receipt } : { status: "resolved", title: meta.linkedDecisionTitle || meta.linkedDecisionId };
+            })()
+          : undefined;
         return send(res, 200, {
-          conversationId: consoleConvId(id),
+          threadId: resolved.threadId,
+          conversationId: resolved.conversationId,
           model: conv?.model ?? "",
           messages: conv ? app.store.listMessages(conv.id, 200).filter((x) => x.id <= cut).map(publicMessage) : [],
-          pending: app.store.listApprovals({ status: "pending", conversationId: consoleConvId(id), limit: 50 }).map((r) => publicApproval(r, app.store)),
+          pending: app.store.listApprovals({ status: "pending", conversationId: resolved.conversationId, limit: 50 }).map((r) => publicApproval(r, app.store)),
           live: turns.map((lt) => lt.snapshot()),
           canOpen: !!app.desktop?.openPath,
+          ...(linkedDecision ? { linkedDecision } : {}),
         });
       }
       if (sub === "chat/live" && m === "GET") {
-        const lt = live.get(consoleConvId(id), url.searchParams.get("turn"));
+        let resolved: { threadId: string; conversationId: string };
+        try {
+          resolved = webConversationId(id, url.searchParams.get("thread"));
+        } catch (err) {
+          throw new HttpError(400, (err as Error).message);
+        }
+        const lt = live.get(resolved.conversationId, url.searchParams.get("turn"));
         const out = new SseReply(res);
-        if (!lt) return out.end("done", { conversationId: consoleConvId(id), ended: true });
+        if (!lt) return out.end("done", { conversationId: resolved.conversationId, ended: true });
         out.send("snapshot", lt.snapshot());
         const off = lt.subscribe((e, d) => (e === "done" || e === "error" ? out.end(e, d) : out.send(e, d)));
         res.on("close", off);
@@ -2304,12 +2430,24 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       }
       if (sub === "chat/model" && m === "PUT") {
         const b = await readJson(req);
-        const conv = app.store.ensureConversation(id, "web", "console", "控制台");
+        let resolved: { threadId: string; conversationId: string };
+        try {
+          resolved = webConversationId(id, typeof b.threadId === "string" ? b.threadId : url.searchParams.get("thread"));
+        } catch (err) {
+          throw new HttpError(400, (err as Error).message);
+        }
+        const conv = app.store.ensureConversation(id, "web", resolved.threadId, resolved.threadId === PRIMARY_WEB_THREAD_ID ? "控制台" : "新议题");
         app.store.setConversationModel(conv.id, String(b.model ?? ""));
-        return send(res, 200, { conversationId: conv.id, model: String(b.model ?? "") });
+        return send(res, 200, { threadId: resolved.threadId, conversationId: conv.id, model: String(b.model ?? "") });
       }
       if (sub === "chat" && m === "POST") {
         const b = await readJson(req, MAX_WEB_CHAT_JSON_BODY_BYTES);
+        let resolved: { threadId: string; conversationId: string };
+        try {
+          resolved = webConversationId(id, typeof b.threadId === "string" ? b.threadId : url.searchParams.get("thread"));
+        } catch (err) {
+          throw new HttpError(400, (err as Error).message);
+        }
         const text = String(b.text ?? "").trim();
         let images: ParsedWebChatImage[];
         try {
@@ -2319,16 +2457,23 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           throw err;
         }
         if (!text && images.length === 0) throw new HttpError(400, t("web.emptyText"));
-        const ev = webEvent(id, text, images);
+        app.stewardService.dialogThreads.recordUserMessage(id, resolved.threadId, text);
+        const ev = webEvent(id, text, images, resolved.threadId);
         const intercepted = interceptWeb(ev);
-        if (intercepted.handled) return send(res, 200, { reply: intercepted.ack ?? "", prompts: [] });
+        if (intercepted.handled) return send(res, 200, { reply: intercepted.ack ?? "", prompts: [], threadId: resolved.threadId, conversationId: resolved.conversationId });
         const out = new CollectReply();
-        const lt = startLive(id, text || eventText(ev));
+        const lt = startLive(id, text || eventText(ev), resolved.threadId);
         await runLive(lt, ev, { apply: async (op) => (await lt.apply(op), await out.apply(op)) });
-        return send(res, 200, { reply: out.text, prompts: out.prompts, files: out.files, conversationId: consoleConvId(id) });
+        return send(res, 200, { reply: out.text, prompts: out.prompts, files: out.files, threadId: resolved.threadId, conversationId: resolved.conversationId });
       }
       if (sub === "chat/stream" && m === "POST") {
         const b = await readJson(req, MAX_WEB_CHAT_JSON_BODY_BYTES);
+        let resolved: { threadId: string; conversationId: string };
+        try {
+          resolved = webConversationId(id, typeof b.threadId === "string" ? b.threadId : url.searchParams.get("thread"));
+        } catch (err) {
+          throw new HttpError(400, (err as Error).message);
+        }
         const text = String(b.text ?? "").trim();
         let images: ParsedWebChatImage[];
         try {
@@ -2338,18 +2483,19 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           throw err;
         }
         if (!text && images.length === 0) throw new HttpError(400, t("web.emptyText"));
-        const ev = webEvent(id, text, images);
+        app.stewardService.dialogThreads.recordUserMessage(id, resolved.threadId, text);
+        const ev = webEvent(id, text, images, resolved.threadId);
         const out = new SseReply(res);
         try {
           const intercepted = interceptWeb(ev);
           if (intercepted.handled) {
             if (intercepted.ack) out.send("text", { text: intercepted.ack, final: true, ack: true });
-            return out.end("done", { conversationId: consoleConvId(id) });
+            return out.end("done", { conversationId: resolved.conversationId, threadId: resolved.threadId });
           }
         } catch (e) {
           return out.end("error", { message: (e as Error).message });
         }
-        const lt = startLive(id, text || eventText(ev));
+        const lt = startLive(id, text || eventText(ev), resolved.threadId);
         const off = lt.subscribe((e, d) => (e === "done" || e === "error" ? out.end(e, d) : out.send(e, d)));
         res.on("close", off);
         await runLive(lt, ev);

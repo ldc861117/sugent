@@ -29,6 +29,8 @@ export default {
     quietHours: "Quiet hours",
     quietOn: "Quiet hours enabled",
     quietOff: "Quiet hours disabled",
+    needsConsolidatedLead: "{count} pending decisions are consolidated in Needs you",
+    needsConsolidatedBtn: "Open Needs you →",
     coolingLead: "Sending to “{peer}” in {sec}s",
     undoNow: "Undo now",
     undoToast: "Blocked outbound message; recipient never saw it",

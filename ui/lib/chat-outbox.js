@@ -2,6 +2,13 @@
 
 export const CHAT_DRAFT_KEY_PREFIX = "sugent:chat-draft:";
 export const CHAT_OUTBOX_KEY_PREFIX = "sugent:chat-outbox:";
+
+export function chatScopeKey(botId, threadId) {
+  const b = String(botId || "").trim();
+  const t = String(threadId || "").trim();
+  if (!b) return "";
+  return !t || t === "console" ? b : `${b}:${t}`;
+}
 export const TRANSIENT_GATEWAY_STATUSES = Object.freeze([502, 503, 504]);
 export const DEFAULT_STREAM_RETRY_DELAYS_MS = Object.freeze([1500, 2500, 4000, 5000, 5000, 5000, 5000, 5000]);
 export const DEFAULT_GET_RETRY_DELAYS_MS = Object.freeze([1200, 2500, 4000]);

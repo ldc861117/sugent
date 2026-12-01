@@ -113,28 +113,180 @@ function RuleOpen({ id }) {
   return rule ? html`<${RuleDetail} rule=${rule} onChanged=${load} />` : html`<${Skeleton} w="60%" />`;
 }
 
-/** 主区的「需要你」：每 3 秒看一次；处理掉的那件立刻消失（onChanged 让侧栏的件数也跟上） */
-export function NeedsYouScreen({ multiBot, onChanged, onOpenChat, onRelogin, onOpenBotSettings }) {
+/** 呈批五要素决策卡：前因与来源 · 关联记忆与红线 · 幕僚建议 · 动作后果预览 · 先聊聊 */
+function DecisionCard({ item, multiBot, onAct, onDiscuss, onOpenChat, onOpenHash, onRelogin, onOpenBotSettings }) {
+  const [busy, setBusy] = useState("");
+  const [hovered, setHovered] = useState("");
+  const [openDetail, setOpenDetail] = useState(false);
+  const [customOpen, setCustomOpen] = useState(false);
+  const [customText, setCustomText] = useState(item.initialCustomText || "");
+  const opts = item.options || [];
+  const recId = item.recommendation?.recommendedActionId;
+  const activePreview = (opts.find((o) => o.actionId === hovered) || opts.find((o) => o.actionId === recId) || opts[0])?.consequencePreview || "";
+  const catKey = `needs.categories.${item.category || "approval"}`;
+  const customActionId = item.category === "concierge" ? "edit" : item.category === "ag_pause" ? "opt_1" : "answer";
+
+  const triggerOpt = async (opt) => {
+    if (opt.opensSettingsTab === "connections") return onRelogin?.(item.botId);
+    if (opt.opensSettingsTab === "budget") return onOpenBotSettings?.(item.botId, "budget");
+    if (opt.requiresText && !customText.trim()) return setCustomOpen(true);
+    setBusy(opt.actionId);
+    try { await onAct(item.id, { actionId: opt.actionId, ...(customText.trim() ? { text: customText.trim() } : {}) }); }
+    catch (e) { failed(e); }
+    setBusy("");
+  };
+  const submitCustom = async () => {
+    if (!customText.trim()) return;
+    setBusy("custom");
+    try {
+      await onAct(item.id, { actionId: customActionId, text: customText.trim() });
+      setCustomOpen(false);
+    } catch (e) { failed(e); }
+    setBusy("");
+  };
+  const discuss = async () => {
+    setBusy("discuss");
+    try { await onDiscuss(item); } catch (e) { failed(e); }
+    setBusy("");
+  };
+
+  return html`<article class="sg-decision-card">
+    <div class="sg-decision-head">
+      <div class="sg-decision-title-row">
+        <span class=${`dot ${item.severity === "err" ? "err" : item.severity === "info" ? "ok" : "warn"}`} aria-hidden="true"></span>
+        <span class="badge">${t(catKey)}</span>
+        ${multiBot && html`<span class="badge">${item.botName}</span>`}
+        <strong class="sg-decision-title">${item.title}</strong>
+      </div>
+      <div class="sg-decision-meta">
+        <span class="num">${fmtAgo(item.createdAt)}</span>
+        ${item.whyAndOrigin?.originHash && onOpenHash && html`<button type="button" class="text" onClick=${() => onOpenHash(item.whyAndOrigin.originHash)}>${t("needs.openOrigin")}</button>`}
+        ${item.linkedThreadId && html`<button type="button" class="text" onClick=${() => onOpenChat?.(item.botId, item.linkedThreadId)}>${t("needs.openThread")}</button>`}
+        ${(item.taskId || item.ruleId) && html`<button type="button" class="text" onClick=${() => setOpenDetail((v) => !v)}>${t(openDetail ? "needs.collapse" : item.ruleId ? "needs.viewRule" : "needs.viewTask")}</button>`}
+      </div>
+    </div>
+    <div class="sg-decision-block">
+      <div class="sg-decision-k">${t("needs.whyLabel")} · ${item.whyAndOrigin?.triggerSource || ""}</div>
+      ${item.summary && html`<div class="sg-decision-summary">${item.summary}</div>`}
+      ${(item.whyAndOrigin?.stepsTaken || []).length > 0 && html`<ul class="sg-decision-steps">
+        ${item.whyAndOrigin.stepsTaken.map((s, i) => html`<li key=${i}>${s}</li>`)}
+      </ul>`}
+      ${item.note && html`<div class="sg-card-hint">${item.note}</div>`}
+    </div>
+    ${((item.contextAndGuardrails?.guardrails || []).length > 0 || (item.contextAndGuardrails?.relatedFacts || []).length > 0) && html`<div class="sg-decision-block">
+      <div class="sg-decision-k">${t("needs.contextLabel")}</div>
+      <div class="sg-decision-pills">
+        ${(item.contextAndGuardrails.guardrails || []).map((g, i) => html`<span class="badge warn" key=${`g${i}`}>${g}</span>`)}
+      </div>
+      ${(item.contextAndGuardrails.relatedFacts || []).map((f, i) => html`<div class="sg-decision-fact" key=${`f${i}`}>${f}</div>`)}
+    </div>`}
+    ${item.recommendation?.rationale && html`<div class="sg-decision-rec">
+      <span class="badge ok">${t("needs.recommendBadge")}</span>
+      <span>${item.recommendation.rationale}</span>
+    </div>`}
+    <div class="sg-decision-actions">
+      ${opts.map((opt) => html`<${Button} key=${opt.actionId} variant=${opt.variant === "danger" ? "danger" : opt.recommended || opt.variant === "primary" ? "primary" : undefined}
+        loading=${busy === opt.actionId} disabled=${!!busy}
+        onMouseEnter=${() => setHovered(opt.actionId)} onMouseLeave=${() => setHovered("")}
+        onClick=${() => triggerOpt(opt)}>${opt.label}${opt.reversibleWindowSec ? ` (${t("needs.reversibleHint", { sec: opt.reversibleWindowSec })})` : ""}<//>`)}
+      ${item.allowCustomInput && html`<button type="button" class="btn sm" disabled=${!!busy} onClick=${() => setCustomOpen((v) => !v)}>${t("needs.customEditBtn")}</button>`}
+      <button type="button" class="btn sm" disabled=${!!busy} onClick=${discuss}>${busy === "discuss" ? t("needs.discussingBtn") : t("needs.discussBtn")}</button>
+    </div>
+    ${activePreview && html`<div class="sg-decision-consequence"><span>${t("needs.nextActionLabel")}: </span><span>${activePreview}</span></div>`}
+    ${customOpen && html`<div class="need-reply">
+      <input class="field" placeholder=${item.customInputPlaceholder || t("needs.customPlaceholder")} value=${customText} disabled=${busy === "custom"}
+        onInput=${(e) => setCustomText(e.target.value)} onKeyDown=${(e) => e.key === "Enter" && !e.isComposing && submitCustom()} />
+      <${Button} variant="primary" loading=${busy === "custom"} disabled=${!customText.trim()} onClick=${submitCustom}>${t("needs.submitCustomBtn")}<//>
+    </div>`}
+    ${openDetail && item.taskId && html`<div class="need-detail"><${TaskDetail} task=${{ id: item.taskId, title: item.title, stage: { group: "needs" } }} question=${false} /></div>`}
+    ${openDetail && item.ruleId && html`<div class="need-detail"><${RuleOpen} id=${item.ruleId} /></div>`}
+  </article>`;
+}
+
+
+/** 已决事项执行回执：拍板后保留结果与状态追踪 */
+function ReceiptRow({ receipt, onOpenChat, onOpenHash }) {
+  const cls = receipt.status === "failed" ? "badge err" : receipt.status === "cooling" ? "badge warn" : "badge ok";
+  const stKey = receipt.status === "failed" ? "needs.receiptFailed" : receipt.status === "cooling" ? "needs.receiptCooling" : "needs.receiptSucceeded";
+  return html`<div class="sg-receipt-row">
+    <div class="sg-receipt-main">
+      <div class="sg-decision-title-row">
+        <span class=${cls}>${t(stKey)}</span>
+        <strong>${receipt.title}</strong>
+        <span class="badge">${receipt.actionLabel}</span>
+      </div>
+      <div class="sg-card-hint">${receipt.resultSummary}${receipt.nextStateHint ? ` · ${receipt.nextStateHint}` : ""}</div>
+    </div>
+    <div class="sg-decision-meta">
+      <span class="num">${fmtAgo(receipt.actedAt)}</span>
+      ${receipt.linkedThreadId && html`<button type="button" class="text" onClick=${() => onOpenChat?.("default", receipt.linkedThreadId)}>${t("needs.openThread")}</button>`}
+      ${receipt.targetHash && onOpenHash && html`<button type="button" class="text" onClick=${() => onOpenHash(receipt.targetHash)}>${t("needs.openOrigin")}</button>`}
+    </div>
+  </div>`;
+}
+
+/** 主区的「需要你」：统一参谋呈批台，收口全部待决策事项与执行回执 */
+export function NeedsYouScreen({ multiBot, onChanged, onOpenChat, onOpenHash, onRelogin, onOpenBotSettings }) {
   const [items, setItems] = useState(null);
-  const load = useCallback(() => api("/attention").then((d) => setItems(d.items || [])).catch(() => setItems((v) => v || [])), []);
+  const [receipts, setReceipts] = useState([]);
+  const [showReceipts, setShowReceipts] = useState(true);
+  const load = useCallback(
+    () =>
+      api("/steward/decisions")
+        .then((d) => {
+          setItems(d.items || []);
+          setReceipts(d.receipts || []);
+        })
+        .catch(() => api("/attention").then((d) => setItems(d.items || [])).catch(() => setItems((v) => v || []))),
+    [],
+  );
   useEffect(() => {
     load();
-    const timer = setInterval(() => document.visibilityState === "visible" && load(), 3000);
+    const timer = setInterval(() => document.visibilityState === "visible" && load(), 2500);
     return () => clearInterval(timer);
   }, [load]);
-  const onAct = (it) => async (action, body) => {
-    const d = await api(`/attention/${encodeURIComponent(it.id)}/${action}`, { method: "POST", body });
-    setItems(d.items || []);
+
+  const onAct = async (id, body) => {
+    const d = await api(`/steward/decisions/${encodeURIComponent(id)}/act`, { method: "POST", body });
+    if (Array.isArray(d?.items)) setItems(d.items);
+    if (Array.isArray(d?.receipts)) setReceipts(d.receipts);
+    if (d?.receipt?.resultSummary) toast(d.receipt.resultSummary);
     onChanged?.();
   };
+
+  const onDiscuss = async (item) => {
+    const d = await api(`/steward/decisions/${encodeURIComponent(item.id)}/discuss`, {
+      method: "POST",
+      body: { botId: item.botId },
+    });
+    onChanged?.();
+    if (d?.thread?.threadId) {
+      onOpenChat?.(d.thread.botId || item.botId, d.thread.threadId);
+    }
+  };
+
   return html`<div class="settings needs view" data-screen="needs">
-    <div class="set-head"><h1 class="set-title">${t("needs.title")}</h1></div>
+    <div class="set-head">
+      <h1 class="set-title">${t("needs.title")}</h1>
+      <p class="set-sub">${t("needs.subtitle")}</p>
+    </div>
     <div class="set-body">
       ${!items && html`<div class="list needs-list"><div class="need"><${Skeleton} w="50%" /><${Skeleton} w="70%" /></div></div>`}
       ${items && !items.length && html`<p class="set-none">${t("needs.none")}</p>`}
-      ${items && items.length > 0 && html`<div class="list needs-list">
-        ${items.map((it) => html`<${NeedItem} key=${it.id} item=${it} multiBot=${multiBot} onAct=${onAct(it)} onOpenChat=${onOpenChat} onRelogin=${onRelogin} onOpenBotSettings=${onOpenBotSettings} />`)}
+      ${items && items.length > 0 && html`<div class="sg-decision-list">
+        ${items.map((it) => it.whyAndOrigin
+          ? html`<${DecisionCard} key=${it.id} item=${it} multiBot=${multiBot} onAct=${onAct} onDiscuss=${onDiscuss} onOpenChat=${onOpenChat} onOpenHash=${onOpenHash} onRelogin=${onRelogin} onOpenBotSettings=${onOpenBotSettings} />`
+          : html`<${NeedItem} key=${it.id} item=${it} multiBot=${multiBot} onAct=${(action, body) => onAct(it.id, { actionId: action, ...(body || {}) })} onOpenChat=${onOpenChat} onRelogin=${onRelogin} onOpenBotSettings=${onOpenBotSettings} />`)}
       </div>`}
+      ${receipts.length > 0 && html`<section class="sg-receipts-section">
+        <button type="button" class="sg-receipts-toggle" aria-expanded=${showReceipts} onClick=${() => setShowReceipts((v) => !v)}>
+          <span>${t("needs.receiptsTitle", { count: receipts.length })}</span>
+          <${Icon} name=${showReceipts ? "chevDown" : "chevRight"} size="xs" />
+        </button>
+        ${showReceipts && html`<div class="sg-receipts-list">
+          ${receipts.map((r) => html`<${ReceiptRow} key=${r.receiptId} receipt=${r} onOpenChat=${onOpenChat} onOpenHash=${onOpenHash} />`)}
+        </div>`}
+      </section>`}
     </div>
   </div>`;
 }

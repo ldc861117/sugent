@@ -124,8 +124,12 @@ async function readEvents(req, handlers, opts = {}) {
  * 流式对话。返回 Promise（结束或中止时 resolve）。handlers: text/typing/activity/prompt/file/stopping/done/error。
  * 中止只是不再接收：消息在服务端照常处理（停止要调 /conversations/:id/stop），回来时用 attachChat 接上。
  */
-export function streamChat(botId, text, handlers, signal, images) {
-  const payload = Array.isArray(images) && images.length > 0 ? { text, images } : { text };
+export function streamChat(botId, text, handlers, signal, images, threadId) {
+  const payload = {
+    text,
+    ...(Array.isArray(images) && images.length > 0 ? { images } : {}),
+    ...(threadId ? { threadId } : {}),
+  };
   return readEvents(
     fetchWithGatewayRetry(
       () =>
@@ -151,11 +155,13 @@ export function streamChat(botId, text, handlers, signal, images) {
 }
 
 /** 接上进行中的那条消息（切走再切回、刷新后）：先 snapshot（到目前为止的样子），之后的事件同 streamChat，最后 done */
-export function attachChat(botId, turnId, handlers, signal) {
+export function attachChat(botId, turnId, handlers, signal, threadId) {
+  const qs = new URLSearchParams({ turn: String(turnId || "") });
+  if (threadId) qs.set("thread", String(threadId));
   return readEvents(
     fetchWithTimeout(
       (reqSignal) =>
-        fetch(`/amb/api/bots/${encodeURIComponent(botId)}/chat/live?turn=${encodeURIComponent(turnId)}`, {
+        fetch(`/amb/api/bots/${encodeURIComponent(botId)}/chat/live?${qs.toString()}`, {
           headers: { "x-amb-lang": getLang() },
           signal: reqSignal,
         }),

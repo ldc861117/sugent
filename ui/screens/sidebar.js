@@ -59,21 +59,27 @@ function LowBalance({ account }) {
   </a>`;
 }
 
-export function Sidebar({ bots, botsError, reloadBots, selectedId, view, previews, pending, working, needs = { n: 0, bots: {} }, username, account, drawerMode = false, drawerOpen = false, onCloseDrawer, onNew, onSelect, onNeeds, onSteward, onAtlas, onStudio, onDeleted, onOpenSettings, onBotSettings, onGuide }) {
+export function Sidebar({ bots, botsError, reloadBots, selectedId, view, previews, pending, working, needs = { n: 0, bots: {} }, username, account, dialogs = [], activeThreadId = "console", busyConversations = [], onNewDialog, onSelectDialog, onRenameDialog, onDeleteDialog, drawerMode = false, drawerOpen = false, onCloseDrawer, onNew, onSelect, onNeeds, onSteward, onAtlas, onStudio, onDeleted, onOpenSettings, onBotSettings, onGuide }) {
   const studio = useAvatarStudio(false);
   const [q, setQ] = useState("");
   const [ctx, setCtx] = useState(null); // 行的操作菜单：右键 { bot, x, y }，或者"更多"按钮 { bot, el }
   const [renaming, setRenaming] = useState("");
   const [renameText, setRenameText] = useState("");
+  const [renamingDlg, setRenamingDlg] = useState("");
+  const [renameDlgText, setRenameDlgText] = useState("");
   const [specialistsOpen, setSpecialistsOpen] = useState(false);
   const [legacyMultiBot, setLegacyMultiBot] = useState(() => readLegacyMultiBotPref());
   const [companion, setCompanion] = useState({ supported: false, visible: false });
   const root = useRef(null);
   const searchRef = useRef(null);
   const renameRef = useRef(null);
+  const renameDlgRef = useRef(null);
   useEffect(() => {
     if (renaming) requestAnimationFrame(() => (renameRef.current?.focus(), renameRef.current?.select()));
   }, [renaming]);
+  useEffect(() => {
+    if (renamingDlg) requestAnimationFrame(() => (renameDlgRef.current?.focus(), renameDlgRef.current?.select()));
+  }, [renamingDlg]);
   useEffect(() => {
     const sync = () => setLegacyMultiBot(readLegacyMultiBotPref());
     window.addEventListener(LEGACY_MULTI_BOT_EVENT, sync);
@@ -142,9 +148,43 @@ export function Sidebar({ bots, botsError, reloadBots, selectedId, view, preview
     </div>`}
     <div class="side-list">
       <div class="side-nav-group">
-        <button type="button" class=${`nav-item${view === "chat" ? " sel" : ""}`} onClick=${() => onSelect(primary?.id)}>
-          <${Icon} name="chat" size="md" /><span>${t("steward.nav.chat")}</span>
-        </button>
+        <div class="sg-nav-chat-head">
+          <button type="button" class=${`nav-item sg-nav-chat-btn${view === "chat" && activeThreadId === "console" ? " sel" : ""}`} onClick=${() => onSelect(primary?.id, "console")}>
+            <${Icon} name="chat" size="md" /><span>${t("steward.nav.chat")}</span>
+          </button>
+          ${onNewDialog && html`<${IconButton} icon="plus" iconSize="sm" label=${t("sidebar.newDialog")} onClick=${onNewDialog} />`}
+        </div>
+        ${(dialogs.length > 0 ? dialogs : [{ threadId: "console", conversationId: `${primary?.id || "default"}:web:console`, title: t("sidebar.mainDialog"), isPrimary: true }]).map((d) => {
+          const selDlg = view === "chat" && d.threadId === activeThreadId;
+          const isBusy = Boolean(d.working || busyConversations.includes(d.conversationId));
+          const titleLabel = d.isPrimary ? t("sidebar.mainDialog") : (d.title || t("sidebar.dialogUntitled"));
+          if (renamingDlg === d.threadId) {
+            return html`<div class="sg-dialog-row sel" key=${d.threadId}>
+              <input ref=${renameDlgRef} class="field" value=${renameDlgText} aria-label=${t("sidebar.renameDialog")}
+                onInput=${(e) => setRenameDlgText(e.target.value)}
+                onBlur=${() => { const n = renameDlgText.trim(); setRenamingDlg(""); if (n && n !== titleLabel) onRenameDialog?.(d.threadId, n); }}
+                onKeyDown=${(e) => { if (e.key === "Enter") e.target.blur(); if (e.key === "Escape") { e.stopPropagation(); setRenamingDlg(""); } }} />
+            </div>`;
+          }
+          return html`<div class=${`sg-dialog-row${selDlg ? " sel" : ""}`} key=${d.threadId}>
+            <button type="button" class="sg-dialog-btn" onClick=${() => (onSelectDialog ? onSelectDialog(d.threadId) : onSelect(primary?.id, d.threadId))}>
+              <span class=${`dot ${isBusy ? "ok" : d.linkedDecisionId || d.pendingCount > 0 ? "warn" : "muted"}`} aria-hidden="true"></span>
+              <span class="sg-dialog-title">${titleLabel}</span>
+              ${d.linkedDecisionId && html`<span class="sg-dialog-tag">${t("sidebar.dialogLinkedDecision")}</span>`}
+            </button>
+            ${!d.isPrimary && html`<div class="sg-dialog-actions">
+              <button type="button" class="icon-btn sm" title=${t("sidebar.renameDialog")} aria-label=${t("sidebar.renameDialog")}
+                onClick=${(e) => { e.stopPropagation(); setRenameDlgText(titleLabel); setRenamingDlg(d.threadId); }}><${Icon} name="compose" size="xs" /></button>
+              <button type="button" class="icon-btn sm" title=${t("sidebar.deleteDialog")} aria-label=${t("sidebar.deleteDialog")}
+                onClick=${async (e) => {
+                  e.stopPropagation();
+                  if (await confirmSheet({ title: t("sidebar.deleteDialogTitle", { title: titleLabel }), body: t("sidebar.deleteDialogBody"), confirmLabel: t("common.delete"), danger: true })) {
+                    onDeleteDialog?.(d.threadId);
+                  }
+                }}><${Icon} name="close" size="xs" /></button>
+            </div>`}
+          </div>`;
+        })}
         <button type="button" class=${`nav-item${view === "steward" ? " sel" : ""}`} onClick=${onSteward}>
           <${Icon} name="pulse" size="md" /><span>${t("steward.nav.hub")}</span>
         </button>

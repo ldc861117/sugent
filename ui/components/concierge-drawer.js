@@ -75,8 +75,9 @@ function ConciergeGlobalOverlay() {
   const dispatches = Array.isArray(wb?.pendingDispatches) ? wb.pendingDispatches : [];
   const totalAttention = cards.length + dispatches.length;
 
+  const showFloatingTrigger = false;
   return html`<div>
-    ${!inSettings && html`<button type="button" class="sg-drawer-trigger" title=${t("steward.concierge.pillTitle")} onClick=${() => setOpen(true)}>
+    ${showFloatingTrigger && !inSettings && html`<button type="button" class="sg-drawer-trigger" title=${t("steward.concierge.pillTitle")} onClick=${() => setOpen(true)}>
       <span>${t("steward.concierge.pillLabel")}</span>
       ${totalAttention > 0 && html`<span class="badge count">${totalAttention}</span>`}
     </button>`}

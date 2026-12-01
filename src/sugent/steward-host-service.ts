@@ -245,6 +245,8 @@ import {
   buildAirTokenBridgeMethods,
   type AirTokenOpsToolInput,
 } from "./airtoken-ops-bridge.js";
+import { WebDialogThreadRegistry } from "./dialog-threads.js";
+import type { SugentDecisionHub } from "./decision-hub.js";
 import {
   AutonomousInitiativeLoop,
   executeEnvelopedWebSearchBrief,
@@ -683,6 +685,8 @@ export class SugentStewardHostService {
   readonly envSources: EnvironmentSourceStore;
   readonly fanInReconciler: DeterministicFanInReconciler;
   readonly goalScheduler: GoalPersistentScheduler;
+  readonly dialogThreads: WebDialogThreadRegistry;
+  private decisionHub: SugentDecisionHub | undefined;
   private webSearchPort: HostWebSearchPort | undefined;
   private lastOwnerActivityMs = 0;
   private readonly unsubscribeKgDelta: () => void;
@@ -1095,6 +1099,7 @@ export class SugentStewardHostService {
       atlas: this.atlas,
       atlasOnly: true,
     });
+    this.dialogThreads = new WebDialogThreadRegistry(this.atlas);
     this.llmAgent.attachGateStore(this.atlas);
     opts.conciergeBridge?.attachAtlas(this.atlas);
     this.mindLoop = new EpistemicDigestionLoop({
@@ -4964,6 +4969,33 @@ export class SugentStewardHostService {
     if (op === "think_tank") {
       return this.executeThinkTankOp(String(args.subAction ?? "weekly_brief"), args);
     }
+    if (op === "decision_hub") {
+      if (!this.decisionHub) return { ok: false, errorCode: "DECISION_HUB_UNAVAILABLE" };
+      const subAction = String(args.subAction ?? "list").trim();
+      if (subAction === "list") {
+        const snap = this.decisionHub.listDecisions();
+        return { ok: true, items: snap.items, receipts: snap.receipts.slice(0, 10) };
+      }
+      if (subAction === "inspect") {
+        const decisionId = String(args.decisionId ?? "").trim();
+        const snap = this.decisionHub.listDecisions();
+        const item = snap.items.find((x) => x.id === decisionId);
+        return item ? { ok: true, item } : { ok: false, errorCode: "DECISION_NOT_FOUND" };
+      }
+      if (subAction === "act") {
+        const decisionId = String(args.decisionId ?? "").trim();
+        const actionId = String(args.decisionAction ?? "").trim();
+        if (!decisionId || !actionId) {
+          return { ok: false, errorCode: "MISSING_DECISION_OR_ACTION" };
+        }
+        return this.decisionHub.act(decisionId, {
+          actionId,
+          ...(typeof args.customText === "string" && args.customText.trim() ? { text: args.customText.trim() } : {}),
+          by: "steward_fleet",
+        });
+      }
+      return { ok: false, errorCode: `UNKNOWN_DECISION_SUBACTION:${subAction}` };
+    }
     return { ok: false, errorCode: `UNKNOWN_OP:${op}` };
   }
 
@@ -5587,7 +5619,11 @@ export class SugentStewardHostService {
     });
   }
 
-  buildOwnerAgentBrief(): string {
+  attachDecisionHub(hub: SugentDecisionHub): void {
+    this.decisionHub = hub;
+  }
+
+  buildOwnerAgentBrief(conversationId?: string): string {
     const snap = this.ledger.snapshotForCaller("owner_private");
     const anchors = this.getOwnerDuoAnchors();
     const lessons = this.mindLoop.getCalibratedLessons(4);
@@ -5649,6 +5685,8 @@ export class SugentStewardHostService {
       `- 主理人标准时区：${this.ownerTimeZone}；设置定时消息/提醒请用 rule_create（相对延迟支持 schedule="in 3m"），写入或查询带定时唤醒的待办请用 steward_fleet(action="upsert_todo"|"list_todos", dueAt="in 3m" | "YYYY-MM-DD HH:MM")。`,
       "- 表达自然度铁律：面向主理人的最终回复一律使用清晰自然的人话，禁止裸露内部代码字段名、数据结构名、底层通信细节、原始指令编号（如 `ecmd-*`）或裸退出码，除非主理人明确要求排查技术细节。",
     ].join("\n"));
+    const decisionBrief = conversationId ? this.decisionHub?.buildThreadDecisionPromptContext(conversationId) : "";
+    if (decisionBrief) parts.push(decisionBrief);
     return parts.join("\n\n");
   }
 
