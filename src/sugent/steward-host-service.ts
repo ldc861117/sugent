@@ -36,6 +36,8 @@ import {
   isCloudTargetNodeId,
   planAntigravityDelegation,
   type AntigravityDelegationMode,
+  type PendingCompletionReviewRecord,
+  type PendingDirectorPauseRecord,
 } from "./director-synergy-orchestrator.js";
 import { CausalLedger, resolveUnifiedCausalLedgerDir } from "./causal-ledger.js";
 import { resolveSugentGatewayConfig, selectModelForRole } from "./gateway.js";
@@ -214,6 +216,7 @@ import {
 } from "./weapon-packages.js";
 import {
   EdgeTentacleHub,
+  confirmRepoStatusMarkdownFile,
   readSanitizedGovernanceDocFromRepo,
   redactLocalPaths,
   type EdgeAckCommandInput,
@@ -353,6 +356,7 @@ export interface SugentStewardHostServiceOptions {
   webSearch?: HostWebSearchPort;
   autonomousDailyBudgetUsd?: number;
   autonomousOwnerIdleGraceMs?: number;
+  enableFleetAutoCoding?: boolean;
   timeZone?: string;
   scheduleRulePort?: StewardScheduleRulePort;
   onWakeupScheduleChanged?: () => void;
@@ -475,6 +479,10 @@ export interface StewardWorkbenchSnapshot {
   };
   autonomousInitiative?: AutonomousInitiativeSnapshot;
   p10Exploration?: P10ExplorationSummary;
+  awayBridge?: {
+    pendingPauses: PendingDirectorPauseRecord[];
+    pendingCompletionReviews: PendingCompletionReviewRecord[];
+  };
 }
 
 function writeJsonAtomic600(filePath: string, data: unknown): void {
@@ -727,6 +735,8 @@ export class SugentStewardHostService {
   private readonly pendingOpsCommitmentUpdates = new Map<string, OpsCommitmentStatusUpdate>();
   private readonly recentStewardTurns: Array<{ role: "user" | "assistant"; content: string }> = [];
   private readonly tier0DigestedTurnKeys = new Set<string>();
+  private readonly dispatchedConversationIds = new Set<string>();
+  private readonly pendingConfirmedStatusProjects = new Set<string>();
   private lastLoyalDissent: LoyalDissentAlert | null = null;
 
   constructor(private readonly opts: SugentStewardHostServiceOptions) {
@@ -1118,6 +1128,7 @@ export class SugentStewardHostService {
       dataDir: opts.dataDir,
       atlas: this.atlas,
       mindLoop: this.mindLoop,
+      enableFleetAutoCoding: opts.enableFleetAutoCoding ?? process.env.SUGENT_ENABLE_AUTO_CODING === "1",
       ...(opts.autonomousDailyBudgetUsd !== undefined ? { dailyBudgetUsd: opts.autonomousDailyBudgetUsd } : {}),
       ...(opts.autonomousOwnerIdleGraceMs !== undefined ? { ownerIdleGraceMs: opts.autonomousOwnerIdleGraceMs } : {}),
       nowIso: this.nowIsoFn,
@@ -1681,12 +1692,6 @@ export class SugentStewardHostService {
       ) {
         this.directorSynergy.recordOwnerProxyCorrection({ ownerFeedback: trimmedTurn, nowIso: this.nowIsoFn() });
       }
-      if (
-        synSnap.pendingReleases.length > 0 &&
-        /^(?:发吧|同意上线|批准上线|确认上线|推主线|上线吧)[！!。\s]*$/i.test(trimmedTurn)
-      ) {
-        this.directorSynergy.approvePendingRelease({ approve: true, nowIso: this.nowIsoFn() });
-      }
       const hasPendingVibe = this.vibePipeline
         .listPipelines()
         .some((p) => p.stage === "awaiting_plan_approval" || p.stage === "awaiting_restart_approval");
@@ -1703,6 +1708,25 @@ export class SugentStewardHostService {
           this.recentStewardTurns.push({ role: "user", content: input.text });
           this.recentStewardTurns.push({ role: "assistant", content: replyMsg });
           return { ok: true, intent: "director_pause_reply", reply: replyMsg, workbench: this.getWorkbench(callerDomain) };
+        }
+      }
+      if (
+        !hasPendingVibe &&
+        synSnap.pendingPauses.length === 0 &&
+        synSnap.pendingCompletionReviews.length > 0 &&
+        (/^(?:1|确认|验收|验收通过|通过|ok|同意|没问题)[！!。\s]*$/i.test(trimmedTurn) ||
+          /^(?:2\s*[:：]?\s*[\s\S]+|(?:打回|驳回|返工|继续改|修改|调整|再改|补一|把|将|请把|改成|加上|去掉|删掉|换用|\/revise)\s*[:：,，-]?\s*[\s\S]+)$/i.test(trimmedTurn))
+      ) {
+        const revOut = await this.executeDirectorSynergyOp("respond_completion", { replyText: trimmedTurn });
+        if (revOut.ok && typeof revOut.message === "string") {
+          this.recentStewardTurns.push({ role: "user", content: input.text });
+          this.recentStewardTurns.push({ role: "assistant", content: revOut.message });
+          return {
+            ok: true,
+            intent: revOut.action === "confirmed" ? "director_completion_confirmed" : "director_completion_revise",
+            reply: revOut.message,
+            workbench: this.getWorkbench(callerDomain),
+          };
         }
       }
       if (
@@ -2069,10 +2093,15 @@ export class SugentStewardHostService {
             const mergedFleet = this.getMergedOpsFleetSnapshot();
             const pendingGroupDigests = this.groupScribe.listDigests({ status: "pending_approval" });
             const pubQueue = this.getPublicConciergeQueue();
+            const synSnap = this.directorSynergy.getStatusSnapshot();
             return {
               ...(mergedFleet ? { opsFleet: mergedFleet } : {}),
               ...(pendingGroupDigests.length ? { groupDigests: pendingGroupDigests } : {}),
               ...(pubQueue.length ? { publicConciergeQueue: pubQueue } : {}),
+              awayBridge: {
+                pendingPauses: synSnap.pendingPauses,
+                pendingCompletionReviews: synSnap.pendingCompletionReviews,
+              },
             };
           })()
         : {}),
@@ -3392,19 +3421,41 @@ export class SugentStewardHostService {
     };
   }
 
+  peekPendingConfirmedStatusProjects(): string[] {
+    return Array.from(this.pendingConfirmedStatusProjects);
+  }
+
+  ackConfirmedStatusProjects(projectKeys: readonly string[]): void {
+    for (const k of projectKeys) this.pendingConfirmedStatusProjects.delete(k);
+  }
+
+  private collectDispatchedConversationIds(): Set<string> {
+    const out = new Set<string>(this.dispatchedConversationIds);
+    for (const cmd of this.edgeHub.listCommands({ limit: 100 })) {
+      if (cmd.conversationId) out.add(cmd.conversationId);
+    }
+    return out;
+  }
+
   private processAmbientSessionsAndNotify(
     nodeId: string,
-    projects: ReadonlyArray<{ projectKey: string; displayName?: string; recentSessions?: OpsStewardProjectItem["recentSessions"] }>,
-    opts?: { atIso?: string; unviewedGraceMs?: number },
+    projects: ReadonlyArray<OpsStewardProjectItem>,
+    opts?: { atIso?: string; unviewedGraceMs?: number; ownerAwayFromDesk?: boolean },
   ) {
     const snap = this.ledger.snapshotForCaller("owner_private");
     const out = this.directorSynergy.processAmbientProjectSessions({
       nodeId,
       projects,
       guardrails: snap.guardrails,
+      ownerAwayFromDesk: Boolean(opts?.ownerAwayFromDesk),
+      dispatchedConversationIds: this.collectDispatchedConversationIds(),
+      allowAutoProxy: false,
       nowIso: opts?.atIso ?? this.nowIsoFn(),
       ...(opts?.unviewedGraceMs !== undefined ? { unviewedGraceMs: opts.unviewedGraceMs } : {}),
     });
+    if (out.ownerDecisionCards.length > 0) {
+      this.decisionHub?.invalidateCache();
+    }
     for (const item of out.silentlyAssimilated) {
       this.ingestDomainWorkNode({
         id: `agy:sess:${item.conversationId}`,
@@ -3451,6 +3502,7 @@ export class SugentStewardHostService {
     const ambient = this.processAmbientSessionsAndNotify(input.nodeId, input.projects, {
       atIso: input.atIso,
       unviewedGraceMs: input.unviewedGraceMs,
+      ownerAwayFromDesk: Boolean(input.hostPresence?.ownerAwayFromDesk),
     });
     return { ...res, ...ambient };
   }
@@ -3466,6 +3518,7 @@ export class SugentStewardHostService {
     summary?: string;
     pendingQuestion?: { question: string; options: string[] };
     viewedInWindow?: boolean;
+    ownerAwayFromDesk?: boolean;
     unviewedGraceMs?: number;
     atIso?: string;
   }) {
@@ -3495,7 +3548,7 @@ export class SugentStewardHostService {
           ],
         },
       ],
-      { atIso: nowIso, unviewedGraceMs: graceMs },
+      { atIso: nowIso, unviewedGraceMs: graceMs, ownerAwayFromDesk: input.ownerAwayFromDesk },
     );
     return { ok: true, ...ambient };
   }
@@ -4228,14 +4281,25 @@ export class SugentStewardHostService {
     return this.simStore.flagOnModelSwitch(role, prevModelId, nextModelId, this.nowIsoFn());
   }
 
-  mutateGuardrail(input: Partial<AddGuardrailInput> & { callerDomain?: CallerAccessDomain }): {
+  mutateGuardrail(input: Partial<AddGuardrailInput> & { action?: "add" | "delete"; callerDomain?: CallerAccessDomain }): {
     ok: boolean;
     errorCode?: string;
     message?: string;
     guardrail?: ValueGuardrail;
+    removed?: boolean;
     workbench: StewardWorkbenchSnapshot;
   } {
     const callerDomain = input.callerDomain ?? "owner_private";
+    if (input.action === "delete") {
+      const removed = this.ledger.removeGuardrail(String(input.id ?? ""), this.nowIsoFn());
+      this.decisionHub?.invalidateCache();
+      return {
+        ok: removed,
+        removed,
+        ...(!removed ? { errorCode: "GUARDRAIL_NOT_FOUND", message: "未找到要删除的价值红线/墓碑" } : {}),
+        workbench: this.getWorkbench(callerDomain),
+      };
+    }
     try {
       const guardrail = this.ledger.addGuardrail(
         {
@@ -5060,6 +5124,8 @@ export class SugentStewardHostService {
     if (!ack.ok || ack.idempotent || !ack.command) {
       return { ...ack, deferredToMorning: false, shouldPushNow: false };
     }
+    if (input.conversationId) this.dispatchedConversationIds.add(input.conversationId);
+    if (ack.command.conversationId) this.dispatchedConversationIds.add(ack.command.conversationId);
 
     const cmd = ack.command;
     let finalNotifyText = ack.ownerNotifyText;
@@ -5215,9 +5281,20 @@ export class SugentStewardHostService {
         viewedInWindow: false,
         unviewedGraceMs: 0,
       });
-      if (stopOut.ownerDecisionNotifications.length > 0 && !this.getWorkbench("owner_private").quietHoursActive) {
-        for (const card of stopOut.ownerDecisionNotifications) {
-          void this.opts.notifyOwner?.(card, { urgency: "high", title: "云端研发需拍板" });
+      if (stopOut.ownerDecisionNotifications.length > 0) {
+        if (this.quietHoursActive) {
+          for (const card of stopOut.ownerDecisionNotifications) {
+            this.recordDeferredOwnerNotice({
+              dedupeKey: `remote-stop:${convKey}:${nextStep}`,
+              title: `云端研发待拍板：${params.title}`,
+              summary: card,
+              targetRefId: convKey,
+            });
+          }
+        } else {
+          for (const card of stopOut.ownerDecisionNotifications) {
+            void this.opts.notifyOwner?.(card, { urgency: "high", title: "云端研发需拍板" });
+          }
         }
       }
     };
@@ -5257,14 +5334,16 @@ export class SugentStewardHostService {
       return remoteLaunch;
     }
     if (remoteLaunch.launchedAsync) {
+      const convId = remoteLaunch.conversationId ?? params.conversationId;
+      if (convId) this.dispatchedConversationIds.add(convId);
       this.edgeHub.ackCommand(params.cmdId, {
         nodeId: "cloud-hub",
         status: "accepted",
         summary: "已从云端中枢直连拉起 Antigravity Remote 沙盒，后台流式执行中",
-        ...(remoteLaunch.conversationId || params.conversationId
-          ? { conversationId: remoteLaunch.conversationId ?? params.conversationId }
-          : {}),
+        ...(convId ? { conversationId: convId } : {}),
       });
+    } else if (remoteLaunch.conversationId) {
+      this.dispatchedConversationIds.add(remoteLaunch.conversationId);
     }
     return remoteLaunch;
   }
@@ -5391,6 +5470,38 @@ export class SugentStewardHostService {
     return res;
   }
 
+  private importConfirmedHumanTodos(projectLabel: string, todos: readonly string[], nowIso: string): number {
+    let imported = 0;
+    const todayKey = nowIso.slice(0, 10);
+    for (const raw of todos) {
+      const line = raw.trim();
+      if (!line) continue;
+      const direction: CommitmentItem["direction"] = /^\[等外部/.test(line)
+        ? "waiting_for"
+        : /^\[观察窗/.test(line)
+          ? "expiring"
+          : "i_owe";
+      const dateMatch = /(\d{4}-\d{2}-\d{2})/.exec(line);
+      const dueAt = dateMatch?.[1] ? `${dateMatch[1]}T09:00:00.000Z` : undefined;
+      const status: CommitmentItem["status"] = dateMatch?.[1] && dateMatch[1] > todayKey ? "snoozed" : "open";
+      const id = `todo:status:${crypto.createHash("sha256").update(`${projectLabel}:${line}`).digest("hex").slice(0, 10)}`;
+      this.ledger.upsertCommitment(
+        {
+          id,
+          partition: "work_project",
+          direction,
+          counterpartyOrRef: projectLabel,
+          summary: line.slice(0, 180),
+          status,
+          ...(dueAt ? { dueAt } : {}),
+        },
+        nowIso,
+      );
+      imported += 1;
+    }
+    return imported;
+  }
+
   async executeDirectorSynergyOp(subAction: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (subAction === "status") {
       return {
@@ -5407,6 +5518,7 @@ export class SugentStewardHostService {
         nowIso: this.nowIsoFn(),
       });
       if (!res.ok || !res.pause || !res.relayPrompt) return { ...res };
+      this.decisionHub?.invalidateCache();
 
       const priorCloudCmd = this.edgeHub
         .listCommands({ limit: 50 })
@@ -5468,13 +5580,66 @@ export class SugentStewardHostService {
         nowIso: this.nowIsoFn(),
       });
     }
-    if (subAction === "approve_release") {
-      return this.directorSynergy.approvePendingRelease({
-        ...(typeof args.releaseId === "string" ? { releaseId: args.releaseId } : {}),
-        approve: args.approve !== false,
-        ...(typeof args.replyText === "string" ? { feedback: args.replyText } : {}),
+    if (subAction === "respond_completion" || subAction === "approve_release") {
+      const res = this.directorSynergy.respondToCompletionReview({
+        ...(typeof args.reviewId === "string" ? { reviewId: args.reviewId } : typeof args.releaseId === "string" ? { reviewId: args.releaseId } : {}),
+        ownerReply: String(args.replyText ?? (args.approve === false ? "打回修改" : "1")),
         nowIso: this.nowIsoFn(),
       });
+      if (!res.ok || !res.review) return { ...res };
+      this.decisionHub?.invalidateCache();
+      const rev = res.review;
+      if (res.action === "confirmed") {
+        const nowIso = this.nowIsoFn();
+        const fleetProj = this.getMergedOpsFleetSnapshot()?.projects.find((p) => p.projectKey === rev.projectKey);
+        const targetNodeId = rev.nodeId && !isCloudTargetNodeId(rev.nodeId) ? rev.nodeId : fleetProj?.nodeId || "local-mac";
+        const confirmCmd = this.edgeHub.enqueueCommand({
+          targetNodeId,
+          action: "confirm_repo_status",
+          title: `确认 STATUS.md: ${rev.projectDisplayName}`,
+          projectKey: rev.projectKey,
+          workspaceHint: rev.projectDisplayName,
+        });
+        let localConfirmed = false;
+        let extraTodos: string[] = [];
+        const localRoot = this.getAuthorizedProjectRoots().find(
+          (r) => r.projectKey === rev.projectKey || r.displayName.toLowerCase() === rev.projectDisplayName.toLowerCase(),
+        );
+        if (localRoot) {
+          const cf = confirmRepoStatusMarkdownFile(localRoot.rootPath, { confirmedBy: "owner@wechat", confirmedAtIso: nowIso });
+          localConfirmed = cf.ok;
+          extraTodos = cf.extractedHumanTodos;
+        }
+        const mergedTodos = Array.from(new Set([...rev.extractedHumanTodos, ...extraTodos]));
+        const importedCount = this.importConfirmedHumanTodos(rev.projectDisplayName, mergedTodos, nowIso);
+        this.pendingConfirmedStatusProjects.add(rev.projectKey);
+        return {
+          ...res,
+          confirmCommandId: confirmCmd.id,
+          localConfirmed,
+          importedTodosCount: importedCount,
+          message: `已确认「${rev.projectDisplayName}」STATUS.md${importedCount > 0 ? `，并记入 ${importedCount} 条真人待办` : ""}。`,
+        };
+      }
+      if (res.relayPrompt) {
+        const isRemote = Boolean(rev.nodeId && /(?:remote|cloud)/i.test(rev.nodeId));
+        const command = this.edgeHub.enqueueCommand({
+          targetNodeId: isRemote && this.dispatcher.hasRemoteLauncherAvailable() ? "cloud-hub" : (rev.nodeId || "local-mac"),
+          action: "dispatch_antigravity_resume",
+          title: `验收返工: ${rev.projectDisplayName}`,
+          prompt: res.relayPrompt,
+          ...(isRemote ? { executionTarget: "antigravity_remote_sandbox" as const } : {}),
+          conversationId: rev.conversationId,
+          projectKey: rev.projectKey,
+          workspaceHint: rev.projectDisplayName,
+        });
+        return {
+          ...res,
+          dispatched: { ok: true, command },
+          message: `已将修改意见发回「${rev.projectDisplayName}」原会话继续调整。`,
+        };
+      }
+      return { ...res };
     }
     if (subAction === "audit_closeout") {
       const repos = Array.isArray(args.repos) ? args.repos : [];

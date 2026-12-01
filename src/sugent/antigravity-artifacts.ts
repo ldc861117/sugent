@@ -51,6 +51,7 @@ export interface LiveExecutionPulse {
   pendingPlanApproval?: { planPath: string; summarySnippet: string };
   previewScreenshots?: string[];
   terminalStepError?: string;
+  hasUnansweredPlannerTurn?: boolean;
 }
 
 export type ComprehensionModelPort = (ctx: {
@@ -106,6 +107,38 @@ interface TranscriptTailInfo {
   latestToolNames: string[];
   pendingAskQuestions: PendingAskQuestionItem[];
   terminalStepError?: string;
+  hasUnansweredPlannerTurn?: boolean;
+}
+
+export function extractTrailingPlainTextQuestion(
+  text?: string,
+): { question: string; options: string[] } | undefined {
+  const raw = String(text ?? "").trim();
+  if (!raw) return undefined;
+  const withoutCode = raw.replace(/```[\s\S]*?```/g, " ").trim();
+  if (!withoutCode) return undefined;
+  const marker = /\[SUGENT_ASK_OWNER\]\s*[:：]\s*(.+)/i.exec(withoutCode);
+  if (marker?.[1]) {
+    const q = marker[1].replace(/\s+/g, " ").trim().slice(0, 260);
+    if (q) {
+      return {
+        question: q,
+        options: ["同意 / 按推荐方案继续", "先暂停等我回电脑", "直接回复具体修改意见"],
+      };
+    }
+  }
+  const lines = withoutCode
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const tail = lines.slice(-2).join(" ").replace(/https?:\/\/\S+/g, "").replace(/\s+/g, " ").trim();
+  if (!tail || !/[?？]["”'’）)\]]*$/.test(tail)) return undefined;
+  const clean = tail.slice(-260).trim();
+  if (clean.length < 4) return undefined;
+  return {
+    question: clean,
+    options: ["同意 / 按推荐方案继续", "先暂停等我回电脑", "直接回复具体修改意见"],
+  };
 }
 
 function parseAskQuestionsFromToolCalls(toolCalls: unknown): PendingAskQuestionItem[] {
@@ -137,6 +170,7 @@ function readTranscriptTailInfo(brainDir: string, maxLines = 30): TranscriptTail
     const lines = fs.readFileSync(transcriptPath, "utf8").split("\n").filter(Boolean).slice(-maxLines);
     let lastUserStep = -1;
     let latestAskStep = -1;
+    let latestPlannerStep = -1;
     let latestAskItems: PendingAskQuestionItem[] = [];
     let sawNonErrorDonePlanner = false;
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -176,11 +210,13 @@ function readTranscriptTailInfo(brainDir: string, maxLines = 30): TranscriptTail
       if (!info.latestPlannerText && d.type === "PLANNER_RESPONSE" && content) {
         info.latestPlannerText = content.slice(0, 1200);
         info.latestToolNames = (d.tool_calls ?? []).map((t) => String(t?.name ?? "")).filter(Boolean).slice(0, 5);
+        latestPlannerStep = stepIdx;
       }
     }
     if (latestAskItems.length > 0 && latestAskStep > lastUserStep) {
       info.pendingAskQuestions = latestAskItems;
     }
+    info.hasUnansweredPlannerTurn = latestPlannerStep > lastUserStep;
   } catch {
     return info;
   }
@@ -237,6 +273,7 @@ function collectLiveExecutionPulse(
     ...(rootTail.latestPlannerText ? { latestPlannerText: rootTail.latestPlannerText.replace(/\s+/g, " ").slice(0, 260) } : {}),
     activeChildActivities,
     ...(taskChecklist ? { taskChecklist } : {}),
+    ...(rootTail.hasUnansweredPlannerTurn ? { hasUnansweredPlannerTurn: true } : {}),
     ...(!isRunning && rootTail.pendingAskQuestions.length > 0 ? { pendingAskQuestions: rootTail.pendingAskQuestions } : {}),
     ...(!isRunning && rootTail.terminalStepError ? { terminalStepError: rootTail.terminalStepError } : {}),
   };
@@ -577,6 +614,13 @@ export function inspectSessionPauseAndSummary(
       question: `实施方案已就绪（${pulse.pendingPlanApproval.summarySnippet.slice(0, 80)}），是否批准继续？`,
       options: ["1. 批准开工", "2. 补充修改意见", "3. 暂缓"],
     };
+  } else if (pulse.hasUnansweredPlannerTurn) {
+    const plainQ = extractTrailingPlainTextQuestion(pulse.latestPlannerText);
+    if (plainQ) {
+      runState = "paused_needs_decision";
+      pauseKind = "ask_question";
+      pendingQuestion = plainQ;
+    }
   }
   return {
     runState,

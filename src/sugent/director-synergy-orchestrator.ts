@@ -87,19 +87,20 @@ export interface PendingDirectorPauseRecord {
   ownerReply?: string;
 }
 
-export interface PendingReleaseSignoffRecord {
-  releaseId: string;
+export interface PendingCompletionReviewRecord {
+  reviewId: string;
   conversationId: string;
-  projectKeys: string[];
-  projectDisplayNames: string[];
+  projectKey: string;
+  projectDisplayName: string;
+  nodeId?: string;
   title: string;
-  reasons: string[];
-  threeLineCompletionCard: [string, string, string];
-  previewScreenshots: string[];
+  summaryLine: string;
+  gitSyncLine?: string;
   extractedHumanTodos: string[];
-  proxyDecisionTrail: ProxyDecisionTrailEntry[];
+  threeLineReviewCard: [string, string, string];
   createdAtIso: string;
-  status: "pending" | "approved" | "rejected";
+  status: "pending" | "confirmed" | "revision_requested";
+  ownerFeedback?: string;
 }
 
 export interface MidFlightPauseEvaluation {
@@ -109,16 +110,6 @@ export interface MidFlightPauseEvaluation {
   autoReplyText?: string;
   proxyBasis?: string;
   deduped?: boolean;
-}
-
-export interface CompletionReleaseGateResult {
-  gateOutcome: "bounce_back_to_fix" | "hold_for_owner_signoff" | "auto_ship_and_brief" | "deduped";
-  threeLineCompletionCard: [string, string, string];
-  closeoutAudit: MultiRepoCloseoutAuditResult;
-  releaseRecord?: PendingReleaseSignoffRecord;
-  bounceBackPrompt?: string;
-  coreOrPublicReasons: string[];
-  proxyDecisionTrail: ProxyDecisionTrailEntry[];
 }
 
 export interface ExecutionEnvironmentDecision {
@@ -137,7 +128,7 @@ interface PersistedDirectorSynergyState {
   assimilatedSessionKeys: string[];
   proxyDecisionTrailByConv: Record<string, ProxyDecisionTrailEntry[]>;
   pendingOwnerPauses: Record<string, PendingDirectorPauseRecord>;
-  pendingReleaseSignoffs: Record<string, PendingReleaseSignoffRecord>;
+  pendingCompletionReviews: Record<string, PendingCompletionReviewRecord>;
 }
 
 function writeJsonAtomic600(filePath: string, data: unknown): void {
@@ -218,25 +209,15 @@ export function planAntigravityDelegation(input: {
   const lessonLines = (input.calibratedLessons ?? []).slice(0, 3).map((l) => `- 历史校准：${l}`);
   const repoNames = projects.map((p) => p.displayName || p.projectKey);
 
-  const orchestratorGuidance =
-    mode === "multi_repo_joint"
-      ? "【协同铁律】本任务涉及多仓紧耦合联调。严禁凭空盲拆！请先同屏读取涉事各仓真实代码对齐接口契约，先出联合方案后视需要调遣子代理/Swarm并行施工；禁止生造拼盘项目，收尾时必须逐仓跑通门禁并分别更新各仓 STATUS.md。"
-      : mode === "tasks_queue_teamwork"
-        ? "【协同铁律】请优先按标准四层治理与 TASKS.md 工单契约（领单标 [/] → 跑绿标 [x] 附 CM: → 严禁代勾 [我]/[观察窗]）逐单推进，复杂拆解可启用原生 Plan 与子代理质检。"
-        : mode === "native_plan"
-          ? "【协同铁律】复杂变更请先读码产出 implementation_plan.md 并等待批复，获批后再用子代理/Swarm 实施与全门禁自检。"
-          : "【协同铁律】轻量直改：直接读码修改并跑绿对应测试与 typecheck 后交卷；不得破坏现有注释与未授权边界。";
-
   const clientBriefPrompt = [
-    `[Sugent 甲方委托书 · mode=${mode}] ${cleanTitle}`,
+    `[Sugent 甲方背景与边界简报] ${cleanTitle}`,
     repoNames.length > 0 ? `涉事仓库：${repoNames.join(" + ")}` : "",
     `需求与目标：\n${req}`,
-    orchestratorGuidance,
+    ...(mode === "multi_repo_joint" ? ["【多仓边界】涉事仓库同桌对齐接口契约（严禁凭空盲拆），收尾请逐仓核验并分别更新 STATUS.md。"] : []),
     ...(goalLines.length ? ["【业务对齐】", ...goalLines] : []),
     ...(railLines.length ? ["【不可逾越红线】", ...railLines] : []),
-    ...(lessonLines.length ? ["【经验教训】", ...lessonLines] : []),
-    "【停顿请示约定】若中途遇到架构分叉或关键需求不确定需要主理人拍板，请在最后输出 `[SUGENT_ASK_OWNER]: <单问核心分叉>` 并附上 `1) ... / 2) ...` 选项（若环境已配 SUGENT_HUB_STOP_URL 可同步 POST `/amb/api/steward/edge/session-stop`），绝不盲猜硬做。",
-    "【收尾门禁】完工前必须运行仓库既有 typecheck / test / verify 门禁，确保工作区无半截遗漏后再停下交卷。",
+    ...(lessonLines.length ? ["【主人偏好与历史教训】", ...lessonLines] : []),
+    "【收尾提示】请按仓库既有工程习惯与门禁自主完成规划、实施与验证。",
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -345,10 +326,9 @@ export function auditMultiRepoCloseout(
   };
 }
 
-const DEPARTURE_CUE_RE =
-  /(?:出门|外出|上车|高铁|登机|飞机|去开会|合盖|合上电脑|在路上|通勤|马上走|准备走|快没电|离开电脑)/;
 const EXPLICIT_CLOUD_CUE_RE =
-  /(?:云端(?:任务|沙盒|执行|跑|派单|施工|代理|模式|直发)|antigravity\s*remote|remote[\s_-]?agent|云沙盒|远端沙盒|改走云端|切到云端|用云端|在云端)/i;
+  /(?:云端(?:任务|沙盒|执行|跑|派单|施工|代理|模式|直发)|antigravity\s*remote|remote[\s_-]?agent|云沙盒|远端沙盒|改走云端|切到云端|用云端|在云端|走云端)/i;
+const FORCE_CLOUD_CUE_RE = /(?:强制云端|强行云端|force[\s_-]?cloud)/i;
 const NEGATED_CLOUD_CUE_RE = /(?:不要|别|勿|无需|不用)(?:走|用|跑|派到|切到|在)?云端/;
 const CLOUD_TARGET_NODE_RE = /^(?:cloud-hub|gce-remote|gce-hub|antigravity-remote|remote|cloud|remote-sandbox)$/i;
 
@@ -368,38 +348,13 @@ function extractRemoteProjectSlug(project?: Pick<OpsStewardProjectItem, "project
   return project.displayName;
 }
 
-export function detectImminentOfflineSignal(input: {
+export function detectImminentOfflineSignal(_input: {
   requestText: string;
   recentOwnerTurns?: readonly string[];
   openCommitments?: ReadonlyArray<{ summary: string; dueAt?: string; status: string }>;
   duoProtectedWindows?: readonly string[];
   nowIso: string;
 }): { imminent: boolean; reason?: string } {
-  const combinedText = [input.requestText, ...(input.recentOwnerTurns ?? []).slice(-3)].join("\n");
-  const m = DEPARTURE_CUE_RE.exec(combinedText);
-  if (m) {
-    return { imminent: true, reason: `行程语义信号「${m[0]}」预示电脑即将离线` };
-  }
-  const nowMs = Date.parse(input.nowIso);
-  if (Number.isFinite(nowMs)) {
-    for (const c of input.openCommitments ?? []) {
-      if (c.status !== "open" || !c.dueAt || !/T\d{2}:\d{2}/.test(c.dueAt)) continue;
-      const dueMs = Date.parse(c.dueAt);
-      if (Number.isFinite(dueMs) && dueMs >= nowMs && dueMs - nowMs <= 35 * 60_000) {
-        return { imminent: true, reason: `35 分钟内存在日程待办「${c.summary.slice(0, 28)}」` };
-      }
-    }
-    const nowDate = new Date(nowMs);
-    const nowMin = nowDate.getHours() * 60 + nowDate.getMinutes();
-    for (const win of input.duoProtectedWindows ?? []) {
-      const hm = /(\d{1,2}):(\d{2})/.exec(win);
-      if (!hm) continue;
-      const targetMin = Number(hm[1]) * 60 + Number(hm[2]);
-      if (targetMin >= nowMin && targetMin - nowMin <= 35) {
-        return { imminent: true, reason: `双人约定窗口「${win.slice(0, 24)}」临近，即将离开电脑` };
-      }
-    }
-  }
   return { imminent: false };
 }
 
@@ -416,21 +371,21 @@ export function decideExecutionEnvironment(input: {
   targetNodeId?: string;
   explicitTarget?: "local" | "cloud" | "auto";
 }): ExecutionEnvironmentDecision {
-  const offlineSignal = detectImminentOfflineSignal(input);
-  const imminentOffline = offlineSignal.imminent;
   const projects = input.matchedProjects;
+  const forceCloud = FORCE_CLOUD_CUE_RE.test(input.requestText);
   const explicitCloud =
+    forceCloud ||
     input.explicitTarget === "cloud" ||
     isCloudTargetNodeId(input.targetNodeId) ||
     (input.explicitTarget !== "local" &&
       EXPLICIT_CLOUD_CUE_RE.test(input.requestText) &&
       !NEGATED_CLOUD_CUE_RE.test(input.requestText));
 
-  if (input.explicitTarget === "local" || (input.localNodeOnline && !imminentOffline && !explicitCloud)) {
+  if (input.explicitTarget === "local" || (input.localNodeOnline && !explicitCloud)) {
     return {
       target: "local_antigravity",
       reasonCode: "local_node_online_at_desk",
-      reasonText: "本机在线且无近期外出前兆，直派本地 Antigravity 享全量仓与浏览器视觉走查。",
+      reasonText: "本机在线，直接派发本地 Antigravity 执行。",
       imminentOffline: false,
     };
   }
@@ -449,11 +404,11 @@ export function decideExecutionEnvironment(input: {
       target: "defer_until_local_online",
       reasonCode: "cloud_sandbox_repo_unmounted",
       reasonText: `「${names}」为纯本地或未授权云端沙盒挂载仓库，已挂起等待本机上线后再跑，避免云端空跑报错。`,
-      imminentOffline,
+      imminentOffline: false,
     };
   }
 
-  if (!input.localNodeOnline) {
+  if (!input.localNodeOnline && !forceCloud) {
     const dirtyLocal = projects.filter(
       (p) => (p.gitSync?.dirtyCount ?? 0) > 0 || (p.gitSync?.aheadCount ?? 0) > 0,
     );
@@ -462,8 +417,8 @@ export function decideExecutionEnvironment(input: {
       return {
         target: "defer_dirty_local_protection",
         reasonCode: "dirty_local_disk_protected",
-        reasonText: `检测到本机离线且「${names}」尚有未推送本地改动，已保护现场挂起，避免云端沙盒重写产生冲突。`,
-        imminentOffline,
+        reasonText: `检测到本机离线且「${names}」尚有未推送本地改动，已保护现场挂起，避免云端沙盒重写产生冲突（如需从远端主干另起分支执行，请回复「强制云端」）。`,
+        imminentOffline: false,
       };
     }
   }
@@ -472,17 +427,13 @@ export function decideExecutionEnvironment(input: {
   const remoteProject = extractRemoteProjectSlug(primary);
   return {
     target: "antigravity_remote_sandbox",
-    reasonCode: explicitCloud
-      ? "explicit_cloud_request"
-      : input.localNodeOnline
-        ? "imminent_departure_preempt"
-        : "local_offline_remote_sandbox",
-    reasonText: explicitCloud
-      ? "主理人明确要求走云端执行，直接路由至 Antigravity Remote 云端沙盒。"
-      : input.localNodeOnline
-        ? `${offlineSignal.reason ?? "行程临近离开电脑"}，提前分流至 Antigravity Remote 云端沙盒，合盖不断线且零占 GCE 内存。`
+    reasonCode: explicitCloud ? "explicit_cloud_request" : "local_offline_remote_sandbox",
+    reasonText: forceCloud
+      ? "主理人已明确要求「强制云端」，从远端另起分支交由 Antigravity Remote 云端沙盒执行。"
+      : explicitCloud
+        ? "主理人明确要求走云端执行，直接路由至 Antigravity Remote 云端沙盒。"
         : "本机已合盖离线且远端代码干净，自动切换 Antigravity Remote 云端沙盒独立施工。",
-    imminentOffline,
+    imminentOffline: false,
     ...(remoteProject ? { remoteProject } : {}),
   };
 }
@@ -554,7 +505,7 @@ export class DirectorSynergyOrchestrator {
             assimilatedSessionKeys: Array.isArray(parsed.assimilatedSessionKeys) ? parsed.assimilatedSessionKeys : [],
             proxyDecisionTrailByConv: parsed.proxyDecisionTrailByConv ?? {},
             pendingOwnerPauses: parsed.pendingOwnerPauses ?? {},
-            pendingReleaseSignoffs: parsed.pendingReleaseSignoffs ?? {},
+            pendingCompletionReviews: parsed.pendingCompletionReviews ?? {},
           };
         }
       }
@@ -569,7 +520,7 @@ export class DirectorSynergyOrchestrator {
       assimilatedSessionKeys: [],
       proxyDecisionTrailByConv: {},
       pendingOwnerPauses: {},
-      pendingReleaseSignoffs: {},
+      pendingCompletionReviews: {},
     };
   }
 
@@ -594,6 +545,7 @@ export class DirectorSynergyOrchestrator {
     pulse: LiveExecutionPulse;
     topicKey?: string;
     guardrails?: ReadonlyArray<Pick<ValueGuardrail, "kind" | "statement">>;
+    allowAutoProxy?: boolean;
     nowIso?: string;
   }): MidFlightPauseEvaluation {
     const nowIso = input.nowIso ?? this.nowIsoFn();
@@ -624,7 +576,8 @@ export class DirectorSynergyOrchestrator {
     );
 
     this.state.processedPauseKeys.push(dedupeKey);
-    if (!tightened && !hasTopicContradiction && !isSensitive && (matchedCrystallized || matchedRail)) {
+    const allowAutoProxy = input.allowAutoProxy !== false;
+    if (allowAutoProxy && !tightened && !hasTopicContradiction && !isSensitive && (matchedCrystallized || matchedRail)) {
       const chosenAnswer = options[0] ?? "按既定工程原则直接推进";
       const basis = matchedCrystallized
         ? `命中已结晶先例「${matchedCrystallized.hypothesis}」`
@@ -754,142 +707,116 @@ export class DirectorSynergyOrchestrator {
     };
   }
 
-  evaluateCompletionReleaseGate(input: {
+  recordCompletionReview(input: {
     conversationId: string;
-    stepCount?: number;
+    projectKey: string;
+    projectDisplayName: string;
+    nodeId?: string;
+    stepCount: number;
     title: string;
-    repos: ReadonlyArray<MultiRepoCloseoutRepoInput & { domain?: string }>;
-    changedFiles?: readonly string[];
-    summaryText?: string;
-    previewScreenshots?: readonly string[];
-    rawStatusOrWalkthroughText?: string;
+    summaryLine: string;
+    gitSync?: OpsRepoGitSyncSummary;
+    extractedHumanTodos?: readonly string[];
     nowIso?: string;
-  }): CompletionReleaseGateResult {
+  }): { created: boolean; review?: PendingCompletionReviewRecord } {
     const nowIso = input.nowIso ?? this.nowIsoFn();
-    const closeoutAudit = auditMultiRepoCloseout(input.repos);
-    const proxyDecisionTrail = [...(this.state.proxyDecisionTrailByConv[input.conversationId] ?? [])];
-    const dedupeKey = `${input.conversationId}:${input.stepCount ?? 0}:done`;
-
-    if (input.stepCount && input.stepCount > 0 && this.state.processedCompletionKeys.includes(dedupeKey)) {
-      return {
-        gateOutcome: "deduped",
-        threeLineCompletionCard: [`「${input.title}」已完成交卷（无新增步骤）。`, closeoutAudit.summaryLine, "无需重复操作。"],
-        closeoutAudit,
-        coreOrPublicReasons: [],
-        proxyDecisionTrail,
-      };
+    const dedupeKey = `${input.conversationId}:${input.stepCount}:completion`;
+    if (this.state.processedCompletionKeys.includes(dedupeKey)) {
+      return { created: false };
     }
-
-    if (!closeoutAudit.allCleanAndVerified) {
-      const card: [string, string, string] = [
-        `🔁 「${input.title}」尚未收口干净，已自动打回补齐`,
-        closeoutAudit.summaryLine,
-        "已通知后台会话补跑门禁/提交遗漏仓库后再交卷。",
-      ];
-      return {
-        gateOutcome: "bounce_back_to_fix",
-        threeLineCompletionCard: card,
-        closeoutAudit,
-        bounceBackPrompt: closeoutAudit.bounceBackPrompt,
-        coreOrPublicReasons: [],
-        proxyDecisionTrail,
-      };
-    }
-
-    if (input.stepCount && input.stepCount > 0) this.state.processedCompletionKeys.push(dedupeKey);
-    const coreOrPublic = isCoreOrPublicSurface({
-      projects: input.repos,
-      changedFiles: input.changedFiles,
-      summaryText: input.summaryText,
-    });
-    const screenshots = [...(input.previewScreenshots ?? [])].slice(0, 4);
-    const extractedHumanTodos = extractHumanTodoCandidatesFromText(
-      input.rawStatusOrWalkthroughText ?? input.summaryText ?? "",
-    );
-    const proxyFootnote =
-      proxyDecisionTrail.length > 0
-        ? `（中途代拍 ${proxyDecisionTrail.length} 处：${proxyDecisionTrail.map((t) => `${t.topicKey}→${t.chosenAnswer}`).join("；")}）`
-        : "";
-    const shotHint = screenshots.length > 0 ? `；附 ${screenshots.length} 张预览截图` : "";
-    const todoHint = extractedHumanTodos.length > 0 ? `；含 ${extractedHumanTodos.length} 条待你办事项` : "";
-
-    if (coreOrPublic.required) {
-      const releaseId = `rel-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
-      const card: [string, string, string] = [
-        `✅ 「${input.title}」已改完且全仓门禁通过，停在上线前等你点头`,
-        `必审触发：${coreOrPublic.reasons.join("、")}${shotHint}${todoHint}${proxyFootnote}`,
-        `回复「发吧 / 同意上线」正式推往主线，或直接提修改意见打回。`,
-      ];
-      const releaseRecord: PendingReleaseSignoffRecord = {
-        releaseId,
-        conversationId: input.conversationId,
-        projectKeys: input.repos.map((r) => r.projectKey),
-        projectDisplayNames: input.repos.map((r) => r.displayName || r.projectKey),
-        title: input.title,
-        reasons: coreOrPublic.reasons,
-        threeLineCompletionCard: card,
-        previewScreenshots: screenshots,
-        extractedHumanTodos,
-        proxyDecisionTrail,
-        createdAtIso: nowIso,
-        status: "pending",
-      };
-      this.state.pendingReleaseSignoffs[releaseId] = releaseRecord;
-      this.persist();
-      return {
-        gateOutcome: "hold_for_owner_signoff",
-        threeLineCompletionCard: card,
-        closeoutAudit,
-        releaseRecord,
-        coreOrPublicReasons: coreOrPublic.reasons,
-        proxyDecisionTrail,
-      };
-    }
-
-    this.persist();
+    this.state.processedCompletionKeys.push(dedupeKey);
+    const gs = input.gitSync;
+    const gitSyncLine = gs
+      ? [
+          gs.branch || "main",
+          gs.dirtyCount > 0 ? `未提交 ${gs.dirtyCount}` : "工作区干净",
+          gs.aheadCount > 0 ? `未推 ${gs.aheadCount}` : "",
+          gs.unmergedRemoteBranches?.length ? `待合分支 ${gs.unmergedRemoteBranches.length}` : "",
+        ]
+          .filter(Boolean)
+          .join(" / ")
+      : "状态待核";
+    const todos = Array.from(
+      new Set([
+        ...(input.extractedHumanTodos ?? []),
+        ...extractHumanTodoCandidatesFromText(input.summaryLine),
+      ]),
+    ).slice(0, 6);
+    const todoHint = todos.length > 0 ? `剩余真人待办 ${todos.length} 项；` : "";
+    const reviewId = `rev-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
     const card: [string, string, string] = [
-      `🚀 「${input.title}」全门禁通过，已按常规迭代自动保存并完成上线`,
-      `${closeoutAudit.summaryLine}${shotHint}${todoHint}${proxyFootnote}`,
-      "如需回滚或继续微调，随时告诉我。",
+      `✅ 「${input.projectDisplayName}」跑完待验收：${input.title.slice(0, 48)}`,
+      `进展：${input.summaryLine.slice(0, 88)}（Git：${gitSyncLine}）`,
+      `${todoHint}回「1 / 确认」置 STATUS.md 为 confirmed 并入账；直接回意见续改。`,
     ];
-    return {
-      gateOutcome: "auto_ship_and_brief",
-      threeLineCompletionCard: card,
-      closeoutAudit,
-      coreOrPublicReasons: [],
-      proxyDecisionTrail,
+    const review: PendingCompletionReviewRecord = {
+      reviewId,
+      conversationId: input.conversationId,
+      projectKey: input.projectKey,
+      projectDisplayName: input.projectDisplayName,
+      ...(input.nodeId ? { nodeId: input.nodeId } : {}),
+      title: input.title,
+      summaryLine: input.summaryLine,
+      gitSyncLine,
+      extractedHumanTodos: todos,
+      threeLineReviewCard: card,
+      createdAtIso: nowIso,
+      status: "pending",
     };
+    this.state.pendingCompletionReviews[reviewId] = review;
+    this.persist();
+    return { created: true, review };
   }
 
-  approvePendingRelease(input: {
-    releaseId?: string;
-    approve?: boolean;
-    feedback?: string;
+  respondToCompletionReview(input: {
+    reviewId?: string;
+    ownerReply: string;
     nowIso?: string;
-  } = {}): { ok: boolean; release?: PendingReleaseSignoffRecord; message: string } {
-    const pending = Object.values(this.state.pendingReleaseSignoffs).filter((r) => r.status === "pending");
-    const target = input.releaseId
-      ? this.state.pendingReleaseSignoffs[input.releaseId]
+  }): {
+    ok: boolean;
+    action?: "confirmed" | "revision_requested";
+    review?: PendingCompletionReviewRecord;
+    relayPrompt?: string;
+    errorCode?: string;
+  } {
+    const reply = String(input.ownerReply ?? "").trim();
+    if (!reply) return { ok: false, errorCode: "EMPTY_OWNER_REPLY" };
+    const pending = Object.values(this.state.pendingCompletionReviews).filter((r) => r.status === "pending");
+    const target = input.reviewId
+      ? this.state.pendingCompletionReviews[input.reviewId]
       : pending[pending.length - 1];
     if (!target || target.status !== "pending") {
-      return { ok: false, message: "当前没有待你拍板放行的上线交卷卡。" };
+      return { ok: false, errorCode: "COMPLETION_REVIEW_NOT_FOUND" };
     }
-    const approve = input.approve !== false;
-    target.status = approve ? "approved" : "rejected";
+    const isConfirm = /^(?:1|确认|验收|验收通过|通过|ok|同意|没问题)[！!。\s]*$/i.test(reply);
+    target.status = isConfirm ? "confirmed" : "revision_requested";
+    target.ownerFeedback = reply;
     this.persist();
+    if (isConfirm) {
+      return { ok: true, action: "confirmed", review: { ...target } };
+    }
+    const cleanFeedback = reply.replace(/^(?:2|打回|驳回|返工|继续改|修改|\/revise)[\s:：,，-]*/i, "").trim() || reply;
     return {
       ok: true,
-      release: { ...target },
-      message: approve
-        ? `已放行「${target.title}」（${target.projectDisplayNames.join(" + ")}）上线。`
-        : `已按你的意见驳回「${target.title}」上线${input.feedback ? `：${input.feedback}` : ""}。`,
+      action: "revision_requested",
+      review: { ...target },
+      relayPrompt: `【主理人验收修改意见】针对「${target.title}」，主理人要求继续调整：${cleanFeedback}。请按此修改并跑通验证后汇报。`,
     };
   }
 
   processAmbientProjectSessions(input: {
     nodeId: string;
-    projects: ReadonlyArray<{ projectKey: string; displayName?: string; recentSessions?: ReadonlyArray<EdgeRecentSessionSummary> }>;
+    projects: ReadonlyArray<{
+      projectKey: string;
+      displayName?: string;
+      gitSync?: OpsRepoGitSyncSummary;
+      statusCard?: { nextActions?: string[] };
+      recentSessions?: ReadonlyArray<EdgeRecentSessionSummary>;
+    }>;
     guardrails?: ReadonlyArray<Pick<ValueGuardrail, "kind" | "statement">>;
+    ownerAwayFromDesk?: boolean;
+    dispatchedConversationIds?: ReadonlySet<string>;
+    allowAutoProxy?: boolean;
     nowIso?: string;
     unviewedGraceMs?: number;
   }): {
@@ -910,23 +837,50 @@ export class DirectorSynergyOrchestrator {
       for (const s of proj.recentSessions ?? []) {
         if (!s.conversationId || s.runState === "running") continue;
         const sessKey = `${s.conversationId}:${s.stepCount}`;
+        const isRemoteNode = /(?:remote|cloud)/i.test(s.nodeId || input.nodeId);
+        const isDispatched = Boolean(input.dispatchedConversationIds?.has(s.conversationId));
+        const shouldNotify = isDispatched || isRemoteNode || Boolean(input.ownerAwayFromDesk);
         if (s.runState === "idle_completed") {
+          const summary = s.latestSummarySnippet || s.taskProgressText || s.title || "已完成本轮推进";
           if (!this.state.assimilatedSessionKeys.includes(sessKey)) {
             this.state.assimilatedSessionKeys.push(sessKey);
             dirty = true;
-            const summary = s.latestSummarySnippet || s.taskProgressText || s.title || "已完成本轮推进";
             silentlyAssimilated.push({ projectKey: proj.projectKey, projectDisplayName: displayName, conversationId: s.conversationId, title: s.title, summary });
           }
+          if (shouldNotify) {
+            const todos = extractHumanTodoCandidatesFromText((proj.statusCard?.nextActions ?? []).join("\n"));
+            const rev = this.recordCompletionReview({
+              conversationId: s.conversationId,
+              projectKey: proj.projectKey,
+              projectDisplayName: displayName,
+              nodeId: s.nodeId || input.nodeId,
+              stepCount: s.stepCount,
+              title: s.title,
+              summaryLine: summary,
+              gitSync: proj.gitSync,
+              extractedHumanTodos: todos,
+              nowIso,
+            });
+            if (rev.created && rev.review) {
+              ownerDecisionCards.push({
+                projectKey: proj.projectKey,
+                projectDisplayName: displayName,
+                conversationId: s.conversationId,
+                pauseId: rev.review.reviewId,
+                cardText: rev.review.threeLineReviewCard.join("\n"),
+              });
+            }
+          }
           continue;
         }
-        if (s.viewedInWindow) {
+        if (s.viewedInWindow && !input.ownerAwayFromDesk && !isDispatched) {
           if (!this.state.assimilatedSessionKeys.includes(sessKey)) {
             this.state.assimilatedSessionKeys.push(sessKey);
             dirty = true;
           }
           continue;
         }
-        if (s.lastModifiedMs !== undefined && nowMs - s.lastModifiedMs < graceMs) {
+        if (!input.ownerAwayFromDesk && !isDispatched && !isRemoteNode && s.lastModifiedMs !== undefined && nowMs - s.lastModifiedMs < graceMs) {
           continue;
         }
         const q = s.pendingQuestion ?? {
@@ -941,6 +895,7 @@ export class DirectorSynergyOrchestrator {
           pulse: { isRunning: false, stepCount: s.stepCount, activeSubagentCount: s.activeSubagentCount, runningTaskSnippets: [], activeChildActivities: [], pendingAskQuestions: [{ question: q.question, options: q.options }], ...(s.previewScreenshots?.length ? { previewScreenshots: s.previewScreenshots } : {}) },
           ...(s.runState === "error_blocked" ? { topicKey: "session_error_blocked" } : {}),
           guardrails: input.guardrails,
+          allowAutoProxy: input.allowAutoProxy ?? false,
           nowIso,
         });
         if (evalRes.decision === "auto_proxy_resume" && evalRes.autoReplyText) {
@@ -958,7 +913,7 @@ export class DirectorSynergyOrchestrator {
     return {
       tightenedTopics: { ...this.state.tightenedTopics },
       pendingPauses: Object.values(this.state.pendingOwnerPauses).filter((p) => p.status === "pending"),
-      pendingReleases: Object.values(this.state.pendingReleaseSignoffs).filter((r) => r.status === "pending"),
+      pendingCompletionReviews: Object.values(this.state.pendingCompletionReviews).filter((r) => r.status === "pending"),
       proxyTrails: { ...this.state.proxyDecisionTrailByConv },
     };
   }

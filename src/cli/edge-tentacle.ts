@@ -9,6 +9,8 @@ import { AntigravityDispatcher } from "../sugent/antigravity-dispatcher.js";
 import { CausalLedger } from "../sugent/causal-ledger.js";
 import {
   EdgeTentacleRunner,
+  confirmRepoStatusMarkdownFile,
+  probeLocalHostPresence,
   readSanitizedGovernanceDocFromRepo,
   scanLocalProjectsForEdge,
   type EdgeProjectPulseItem,
@@ -251,6 +253,9 @@ export async function runEdgeTentacleMain(
     env: runtimeEnv,
   });
 
+  const awayIdleThresholdMs =
+    Math.max(10, Number.parseInt(runtimeEnv.SUGENT_AWAY_IDLE_SEC || "180", 10) || 180) * 1_000;
+
   const postRemoteSessionStop = async (cmd: EdgeQueuedCommand, bg: {
     ok: boolean;
     conversationId?: string;
@@ -293,6 +298,7 @@ export async function runEdgeTentacleMain(
           runState: bg.runState,
           summary: bg.summary,
           ...(bg.pendingQuestion ? { pendingQuestion: bg.pendingQuestion } : {}),
+          ownerAwayFromDesk: probeLocalHostPresence({ awayIdleThresholdMs }).ownerAwayFromDesk,
           viewedInWindow: false,
           unviewedGraceMs: 0,
         }),
@@ -313,6 +319,7 @@ export async function runEdgeTentacleMain(
         projectsRootDirs: cfg.projectsDirs,
         homeDir,
         intervalMs: cfg.intervalSec * 1_000,
+        probeHostPresence: () => probeLocalHostPresence({ awayIdleThresholdMs }),
         scanSessions: () => stateReader.scan().sessions,
         onCycle: (cycle) => {
           if (cfg.once) return;
@@ -406,6 +413,20 @@ export async function runEdgeTentacleMain(
             summary: `已读取 ${readRes.docPath}`,
             docPath: readRes.docPath,
             docContent: readRes.content,
+          };
+        },
+        confirmRepoStatus: async (cmd) => {
+          const ws = resolveWorkspacePathForCommand(cmd, cfg.projectsDirs);
+          if (!ws) return { ok: false, summary: "WORKSPACE_NOT_FOUND" };
+          const out = confirmRepoStatusMarkdownFile(ws, {
+            confirmedBy: "owner@wechat",
+            confirmedAtIso: new Date().toISOString(),
+          });
+          return {
+            ok: out.ok,
+            summary: out.ok
+              ? `已确认 ${path.basename(ws)} STATUS.md（提取 ${out.extractedHumanTodos.length} 条真人待办）`
+              : (out.error ?? "CONFIRM_STATUS_FAILED"),
           };
         },
       });

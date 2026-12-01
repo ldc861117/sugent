@@ -223,33 +223,38 @@ describe("Wave P7: Director-Mode Synergy, Multi-Repo Guard, Dynamic Proxy & Remo
     });
     expect(tightenedRes.decision).toBe("ask_owner");
     expect(tightenedRes.pauseRecord?.threeLineAskCard[0]).toContain("第 9 步");
-    const autoShip = orch.evaluateCompletionReleaseGate({
-      conversationId: "conv-pause-1",
-      stepCount: 10,
-      title: "清理内部工具脚本日志",
-      repos: [{ projectKey: "repo:org/internal-scripts", displayName: "internal-scripts", domain: "infra_tools", gitSync: { branch: "main", dirtyCount: 0, aheadCount: 0, behindCount: 0, needsAttention: false }, verificationPassed: true }],
-      changedFiles: ["scripts/format-logs.mjs"],
-    });
-    expect(autoShip.gateOutcome).toBe("auto_ship_and_brief");
-    expect(autoShip.threeLineCompletionCard[1]).toContain("中途代拍 1 处");
-
-    const holdPublic = orch.evaluateCompletionReleaseGate({
+    const review = orch.recordCompletionReview({
       conversationId: "conv-pub-1",
+      projectKey: "repo:org/andy-web",
+      projectDisplayName: "Andy-web",
       stepCount: 20,
       title: "重构首页视觉展示",
-      repos: [{ projectKey: "repo:org/andy-web", displayName: "Andy-web", domain: "content_brand", gitSync: { branch: "main", dirtyCount: 0, aheadCount: 1, behindCount: 0, needsAttention: true }, verificationPassed: true }],
-      changedFiles: ["src/pages/Home.tsx"],
-      previewScreenshots: [path.join(brainDir, "preview-ui.png")],
-      rawStatusOrWalkthroughText: "- [我] 浏览器看一眼新首页视觉",
+      summaryLine: "已修改 src/pages/Home.tsx 并完成构建校验",
+      gitSync: { branch: "main", dirtyCount: 0, aheadCount: 1, behindCount: 0, needsAttention: true },
+      extractedHumanTodos: ["[我] 浏览器看一眼新首页视觉"],
     });
-    expect(holdPublic.gateOutcome).toBe("hold_for_owner_signoff");
-    expect(holdPublic.releaseRecord?.extractedHumanTodos).toEqual(["[我] 浏览器看一眼新首页视觉"]);
-    const approved = orch.approvePendingRelease({ releaseId: holdPublic.releaseRecord!.releaseId, approve: true });
-    expect(approved.ok).toBe(true);
-    expect(approved.release?.status).toBe("approved");
+    expect(review.created).toBe(true);
+    expect(review.review?.threeLineReviewCard[0]).toContain("Andy-web");
+    expect(review.review?.extractedHumanTodos).toEqual(["[我] 浏览器看一眼新首页视觉"]);
+    const confirmed = orch.respondToCompletionReview({ reviewId: review.review!.reviewId, ownerReply: "1" });
+    expect(confirmed.ok).toBe(true);
+    expect(confirmed.action).toBe("confirmed");
+
+    const review2 = orch.recordCompletionReview({
+      conversationId: "conv-pub-2",
+      projectKey: "repo:org/andy-web",
+      projectDisplayName: "Andy-web",
+      stepCount: 12,
+      title: "调整首页字号",
+      summaryLine: "已更新字号样式",
+    });
+    const revised = orch.respondToCompletionReview({ reviewId: review2.review!.reviewId, ownerReply: "把首页字体调大一点" });
+    expect(revised.ok).toBe(true);
+    expect(revised.action).toBe("revision_requested");
+    expect(revised.relayPrompt).toContain("把首页字体调大一点");
   });
 
-  it("P7.4 predicts imminent departure for Antigravity Remote sandbox, protects dirty offline local repos, and wires DSH director_synergy", async () => {
+  it("P7.4 routes deterministically by online status and explicit cloud cues, protects dirty offline local repos, and wires DSH director_synergy", async () => {
     const repoClean: OpsStewardProjectItem = {
       projectKey: "repo:org/sugent",
       displayName: "sugent",
@@ -257,16 +262,34 @@ describe("Wave P7: Director-Mode Synergy, Multi-Repo Guard, Dynamic Proxy & Remo
       tier: 2,
       gitSync: { branch: "main", dirtyCount: 0, aheadCount: 0, behindCount: 0, needsAttention: false },
     };
-    const preemptEnv = decideExecutionEnvironment({
+    const localOnlineEnv = decideExecutionEnvironment({
       requestText: "我马上出门上高铁了，帮我重构一下队列并跑全套测试",
       delegationMode: "native_plan",
       localNodeOnline: true,
       matchedProjects: [repoClean],
       nowIso: "2026-11-29T10:00:00+08:00",
     });
-    expect(preemptEnv.target).toBe("antigravity_remote_sandbox");
-    expect(preemptEnv.imminentOffline).toBe(true);
-    expect(preemptEnv.remoteProject).toBe("org/sugent");
+    expect(localOnlineEnv.target).toBe("local_antigravity");
+    expect(localOnlineEnv.imminentOffline).toBe(false);
+
+    const explicitCloudEnv = decideExecutionEnvironment({
+      requestText: "走云端重构队列并跑全套测试",
+      delegationMode: "native_plan",
+      localNodeOnline: true,
+      matchedProjects: [repoClean],
+      nowIso: "2026-11-29T10:00:00+08:00",
+    });
+    expect(explicitCloudEnv.target).toBe("antigravity_remote_sandbox");
+    expect(explicitCloudEnv.remoteProject).toBe("org/sugent");
+
+    const forceCloudDirtyEnv = decideExecutionEnvironment({
+      requestText: "强制云端继续修 bug",
+      delegationMode: "fast_fix",
+      localNodeOnline: false,
+      matchedProjects: [{ ...repoClean, gitSync: { branch: "main", dirtyCount: 3, aheadCount: 1, behindCount: 0, needsAttention: true } }],
+      nowIso: "2026-11-29T10:00:00+08:00",
+    });
+    expect(forceCloudDirtyEnv.target).toBe("antigravity_remote_sandbox");
 
     const dirtyOfflineEnv = decideExecutionEnvironment({
       requestText: "继续修 bug",

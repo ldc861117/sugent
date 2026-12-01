@@ -3,20 +3,20 @@ status_version: 1
 project: sugent
 review_state: pending_review
 updated_by: agent@local-mac
-updated_at: "2026-12-01T15:37:00+08:00"
+updated_at: "2026-12-01T16:30:00+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
 
 ## 阶段目标
 
-合入桌面直连边车桥与防假完工并巩固线上极速体验
+收口离座对讲闭环、Needs you 验收签批与 GCE 懒加载保稳
 
 ## 最近完成
 
-- 优化 `GET /agent`、`GET /steward/dialogs`、`GET /steward/decisions` 耗时至百毫秒级并上线 `New dialog` 乐观秒开（PR #8/#9，已滚动更新 `sugent-gce-hub`）。
-- 新增官方 Sidecar 本地桌面桥（`src/sugent/antigravity-desktop-bridge.ts`、`src/cli/antigravity-desktop-sidecar.ts`）与 `edge:desktop-sidecar:install`，按精确目录匹配项目 ID 并代理桌面 `ConversationService` / `agentapi`，本地派单直接进桌面会话列表。
-- 加固 `agy` CLI 权限同步与退出口 0 假完工拦截、`ERROR` 步识别、`error_blocked` 零延迟通知及测试沙盒隔离，通过 `typecheck`、`test:sugent` 与 `verify:sugent` 第 50 节门禁。
+- 合入 PR #10（`a6e9581`）并安装本机 `sugent-desktop-bridge` Sidecar，打通 Antigravity 桌面直连、CLI 权限同步与假完工拦截。
+- 完成 Wave P11 精选合入（PR #11）：下线 `manage_vibe_coding`、新增 macOS `ioreg` 离席检测与文本末尾提问识别、`Needs you` 完工待验收直批 `STATUS.md` + 入账 `[我]` 待办、关闭默认后台自动改码（`enableFleetAutoCoding=false`）、开启 `SUGENT_LAZY_DSH=1` 并保留 `1536m` 内存安全红线，清理冗余 `sugent-refocus-wt` 工作树。
+- 修复 `GET /agent`、`GET /steward/dialogs`、`GET /steward/decisions` 百毫秒响应并上线 `Chat +` 并行多对话与 `Needs you` 决策闭环（PR #8/#9）。
 
 ## 在途
 
@@ -24,7 +24,7 @@ confirmed_at: ""
 
 ## 下一步
 
-1. [我] 启用桌面直连边车后在 Antigravity 与线上 Web 控制台实测派单、`Chat +` 并行对话及 `Needs you` 闭环
+1. [我] 在线上 Web 控制台实测 `Chat +` 并行多对话、`Needs you` 完工验收签批及本机离席 3 分钟自动微信对讲闭环
 2. [我·2026-12-02] 养号满期当天拿备用手机扫一次二维码确认登录助理微信号（关联 P3.7）
 
 ## 卡点

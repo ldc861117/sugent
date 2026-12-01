@@ -55,6 +55,8 @@ export type StewardConversationIntent =
   | "holistic_portrait"
   | "earnest_pushback"
   | "director_pause_reply"
+  | "director_completion_confirmed"
+  | "director_completion_revise"
   | "curiosity_deep_dive"
   | "autonomous_escalation_reply"
   | "dropzone"
