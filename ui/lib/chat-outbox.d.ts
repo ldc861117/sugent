@@ -1,5 +1,6 @@
 export const CHAT_DRAFT_KEY_PREFIX: string;
 export const CHAT_OUTBOX_KEY_PREFIX: string;
+export function chatScopeKey(botId: string, threadId?: string | null): string;
 export const TRANSIENT_GATEWAY_STATUSES: readonly number[];
 export const DEFAULT_STREAM_RETRY_DELAYS_MS: readonly number[];
 export const DEFAULT_GET_RETRY_DELAYS_MS: readonly number[];

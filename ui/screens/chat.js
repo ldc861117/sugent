@@ -15,6 +15,7 @@ import {
   DEFAULT_STOP_REQUEST_TIMEOUT_MS,
   DEFAULT_STOP_SETTLE_TIMEOUT_MS,
   attachServerTrailingRetry,
+  chatScopeKey,
   clearChatOutbox,
   enqueueChatOutbox,
   isSseStreamStalledError,
@@ -232,8 +233,13 @@ function ErrorNotice({ text, onRetry, onFixKey }) {
     ${onRetry && html`<button type="button" class="btn" onClick=${onRetry}>${t("common.retry")}</button>`}`}>${auth ? t("chat.error.authInvalid") : text}<//>`;
 }
 
-export function ChatScreen({ bot, models, modelsError, reloadModels, defaultModel, infoOpen, onToggleInfo, mobileNavOpen = false, onOpenNav, navBtnRef, onWorking, onOpenSettings, onOpenBotSettings, onBotUpdated, pending = 0, serverBusy = false, serverConsoleHead = null }) {
+export function ChatScreen({ bot, threadId = "console", models, modelsError, reloadModels, defaultModel, infoOpen, onToggleInfo, mobileNavOpen = false, onOpenNav, navBtnRef, onWorking, onOpenNeeds, onDialogActivity, onOpenSettings, onOpenBotSettings, onBotUpdated, pending = 0, serverBusy = false, serverConsoleHead = null }) {
+  const activeThread = threadId || "console";
+  const scopeKey = chatScopeKey(bot.id, activeThread);
+  const resolvedConvId = `${bot.id}:web:${activeThread}`;
   const [items, setItems] = useState(null);
+  const [linkedDecision, setLinkedDecision] = useState(null);
+  const [decisionBusy, setDecisionBusy] = useState(false);
   const [convModel, setConvModel] = useState("");
   const [text, setText] = useState("");
   const [pendingImages, setPendingImages] = useState([]);
@@ -293,7 +299,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   useEffect(() => {
     if (!fillReq || fillReq.at < born.current) return;
     setText(fillReq.text);
-    writeChatDraft(bot.id, fillReq.text);
+    writeChatDraft(scopeKey, fillReq.text);
     setSlashOff(true);
     requestAnimationFrame(() => {
       ta.current?.focus();
@@ -310,7 +316,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       }
       try { sessionStorage.removeItem("sugent-handoff-draft"); } catch { /* ignore */ }
       setText(draft);
-      writeChatDraft(bot.id, draft);
+      writeChatDraft(scopeKey, draft);
       setSlashOff(true);
       requestAnimationFrame(() => {
         ta.current?.focus();
@@ -321,7 +327,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     try { stored = sessionStorage.getItem("sugent-handoff-draft") || ""; } catch { /* ignore */ }
     if (stored) applyDraft(stored);
     else {
-      const savedDraft = readChatDraft(bot.id);
+      const savedDraft = readChatDraft(scopeKey);
       setText(savedDraft);
       if (savedDraft) requestAnimationFrame(() => autoGrow(ta.current));
     }
@@ -329,16 +335,17 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     const onHandoff = (e) => applyDraft(e?.detail?.draftText, e?.detail?.hash);
     window.addEventListener("sugent:handoff-draft", onHandoff);
     return () => window.removeEventListener("sugent:handoff-draft", onHandoff);
-  }, [bot.id]);
+  }, [bot.id, scopeKey]);
 
   // ended：刚接着的那条消息结束了 { since, ms }，存下的回复照样显示"用时"（和一直停在这页时一样）
   const load = useCallback(async (ended) => {
     try {
-      const d = await api(`/bots/${encodeURIComponent(bot.id)}/chat`);
+      const d = await api(`/bots/${encodeURIComponent(bot.id)}/chat?thread=${encodeURIComponent(activeThread)}`);
       if (!mounted.current) return;
-      convId.current = d.conversationId || "";
+      convId.current = d.conversationId || resolvedConvId;
       setConvModel(d.model || "");
       setCanOpen(!!d.canOpen);
+      setLinkedDecision(d.linkedDecision || null);
       const list = attachServerTrailingRetry(toItems(d.messages || []), d.messages || []);
       const reply = ended && list.findLast((x) => x.role !== "user");
       if (reply && reply.at >= ended.since) reply.workedMs = ended.ms;
@@ -350,7 +357,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       turns.forEach((t, i) => list.push(...liveItems(t, i === 0 ? cards : [])));
       if (!turns.length && !following.current) list.push(...cards);
       const activeLocalOutboxIds = following.current?.outboxId ? [following.current.outboxId] : [];
-      const { extraItems } = reconcileChatOutbox(bot.id, {
+      const { extraItems } = reconcileChatOutbox(scopeKey, {
         messages: d.messages || [],
         live: serverLive,
         activeLocalOutboxIds,
@@ -362,7 +369,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       if (turns.length) attachRef.current(turns[0]);
     } catch (e) {
       if (mounted.current) {
-        const { extraItems } = reconcileChatOutbox(bot.id, {
+        const { extraItems } = reconcileChatOutbox(scopeKey, {
           messages: [],
           live: [],
           activeLocalOutboxIds: following.current?.outboxId ? [following.current.outboxId] : [],
@@ -372,7 +379,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
         setLoadErr(isTransientGatewayError(e) ? t("chat.error.gatewayUnavailable") : e.message);
       }
     }
-  }, [bot.id]);
+  }, [bot.id, activeThread, resolvedConvId, scopeKey]);
 
   useEffect(() => {
     mounted.current = true;
@@ -405,7 +412,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
 
   const loadTasks = useCallback(
     () =>
-      api(`/tasks?conversation=${encodeURIComponent(`${bot.id}:web:console`)}&limit=20`)
+      api(`/tasks?conversation=${encodeURIComponent(resolvedConvId)}&limit=20`)
         .then((d) => {
           if (!mounted.current) return;
           const list = d.tasks || [];
@@ -415,7 +422,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
           if (finished && !following.current) load();
         })
         .catch(() => {}),
-    [bot.id, load],
+    [resolvedConvId, load],
   );
   const tasksWorking = tasks.some((t) => t.stage.group === "working");
   useEffect(() => {
@@ -573,7 +580,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     stick.current = true;
     let stalled = false;
     let forceStopped = false;
-    const finalText = await follow("a" + t.id, t.id, (h, signal) => attachChat(bot.id, t.id, h, signal), undefined, {
+    const finalText = await follow("a" + t.id, t.id, (h, signal) => attachChat(bot.id, t.id, h, signal, activeThread), undefined, {
       onStalled: () => {
         stalled = true;
       },
@@ -680,7 +687,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     const apiImages = serializePendingImagesForApi(imgs);
     setText("");
     setPendingImages([]);
-    writeChatDraft(bot.id, "");
+    writeChatDraft(scopeKey, "");
     requestAnimationFrame(() => autoGrow(ta.current));
     if (msg) lastUser.current = msg;
     stick.current = true;
@@ -702,7 +709,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     });
     reloadAfter.current = true;
     try {
-      await streamChat(bot.id, msg, {}, new AbortController().signal, apiImages);
+      await streamChat(bot.id, msg, {}, new AbortController().signal, apiImages, activeThread);
     } catch (e) {
       failed(e);
     }
@@ -725,7 +732,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     if (raw === undefined) {
       setText("");
       setPendingImages([]);
-      writeChatDraft(bot.id, "");
+      writeChatDraft(scopeKey, "");
       requestAnimationFrame(() => autoGrow(ta.current));
     }
     if (msg && !msg.startsWith("/")) lastUser.current = msg;
@@ -733,7 +740,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     stick.current = true;
     const liveId = uid();
     const isReset = /^\/reset\b/i.test(msg);
-    const ob = msg && !msg.startsWith("/") && !imgs.length ? enqueueChatOutbox(bot.id, { id: retryMeta?.outboxId, text: msg }) : null;
+    const ob = msg && !msg.startsWith("/") && !imgs.length ? enqueueChatOutbox(scopeKey, { id: retryMeta?.outboxId, text: msg }) : null;
     setItems((l) => [
       ...(l || []).filter((x) => (!ob || x.outboxId !== ob.id) && (!retryMeta?.errorItemId || x.id !== retryMeta.errorItemId)),
       {
@@ -753,7 +760,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     const finalText = await follow(
       liveId,
       liveId,
-      (h, signal) => streamChat(bot.id, msg, h, signal, apiImages),
+      (h, signal) => streamChat(bot.id, msg, h, signal, apiImages, activeThread),
       ob?.id,
       {
         onStalled: () => {
@@ -765,10 +772,11 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     const rawErr = isError(finalText) ? errText(finalText) : "";
     const displayErr = rawErr ? (stalled ? rawErr : isTransientGatewayError(rawErr) ? t("chat.error.gatewayUnavailable") : rawErr) : "";
     if (ob) {
-      if (isError(finalText)) markChatOutboxFailed(bot.id, ob.id, displayErr);
-      else removeChatOutbox(bot.id, ob.id);
+      if (isError(finalText)) markChatOutboxFailed(scopeKey, ob.id, displayErr);
+      else removeChatOutbox(scopeKey, ob.id);
     }
-    if ((isReset || /^\/new\b/i.test(msg)) && !isError(finalText)) clearChatOutbox(bot.id);
+    if ((isReset || /^\/new\b/i.test(msg)) && !isError(finalText)) clearChatOutbox(scopeKey);
+    onDialogActivity?.();
     // 窗口不在前台时通知（设置 › 常规 › 回复完成时通知）
     if (finalText) notify(bot.name, isError(finalText) ? t("notify.replyError", { text: plainSnippet(displayErr) }) : plainSnippet(finalText) || t("notify.replyDone"), `amb-reply-${bot.id}`);
     // 上手清单：普通消息有了回复就算打过招呼；/model 切换成功算换过模型；其余能从数据里看出来的（记忆、渠道）问一次后端
@@ -839,7 +847,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
     setStopping(true);
     armStopSettleGuard(f, DEFAULT_STOP_SETTLE_TIMEOUT_MS);
     try {
-      const r = await api(`/conversations/${encodeURIComponent(convId.current || `${bot.id}:web:console`)}/stop`, {
+      const r = await api(`/conversations/${encodeURIComponent(convId.current || resolvedConvId)}/stop`, {
         method: "POST",
         body: {},
         timeoutMs: DEFAULT_STOP_REQUEST_TIMEOUT_MS,
@@ -867,7 +875,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   const completeSlash = (cmd) => {
     const next = cmd === "/model" ? "/model " : cmd;
     setText(next);
-    writeChatDraft(bot.id, next);
+    writeChatDraft(scopeKey, next);
     setSlashOff(cmd === "/model");
     ta.current?.focus();
   };
@@ -921,7 +929,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   const effective = convModel || bot.defaultModel || defaultModel || (models && models[0]) || "";
   const pickModel = async (m) => {
     try {
-      await api(`/bots/${encodeURIComponent(bot.id)}/chat/model`, { method: "PUT", body: { model: m } });
+      await api(`/bots/${encodeURIComponent(bot.id)}/chat/model`, { method: "PUT", body: { model: m, threadId: activeThread } });
       setConvModel(m);
       saved();
       markDone("model");
@@ -932,7 +940,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   const setBotDefault = async () => {
     try {
       const r = await api(`/bots/${encodeURIComponent(bot.id)}`, { method: "PUT", body: { defaultModel: effective } });
-      await api(`/bots/${encodeURIComponent(bot.id)}/chat/model`, { method: "PUT", body: { model: "" } });
+      await api(`/bots/${encodeURIComponent(bot.id)}/chat/model`, { method: "PUT", body: { model: "", threadId: activeThread } });
       setConvModel("");
       onBotUpdated(r.bot);
       saved();
@@ -978,11 +986,11 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
   const onMedia = () => {
     if (stick.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
   };
-  const files = (it) => html`<${DeliveredFiles} files=${it.files} conv=${convId.current || `${bot.id}:web:console`} canOpen=${canOpen} onLoad=${onMedia} />`;
+  const files = (it) => html`<${DeliveredFiles} files=${it.files} conv=${convId.current || resolvedConvId} canOpen=${canOpen} onLoad=${onMedia} />`;
   const rows = useMemo(() => {
     const out = [];
     let prev = null;
-    const activeConv = convId.current || `${bot.id}:web:console`;
+    const activeConv = convId.current || resolvedConvId;
     const lastAi = (items || []).findLast((x) => x.kind === "msg" && x.role === "assistant" && !x.live)?.id;
     for (const it of items || []) {
       if (it.at && (!prev?.at || new Date(it.at).toDateString() !== new Date(prev.at).toDateString() || it.at - prev.at > 15 * 60_000)) {
@@ -1097,6 +1105,27 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
       <${IconButton} icon="compose" iconSize="md" label=${t("chat.newConvCmd")} disabled=${generating} onClick=${() => send("/new")} />
       <${IconButton} icon="panel" iconSize="md" label=${t("chat.infoPanel")} on=${infoOpen} aria-pressed=${infoOpen} onClick=${onToggleInfo} />
     </header>
+    ${linkedDecision && (() => {
+      const resolved = linkedDecision.status === "resolved";
+      const dItem = linkedDecision.item;
+      const dTitle = dItem?.title || linkedDecision.receipt?.title || linkedDecision.title || "";
+      const primaryOpt = dItem?.options?.find((o) => o.recommended) || dItem?.options?.[0];
+      const quickAct = async () => {
+        if (!dItem || !primaryOpt || decisionBusy) return;
+        setDecisionBusy(true);
+        try {
+          await api(`/steward/decisions/${encodeURIComponent(dItem.id)}/act`, { method: "POST", body: { actionId: primaryOpt.actionId } });
+          await load();
+        } catch (err) { failed(err); }
+        setDecisionBusy(false);
+      };
+      return html`<div class="sg-chat-decision-bar">
+        <span class=${`badge ${resolved ? "ok" : "warn"}`}>${t(resolved ? "chat.decision.resolvedBadge" : "chat.decision.boundBadge")}</span>
+        <span class="sg-chat-decision-title">${dTitle}</span>
+        ${!resolved && primaryOpt && !primaryOpt.opensSettingsTab && html`<button type="button" class="btn sm primary" disabled=${decisionBusy} onClick=${quickAct}>${primaryOpt.label}</button>`}
+        ${onOpenNeeds && html`<button type="button" class="text" onClick=${onOpenNeeds}>${t("chat.decision.backToNeeds")}</button>`}
+      </div>`;
+    })()}
     <div class="chat-scroll" ref=${scroller} onScroll=${onScroll}>
       <div class=${`chat-col${items ? " ready" : ""}`} role="log" aria-live="polite" aria-busy=${generating}>
         ${loadErr && html`<${Notice} tone="red" action=${html`<button type="button" class="btn" onClick=${() => load()}>${t("common.retry")}</button>`}>${t("chat.error.loadHistory", { error: loadErr })}<//>`}
@@ -1129,7 +1158,7 @@ export function ChatScreen({ bot, models, modelsError, reloadModels, defaultMode
           </div>`)}
         </div>`}
         <textarea ref=${ta} rows="1" placeholder=${t("chat.composer.placeholder", { name: bot.name })} aria-label=${t("chat.composer.label")} value=${text}
-          onInput=${(e) => { const v = e.target.value; setText(v); writeChatDraft(bot.id, v); setSlashOff(false); setSlashSel(0); autoGrow(e.target); }}
+          onInput=${(e) => { const v = e.target.value; setText(v); writeChatDraft(scopeKey, v); setSlashOff(false); setSlashSel(0); autoGrow(e.target); }}
           onPaste=${onPaste}
           onKeyDown=${onKey} />
         <div class="composer-bar">

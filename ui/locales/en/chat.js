@@ -107,4 +107,10 @@ export default {
     followBot: "Use bot default",
     setDefault: "Set as this bot's default model",
   },
+  decision: {
+    boundBadge: "Linked decision",
+    resolvedBadge: "Resolved",
+    backToNeeds: "Back to Needs you",
+    quickDecide: "Decide",
+  },
 };

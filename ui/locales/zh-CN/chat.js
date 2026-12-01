@@ -109,4 +109,10 @@ export default {
     followBot: "跟随机器人默认",
     setDefault: "设为此机器人的默认模型",
   },
+  decision: {
+    boundBadge: "绑定决策",
+    resolvedBadge: "已结项",
+    backToNeeds: "返回需要你",
+    quickDecide: "直接拍板",
+  },
 };

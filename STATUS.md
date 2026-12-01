@@ -3,20 +3,20 @@ status_version: 1
 project: sugent
 review_state: pending_review
 updated_by: agent@local-mac
-updated_at: "2026-12-01T08:50:00+08:00"
+updated_at: "2026-12-01T11:48:00+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
 
 ## 阶段目标
 
-补齐生图工具直连 custom-openai 路由
+打通需要你参谋决策闭环与侧栏并行多对话
 
 ## 最近完成
 
-- 打通生图工具（`media_models` / `media_docs` / `generate_image`）直连已配置 `custom-openai` 通道生图模型（[`custom-openai-media.ts`](./src/sugent/custom-openai-media.ts)、[`media.ts`](./src/agent/media.ts)、[`app.ts`](./src/app.ts)、[`provider-registry.ts`](./src/sugent/provider-registry.ts)、[`model-catalog.ts`](./src/sugent/model-catalog.ts)、[`server.ts`](./src/web/server.ts)、[`amb-media.mjs`](./dsh-runtime/plugins/amb-media.mjs)）：无 Modelflare Key 时自动发现并暴露 `custom-openai` 生图模型（显式能力标记 + `gemini-*-image*` / `gpt-image-*` / `dall-e-*` / `flux*` / `imagen*` 规则），自动设首个为默认，本地返回 `media_docs` 说明。
-- 实现双协议生图直连与安全护栏：兼容 Chat Completions 多模态出图（结构化图片块、`inline_data`、`image_url`、`images`、Markdown data URL）及 OpenAI Images API（`/images/generations` 与 `/images/edits` 含 multipart 回退），支持 `workspace:` / `workspace-base64:` 参考图、PNG/JPEG/WebP/GIF 魔数校验、防 SSRF URL 下载、全链路 `apiKey` 脱敏与 Modelflare 原路径零回归。
-- 补齐设计方案 [`2026-11-30-custom-openai-image-routing.md`](./docs/plans/2026-11-30-custom-openai-image-routing.md)、单测 [`sugent-custom-openai-image.unit.test.ts`](./test/sugent-custom-openai-image.unit.test.ts) 与 `verify:sugent` 第 48 节契约校验，经本机双轴审查与全量门禁验收后合入 `main`。
+- 将管家与宿主待办统一收口至 `Needs you`（`src/sugent/decision-hub.ts`、`ui/screens/needs-you.js`），补齐前因后果、上下文红线、参谋建议、后果预览与持久化回执 5 要素卡片，并打通「💬 先聊聊」绑定对话与 `steward_fleet(action="decision_hub")` 闭环，精简 `Steward Hub` 与浮窗重复决策入口。
+- 落地左侧栏 `Chat` 下多议题并行对话列表（`src/sugent/dialog-threads.ts`、`ui/screens/sidebar.js`、`ui/screens/chat.js`），支持新建/切换/重命名/删除、独立队列与待发箱草稿隔离、`ops-cmd-*` 过滤及共享唯一记忆图谱。
+- 通过 `npm run typecheck`、`npm run test:sugent`（105 文件 457 用例）与 `npm run verify:sugent`（含第 49 节契约与 `docs:check`）。
 
 ## 在途
 
@@ -24,7 +24,7 @@ confirmed_at: ""
 
 ## 下一步
 
-1. [AI] 待 GitHub Actions 构建新镜像并由 GCE Watchtower 自动滚动更新后，线上实测主对话调用 `gemini-3.1-flash-image` 生图落盘闭环
+1. [我] 在线上 Web 控制台实测 Needs you 五要素参谋卡片、「先聊聊」绑定线程决策与左侧栏并行多对话体验
 2. [我·2026-12-02] 养号满期当天拿备用手机扫一次二维码确认登录助理微信号（关联 P3.7）
 
 ## 卡点

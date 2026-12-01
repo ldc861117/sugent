@@ -3319,8 +3319,83 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
   );
 }
 
+// 49. Needs you 参谋决策闭环（5 要素 + 先聊聊回流 + 回执）与侧栏并行多对话线程契约
+{
+  const {
+    isUserWebThreadId,
+    normalizeWebThreadId,
+    webConversationId,
+  } = await import("../dist/src/sugent/index.js");
+  const { App } = await import("../dist/src/app.js");
+  const { loadConfig } = await import("../dist/src/config.js");
+  const { chatScopeKey } = await import("../ui/lib/chat-outbox.js");
+
+  assert.equal(isUserWebThreadId("console"), true);
+  assert.equal(isUserWebThreadId("dlg-topic-1"), true);
+  assert.equal(isUserWebThreadId("ops-cmd-local-mac"), false);
+  assert.equal(normalizeWebThreadId(undefined), "console");
+  assert.equal(webConversationId("default", "dlg-topic-1").conversationId, "default:web:dlg-topic-1");
+  assert.equal(chatScopeKey("default", "console"), "default");
+  assert.equal(chatScopeKey("default", "dlg-topic-1"), "default:dlg-topic-1");
+
+  const s49Dir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-v49-"));
+  const cfg49 = loadConfig({
+    dataDir: s49Dir,
+    env: {
+      MAGPIE_MODE: "external",
+      SUGENT_GATEWAY_URL: "http://127.0.0.1:8317/v1",
+      SUGENT_GATEWAY_KEY: "sk-v49",
+      AMB_UI_PORT: "0",
+      AMB_AGENT_MODE: "off",
+    },
+  });
+  const app49 = new App(cfg49, {
+    fileLog: false,
+    printQrToTerminal: false,
+    stewardHomeDir: path.join(s49Dir, "steward-home"),
+    enableOwnerStewardRouter: false,
+    models: { listModels: async () => ["deepseek-chat"], streamChat: async () => "ok" },
+  });
+  await app49.start();
+  try {
+    app49.store.ensureConversation("default", "web", "ops-cmd-v49", "Ops", "dm");
+    const dlg49 = app49.stewardService.dialogThreads.createThread({ botId: "default" });
+    const list49 = app49.stewardService.dialogThreads.listThreads("default");
+    assert.equal(list49.some((t) => t.threadId === "console" && t.isPrimary), true);
+    assert.equal(list49.some((t) => t.threadId === dlg49.threadId), true);
+    assert.equal(list49.some((t) => t.threadId.startsWith("ops-cmd-")), false);
+    assert.equal(app49.stewardService.dialogThreads.deleteThread("default", "console"), false);
+
+    app49.stewardService.mutateGuardrail({ partition: "work_project", kind: "hard_redline", statement: "合同底线 20 万", callerDomain: "owner_private" });
+    app49.stewardService.groupScribe.addWhitelistedGroup("oc_v49");
+    app49.stewardService.groupScribe.recordGroupMessage({
+      messageId: "m49", groupId: "oc_v49", groupName: "V49 群", senderId: "u49", senderName: "张总", content: "周五前给报价", timestampIso: "2026-12-01T10:00:00Z",
+    });
+    const dg49 = await app49.stewardService.distillGroupScribeDigest({ groupId: "oc_v49", groupName: "V49 群" });
+    const decId49 = `steward:group-digest:${dg49.digestId}`;
+    const item49 = app49.decisionHub.listDecisions().items.find((d) => d.id === decId49);
+    assert.equal(Boolean(item49), true);
+    assert.equal(item49.contextAndGuardrails.guardrails.some((g) => g.includes("20 万")), true);
+    assert.equal(Boolean(item49.options[0]?.consequencePreview), true);
+
+    const disc49 = app49.decisionHub.startDiscussion(decId49, "default");
+    assert.equal(disc49.ok, true);
+    assert.equal(app49.stewardService.buildOwnerAgentBrief(disc49.thread.conversationId).includes(decId49), true);
+    const acted49 = await app49.stewardService.executeDshStewardFleetOp({
+      op: "decision_hub",
+      args: { subAction: "act", decisionId: decId49, decisionAction: "approve" },
+    });
+    assert.equal(acted49.ok, true);
+    assert.equal(app49.decisionHub.listDecisions().items.some((d) => d.id === decId49), false);
+    assert.equal(app49.decisionHub.listReceipts().some((r) => r.decisionId === decId49 && r.status === "succeeded"), true);
+  } finally {
+    await app49.stop();
+    fs.rmSync(s49Dir, { recursive: true, force: true });
+  }
+}
+
 console.log(
-  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包 / Wave P9.2 安全信封轻量直搜、单槽 BDI 三速内生自驱、7天轻探引子与 3 行单选卡闭环 / Andy-web P3.2 Topic Sparks 选题池与 Canon 真站签发 / Wave P9.3 诚实评测四盲区清零、384d×2000节点压测、SIM回归隔离与 #/steward 只读前置遥测 / Wave P9.4 实盘止血收口: 54k快查与Web原话召回、agentapi排障与云端兜底、免打扰不丢回执、网页贴图与代理首包超时 / Wave P9.5 双人空间生产回流加固: partnerLabels金丝雀防误伤、SSE防挂死、looksDuoSecret、/duo/sync幂等存量回填与桥接诊断遥测 / Wave P10 环境自感知、Ed25519委派作用域RBAC与跨舱IFC、硅基多目标并行确定性扇入归并、防回音室派生回写与五维诚实评测门禁 / custom-openai 生图工具直连路由契约)",
+  "verify:sugent — 全部核心契约断言通过 (M1.1–M1.6 / M2.1 / Cowork 联邦 / P0 Broker + P1 幕僚耳麦 + P2 BYOK 诊断与零知识加密同步 / Sprint 1–3 / M1–M4 Vibe Coding 闭环 / 能力自感知与全文读取 / 形象工坊与桌宠契约 / M-Auto 1–4 双环自治与 SIM 演进 / M1–M3 全量模型同步与经验驱动自适应路由 / L0–L3 分层热启动与热更新 / Wave P0 双脑归一与宿主主循环合龙 / GCE 常驻中枢与微信单持有者舰队桥接 / Wave P1 零填表冷启动、ACP 编码军团与隐藏快照防呆 / Wave P2 合盖离线韧性、微信 3 秒转发参谋与端-边联邦标杆武器包 / 云端唯一大脑、跨天全渠道对话记忆与多节点边缘触手中枢 / Wave P3 双微信号前店后厂、助理无头边车与项目群静默纪要 / 人机混合项目规划与现实待办闭环 / Duo 双人关系幕僚与记忆晶化隔离契约 / Wave P4 全量合龙: 记忆回流、五维立体图谱、硅基个体心智核、半透认知膜与无损同步 / Wave P5 全面跃迁: 原生五平面 E2EE v2 漫游、混合语义 RRF 与 S0->S3 原话溯源、全表面参谋与 M5 外事半透膜、双人自动候选星晶与 M3 护窗及三层校准评测飞轮 / 零盲区全量路线图树与 DSH steward_fleet 桥接 / Wave P6 全景知己意识统合、双人主权回流与准则自治 / Wave P7 总导演研发闭环与 Antigravity 原生编排协同 / 滚动升级无感抗断与网页对话防丢待发箱 / P7.4 云端直发发射器与回执可观测 / Wave P8 Gemini App @Sugent Connected MCP 实时双向协同与 Takeout 历史回填 / Wave P9.0 四项 P0 安全止血、云端直发续跑焊死与 Atlas 零衰减向量 LRU / Wave P9.1 10->3 存储合龙与跨年原话 FTS5 零堆缓存、统一策略预检微内核、Promotable 防顺杆爬与 <=8KB 声明式领域包 / Wave P9.2 安全信封轻量直搜、单槽 BDI 三速内生自驱、7天轻探引子与 3 行单选卡闭环 / Andy-web P3.2 Topic Sparks 选题池与 Canon 真站签发 / Wave P9.3 诚实评测四盲区清零、384d×2000节点压测、SIM回归隔离与 #/steward 只读前置遥测 / Wave P9.4 实盘止血收口: 54k快查与Web原话召回、agentapi排障与云端兜底、免打扰不丢回执、网页贴图与代理首包超时 / Wave P9.5 双人空间生产回流加固: partnerLabels金丝雀防误伤、SSE防挂死、looksDuoSecret、/duo/sync幂等存量回填与桥接诊断遥测 / Wave P10 环境自感知、Ed25519委派作用域RBAC与跨舱IFC、硅基多目标并行确定性扇入归并、防回音室派生回写与五维诚实评测门禁 / custom-openai 生图工具直连路由契约 / Needs you 参谋决策闭环与侧栏并行多对话线程契约)",
 );
 
 

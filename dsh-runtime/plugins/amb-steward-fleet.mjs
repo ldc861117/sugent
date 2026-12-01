@@ -39,8 +39,8 @@ export function apply(ctx) {
       action: {
         type: 'string',
         required: true,
-        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'recall_chat_history', 'dispatch_coding', 'upsert_todo', 'list_todos', 'complete_todo', 'director_synergy', 'think_tank'],
-        description: 'Operation: overview, read_doc, panoramic_portrait, recall_memory, recall_chat_history, dispatch_coding, upsert_todo, list_todos, complete_todo, director_synergy, or think_tank.',
+        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'recall_chat_history', 'dispatch_coding', 'upsert_todo', 'list_todos', 'complete_todo', 'director_synergy', 'think_tank', 'decision_hub'],
+        description: 'Operation: overview, read_doc, panoramic_portrait, recall_memory, recall_chat_history, dispatch_coding, upsert_todo, list_todos, complete_todo, director_synergy, think_tank, or decision_hub.',
       },
       projectQuery: {
         type: 'string',
@@ -136,6 +136,18 @@ export function apply(ctx) {
       remoteProject: {
         type: 'string',
         description: 'Optional exact Antigravity Cloud project Name or UUID for cloud dispatch_coding (prevents falling back into a blank CLI Project).',
+      },
+      decisionId: {
+        type: 'string',
+        description: 'Decision ID from Needs you (for decision_hub inspect/act).',
+      },
+      decisionAction: {
+        type: 'string',
+        description: 'Action ID to execute for decision_hub act (e.g. approve, deny, send_a, send_b, opt_1, confirmed).',
+      },
+      customText: {
+        type: 'string',
+        description: 'Optional custom answer or reply draft for decision_hub act.',
       },
     },
     output: {

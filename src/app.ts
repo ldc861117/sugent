@@ -66,6 +66,7 @@ import {
   OwnerChannelStewardRouter,
   ProviderRegistry,
   SugentAuthManager,
+  SugentDecisionHub,
   SugentKnowledgeGraph,
   SugentModelCatalog,
   SugentP2HostService,
@@ -200,6 +201,7 @@ export class App {
   readonly opsBridge: OpsBridgeClient;
   readonly p2Service: SugentP2HostService;
   readonly stewardService: SugentStewardHostService;
+  readonly decisionHub: SugentDecisionHub;
   readonly ownerStewardRouter: OwnerChannelStewardRouter;
   readonly models: ModelClient;
   readonly runtime: BotRuntime;
@@ -489,6 +491,7 @@ export class App {
     this.conciergeBridge.attachLedger(this.stewardService.ledger);
     this.conciergeBridge.attachMindLoop(this.stewardService.mindLoop);
     this.conciergeBridge.attachAtlas(this.stewardService.atlas);
+    this.stewardService.dialogThreads.attachStore(this.store);
     this.p2Service.attachStewardshipLedgerPort({
       exportLedger: () => this.stewardService.ledger.exportSnapshotForSync(),
       importLedger: (snap) => this.stewardService.ledger.mergeRemoteSnapshot(snap),
@@ -565,7 +568,7 @@ export class App {
       }),
       search: this.search,
       connections: this.connections,
-      stewardContextBrief: () => this.stewardService.buildOwnerAgentBrief(),
+      stewardContextBrief: (_botId, convId) => this.stewardService.buildOwnerAgentBrief(convId),
       stewardPanoramicRecall: (q) => this.stewardService.recallOwnerPanoramicForDsh(q),
       onOwnerTurnCompleted: (turn) => this.stewardService.ingestExternalOwnerTurn(turn),
       stewardFleetOp: (p) => this.stewardService.executeDshStewardFleetOp(p),
@@ -627,6 +630,18 @@ export class App {
     this.attention.addSource(() => this.tasks.ruleAttention());
     this.attention.addSource(() => this.delivery.attentionItems().map((d) => deliveryItem(d, this.store.getBot(d.botId)?.name ?? d.botId)));
     this.attention.addSource(() => this.loginAttention());
+    this.decisionHub = new SugentDecisionHub({
+      store: this.store,
+      attention: this.attention,
+      approvals: this.agent.approvals,
+      tasks: this.tasks,
+      delivery: this.delivery,
+      stewardService: this.stewardService,
+      dialogThreads: this.stewardService.dialogThreads,
+      conciergeBridge: this.conciergeBridge,
+    });
+    this.stewardService.attachDecisionHub(this.decisionHub);
+    this.attention.addSource(() => this.decisionHub.toAttentionItems());
     this.agent.approvals.listen(() => this.attention.kick());
     this.delivery.onChange(() => this.attention.kick());
     this.runtime = new BotRuntime({

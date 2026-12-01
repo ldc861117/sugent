@@ -25,7 +25,7 @@ import { adoptServerAppearance, prefs, setPrefs } from "./lib/prefs.js";
 import { usePresence } from "./design/motion.js";
 import { t, useLang, adoptServerLang, changeLang, getLangPref, LANG_NAMES } from "./lib/i18n.js";
 
-// —— 路由：#/chat/<bot> · #/steward · #/studio · #/new · #/needs · #/settings/<tab>[/<row>] · #/bot/<bot>/settings[/<section>] ——
+// —— 路由：#/chat/<bot>[/<thread>] · #/steward · #/studio · #/new · #/needs · #/settings/<tab>[/<row>] · #/bot/<bot>/settings[/<section>] ——
 function parseHash() {
   const [kind, a, b, c] = location.hash.replace(/^#\/?/, "").split("/").map((x) => decodeURIComponent(x || ""));
   if (kind === "settings") return { view: "settings", tab: TABS.some(([t]) => t === a) ? a : "general", row: b || "" };
@@ -36,7 +36,7 @@ function parseHash() {
   if (kind === "new") return { view: "new" };
   if (kind === "needs") return { view: "needs" };
   if (kind === "models") return { view: "settings", tab: "modelflare", row: "" }; // 旧链接
-  return { view: "chat", botId: kind === "chat" ? a : "" };
+  return { view: "chat", botId: kind === "chat" ? a : "", threadId: kind === "chat" ? (b || "") : "" };
 }
 const go = (path) => {
   if (location.hash !== "#" + path) location.hash = path;
@@ -162,7 +162,12 @@ function App() {
   const [needs, setNeeds] = useState({ n: 0, bots: {} });
   const [localWorking, setLocalWorking] = useState({});
   const [consoleHead, setConsoleHead] = useState({});
+  const [webHeads, setWebHeads] = useState({});
+  const [busyConversations, setBusyConversations] = useState([]);
+  const [dialogs, setDialogs] = useState([]);
+  const [lastThreadByBot, setLastThreadByBot] = useState({});
   const prevConsoleHeadRef = useRef({});
+  const prevWebHeadsRef = useRef({});
   const [infoOpen, setInfoOpen] = useState(false);
   const [isMobileNav, setIsMobileNav] = useState(() => window.matchMedia?.("(max-width: 760px)").matches ?? false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -226,6 +231,10 @@ function App() {
   const bots = botsData ? botsData.bots : null;
   const wanted = route.botId || lastBot;
   const bot = bots && (bots.find((b) => b.id === wanted) || bots[0]);
+  const activeBotId = (bot && bot.id) || "default";
+  const activeThreadId = (route.view === "chat" && route.threadId) || lastThreadByBot[activeBotId] || (() => {
+    try { return localStorage.getItem(`amb-thread:${activeBotId}`) || "console"; } catch { return "console"; }
+  })();
   useEffect(() => {
     if (!bot) return;
     try {
@@ -234,6 +243,11 @@ function App() {
       /* ignore */
     }
   }, [bot && bot.id]);
+  useEffect(() => {
+    if (route.view !== "chat" || !route.threadId) return;
+    try { localStorage.setItem(`amb-thread:${activeBotId}`, route.threadId); } catch { /* ignore */ }
+    setLastThreadByBot((prev) => (prev[activeBotId] === route.threadId ? prev : { ...prev, [activeBotId]: route.threadId }));
+  }, [route.view, route.threadId, activeBotId]);
 
   // 信息面板：关上时多留一会儿，播完"列宽滑回 0、面板淡出"再卸载
   const panelOpen = route.view === "chat" && infoOpen && !!bot;
@@ -259,6 +273,9 @@ function App() {
   // 侧栏的预览、待审批数与"工作中"
   const pollSide = useCallback(() => {
     if (!connected) return;
+    api(`/steward/dialogs?bot=${encodeURIComponent(activeBotId)}`)
+      .then((d) => Array.isArray(d?.threads) && setDialogs(d.threads))
+      .catch(() => {});
     api("/conversations")
       .then((d) => {
         const latest = {};
@@ -273,7 +290,7 @@ function App() {
         setPending(n);
       })
       .catch(() => {});
-  }, [connected]);
+  }, [connected, activeBotId]);
   useEffect(pollSide, [pollSide]);
   useInterval(pollSide, 6000, connected);
   // 服务端的"正在工作"：代理回合，以及任何渠道正在处理（含排队、等代理启动、纯对话）的消息
@@ -285,17 +302,24 @@ function App() {
           for (const [id, h] of Object.entries(a.hosts || {})) map[id] = Number(h.activeTurns || 0) > 0;
           for (const id of a.busy || []) map[id] = true;
           setAgentWorking(map);
+          setBusyConversations(Array.isArray(a.busyConversations) ? a.busyConversations : []);
           const bg = {};
           for (const [id, n] of Object.entries(a.background || {})) if (Number(n) > 0) bg[id] = true;
           setBgWorking(bg);
           setNeeds({ n: Number(a.attention) || 0, bots: a.needs || {} });
           const nextHeads = a.consoleHead || {};
+          const nextWebHeads = a.webHeads || {};
           const prevHeads = prevConsoleHeadRef.current || {};
+          const prevWebHeads = prevWebHeadsRef.current || {};
           const headChanged = Object.keys(nextHeads).some(
             (id) => prevHeads[id]?.id && nextHeads[id]?.id && nextHeads[id].id !== prevHeads[id].id,
+          ) || Object.keys(nextWebHeads).some(
+            (cid) => prevWebHeads[cid]?.id && nextWebHeads[cid]?.id && nextWebHeads[cid].id !== prevWebHeads[cid].id,
           );
           prevConsoleHeadRef.current = nextHeads;
+          prevWebHeadsRef.current = nextWebHeads;
           setConsoleHead(nextHeads);
+          setWebHeads(nextWebHeads);
           if (headChanged) pollSide();
         })
         .catch(() => {}),
@@ -322,10 +346,47 @@ function App() {
     reloadStatus();
     go(`/settings/${tab}${row ? "/" + row : ""}`);
   };
-  const openChat = (id) => {
+  const openChat = (id, threadId) => {
     setMobileNavOpen(false);
+    const targetBot = id || (bot && bot.id) || "";
     if (id) setLastBot(id);
-    go(`/chat/${encodeURIComponent(id || (bot && bot.id) || "")}`);
+    const resolvedThread = threadId || (targetBot ? (lastThreadByBot[targetBot] || (() => {
+      try { return localStorage.getItem(`amb-thread:${targetBot}`) || "console"; } catch { return "console"; }
+    })()) : "console");
+    if (targetBot && resolvedThread) {
+      try { localStorage.setItem(`amb-thread:${targetBot}`, resolvedThread); } catch { /* ignore */ }
+      setLastThreadByBot((prev) => ({ ...prev, [targetBot]: resolvedThread }));
+    }
+    const suffix = resolvedThread && resolvedThread !== "console" ? `/${encodeURIComponent(resolvedThread)}` : "";
+    go(`/chat/${encodeURIComponent(targetBot)}${suffix}`);
+  };
+  const createDialog = async () => {
+    const targetBot = activeBotId;
+    try {
+      const res = await api("/steward/dialogs", { method: "POST", body: { botId: targetBot } });
+      await pollSide();
+      if (res?.thread?.threadId) openChat(targetBot, res.thread.threadId);
+    } catch (e) {
+      failed(e);
+    }
+  };
+  const renameDialog = async (threadId, title) => {
+    try {
+      await api(`/steward/dialogs/${encodeURIComponent(threadId)}`, { method: "PATCH", body: { botId: activeBotId, title } });
+      await pollSide();
+    } catch (e) {
+      failed(e);
+    }
+  };
+  const deleteDialog = async (threadId) => {
+    try {
+      await api(`/steward/dialogs/${encodeURIComponent(threadId)}?bot=${encodeURIComponent(activeBotId)}`, { method: "DELETE" });
+      await pollSide();
+      if (activeThreadId === threadId) openChat(activeBotId, "console");
+      toast(t("sidebar.dialogDeleted"));
+    } catch (e) {
+      failed(e);
+    }
   };
   const newBot = () => {
     setMobileNavOpen(false);
@@ -411,7 +472,7 @@ function App() {
         route.view === "atlas" ? openSteward() : openAtlas();
       } else if (mod(e) && !e.shiftKey && e.key.toLowerCase() === "n") {
         e.preventDefault();
-        newBot();
+        createDialog();
       } else if (e.key === "Escape" && !e.defaultPrevented) {
         if (mobileNavOpen) {
           e.preventDefault();
@@ -439,7 +500,8 @@ function App() {
     { label: t("steward.cmd.atlas"), kbd: isMac ? "⌘⇧M" : "Ctrl+Shift+M", keys: t("steward.cmd.atlasKeys"), run: openAtlas },
     { label: t("steward.cmd.studio"), keys: t("steward.cmd.studioKeys"), run: openStudio },
     { label: t("app.cmd.settings"), kbd: isMac ? "⌘," : "Ctrl+,", keys: t("app.cmd.settingsKeys"), run: () => openSettings() },
-    { label: t("app.cmd.newBot"), kbd: isMac ? "⌘N" : "Ctrl+N", keys: t("app.cmd.newBotKeys"), run: newBot },
+    { label: t("sidebar.newDialog"), kbd: isMac ? "⌘N" : "Ctrl+N", keys: "new dialog topic thread chat", run: createDialog },
+    { label: t("app.cmd.newBot"), keys: t("app.cmd.newBotKeys"), run: newBot },
     ...(needs.n > 0 ? [{ label: t("app.cmd.needs", { count: needs.n }), keys: t("app.cmd.needsKeys"), run: openNeeds }] : []),
     ...(route.view === "chat" ? [{ label: infoOpen ? t("app.cmd.closeInfo") : t("app.cmd.openInfo"), kbd: isMac ? "⌘⇧I" : "Ctrl+Shift+I", keys: t("app.cmd.infoKeys"), run: () => setInfoOpen((v) => !v) }] : []),
     // 任务和规则在当前机器人的信息面板里（「任务」组）
@@ -502,6 +564,8 @@ function App() {
       : html`<${Sidebar} bots=${bots} botsError=${botsErr} reloadBots=${reloadBots} selectedId=${bot && bot.id} view=${view === "chat" && bots && !bots.length ? "new" : view}
           drawerMode=${isMobileNav} drawerOpen=${mobileNavOpen} onCloseDrawer=${() => closeMobileNav(true)}
           previews=${previews} pending=${pending} working=${working} needs=${needs} username=${status && status.username} account=${managed ? account : null}
+          dialogs=${dialogs} activeThreadId=${activeThreadId} busyConversations=${busyConversations}
+          onNewDialog=${createDialog} onSelectDialog=${(tid) => openChat(activeBotId, tid)} onRenameDialog=${renameDialog} onDeleteDialog=${deleteDialog}
           onNew=${newBot} onSelect=${openChat} onNeeds=${openNeeds} onSteward=${openSteward} onAtlas=${openAtlas} onStudio=${openStudio} onDeleted=${onDeleted} onOpenSettings=${(tab) => openSettings(tab)} onBotSettings=${(id, s) => { setMobileNavOpen(false); openBotSettings(id, s); }} onGuide=${startGuide} />`}
     <${Splitter} class="split-side" size="--side-w" label=${t("app.resizeSide")} value=${sideW} room=${room("--panel-track")} onCommit=${(v) => setPrefs({ sideW: v })} />
     <main class="main" ref=${mainRef}>
@@ -512,11 +576,15 @@ function App() {
         <span class="grow"></span>
         ${bots && bots.length > 0 && html`<button type="button" class="text" onClick=${() => openChat()}>${t("app.backToChat")}</button>`}
       </header>`}
-      ${view === "chat" && bot && html`<${ChatScreen} key=${bot.id} bot=${bot} models=${models} modelsError=${modelsError} reloadModels=${reloadModels}
+      ${view === "chat" && bot && html`<${ChatScreen} key=${`${bot.id}:${activeThreadId}`} bot=${bot} threadId=${activeThreadId} models=${models} modelsError=${modelsError} reloadModels=${reloadModels}
         defaultModel=${settings && settings.defaultModel} infoOpen=${infoOpen} onToggleInfo=${() => setInfoOpen((v) => !v)}
         mobileNavOpen=${mobileNavOpen} onOpenNav=${() => setMobileNavOpen(true)} navBtnRef=${navBtnRef}
-        onWorking=${onWorking} pending=${pending[bot.id] || 0} serverBusy=${!!agentWorking[bot.id]} serverConsoleHead=${consoleHead[bot.id] || null} onOpenSettings=${openSettings} onOpenBotSettings=${openBotSettings} onBotUpdated=${onBotUpdated} />`}
-      ${view === "steward" && html`<${StewardHubScreen} />`}
+        onWorking=${onWorking} pending=${pending[bot.id] || 0}
+        serverBusy=${busyConversations.includes(`${bot.id}:web:${activeThreadId}`)}
+        serverConsoleHead=${webHeads[`${bot.id}:web:${activeThreadId}`] || (activeThreadId === "console" ? consoleHead[bot.id] : null) || null}
+        onOpenNeeds=${openNeeds} onDialogActivity=${pollSide}
+        onOpenSettings=${openSettings} onOpenBotSettings=${openBotSettings} onBotUpdated=${onBotUpdated} />`}
+      ${view === "steward" && html`<${StewardHubScreen} onOpenNeeds=${openNeeds} pendingCount=${needs.n} />`}
       ${view === "atlas" && html`<${MemoryAtlasScreen} />`}
       ${view === "studio" && html`<${AvatarStudioScreen} />`}
       ${(view === "new" || (view === "chat" && bots && !bots.length)) && html`<${NewBotScreen} first=${!!bots && !bots.length}
@@ -524,7 +592,7 @@ function App() {
       ${view === "settings" && html`<${SettingsScreen} tab=${route.tab} query=${settingsQ} onQuery=${setSettingsQ} onTab=${(t) => openSettings(t)} focusRow=${route.row}
         mf=${mf} onMfChanged=${reloadMf} onSettings=${setSettings} models=${models} modelsError=${modelsError} reloadModels=${reloadModels}
         status=${status} bots=${bots} onOpenBotSettings=${openBotSettings} account=${managed ? account : null} onAccount=${setAccount} />`}
-      ${view === "needs" && html`<${NeedsYouScreen} multiBot=${!!bots && bots.length > 1} onChanged=${pollWorking} onOpenChat=${openChat} onRelogin=${relogin} onOpenBotSettings=${openBotSettings} />`}
+      ${view === "needs" && html`<${NeedsYouScreen} multiBot=${!!bots && bots.length > 1} onChanged=${pollWorking} onOpenChat=${openChat} onOpenHash=${(h) => { setMobileNavOpen(false); go(h); }} onRelogin=${relogin} onOpenBotSettings=${openBotSettings} />`}
       ${view === "bot-settings" && routedBot && html`<${BotSettingsScreen} key=${routedBot.id} bot=${routedBot} section=${route.section}
         models=${models} modelsError=${modelsError} reloadModels=${reloadModels} defaultModel=${settings && settings.defaultModel}
         account=${managed ? account : null} onOpenSettings=${openSettings}

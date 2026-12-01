@@ -4,6 +4,13 @@ import { api } from "../lib/api.js";
 import { failed, toast } from "../lib/store.js";
 import { t } from "../lib/i18n.js";
 
+export const STEWARD_DECISION_ENDPOINTS = Object.freeze({
+  groupScribeDecide: "/steward/group-scribe/decide",
+  skillDecide: "/steward/skill-candidates/decide",
+  vibeDecide: "/steward/vibe/decide",
+  mindReconcile: "/steward/mind-journal/reconcile",
+});
+
 const DIR_KEYS = { i_owe: "dirIOwe", waiting_for: "dirWaiting", expiring: "dirExpiring" };
 const TIER_KEYS = ["tierPrivate", "tierSummary", "tierCollab"];
 const TRUST_TIER_KEYS = {
@@ -174,7 +181,7 @@ export function MindJournalDialog({ open, onClose }) {
   </dialog>`;
 }
 
-export function StewardHubScreen() {
+export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
   const [wb, setWb] = useState(null);
   const [busy, setBusy] = useState(false);
   const [vibeRepoId, setVibeRepoId] = useState("");
@@ -304,10 +311,13 @@ export function StewardHubScreen() {
   const bindings = wb?.vibeCoding?.bindings || [];
   const pipelines = (wb?.vibeCoding?.pipelines || []).slice(0, 6);
   const skillCandidates = wb?.skillCandidates || [];
+  const consolidatedCount = Math.max(
+    Number(pendingCount) || 0,
+    dispatches.length + cards.length + groupDigests.length + skillCandidates.length,
+  );
   const rt = wb?.routing;
   const rtDecs = (rt?.recentDecisions || []).slice(0, 4);
   const rtBoard = Object.entries(rt?.leaderboard || {}).filter(([, rows]) => Array.isArray(rows) && rows.length > 0).slice(0, 3);
-  const stripSummaryLead = (s) => String(s || "").replace(/^客户来信要点：/, ""); // i18n-ignore
 
   return html`<section class="sg-page" data-screen="steward-hub">
     <div class="sg-page-inner">
@@ -332,6 +342,11 @@ export function StewardHubScreen() {
         ${typeof wb.loyalDissent === "string" ? wb.loyalDissent : (wb.loyalDissent.message || wb.loyalDissent.summary || wb.loyalDissent.reason || "")}
       </${Notice}>`}
 
+      ${consolidatedCount > 0 && html`<${Notice} tone="amber"
+        action=${html`<button type="button" class="btn sm primary" onClick=${() => (onOpenNeeds ? onOpenNeeds() : (location.hash = "/needs"))}>${t("steward.hub.needsConsolidatedBtn")}</button>`}>
+        ${t("steward.hub.needsConsolidatedLead", { count: consolidatedCount })}
+      </${Notice}>`}
+
       <${HubCard} title=${t("steward.hub.converseTitle")} hint=${t("steward.hub.converseHint")}>
         <div class="sg-field-row">
           <input class="field" value=${chatText} onInput=${(e) => setChatText(e.target.value)}
@@ -343,60 +358,6 @@ export function StewardHubScreen() {
         </div>
         ${chatReply && html`<div class="sg-draft-box">${chatReply}</div>`}
       </${HubCard}>
-
-      ${groupDigests.length > 0 && html`<${HubCard} title=${t("steward.hub.groupDigestTitle")} hint=${t("steward.hub.groupDigestHint", { count: groupDigests.length })}>
-        ${groupDigests.map((d) => html`<div key=${d.digestId} class="sg-item-block">
-          <div class="sg-card-head">
-            <strong>${d.groupName}</strong>
-            <span class="sg-card-hint">${d.digestId}</span>
-          </div>
-          <div class="sg-draft-box">
-            ${(Array.isArray(d.threeLineSummary) ? d.threeLineSummary : [String(d.threeLineSummary || "")]).map((line, idx) => html`<div key=${idx}>${line}</div>`)}
-          </div>
-          <div class="sg-actions">
-            <button type="button" class="btn sm primary" disabled=${busy} onClick=${() => runAction("/steward/group-scribe/decide", { digestId: d.digestId, decision: "approve" }, t("steward.hub.groupDigestApprovedToast"))}>${t("steward.hub.groupDigestApprove")}</button>
-            <button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/group-scribe/decide", { digestId: d.digestId, decision: "dismiss" }, t("steward.hub.groupDigestDismissedToast"))}>${t("steward.hub.groupDigestDismiss")}</button>
-          </div>
-        </div>`)}
-      </${HubCard}>`}
-
-      ${(cards.length > 0 || dispatches.length > 0) && html`<${HubCard} title=${t("steward.hub.cardsTitle")} hint=${t("steward.hub.cardsHint", { count: cards.length })}>
-        ${dispatches.map((d) => html`<div key=${d.dispatchId} class="sg-cooling-inline">
-          <span>${t("steward.hub.coolingRow", { peer: d.peerDisplayName, sec: Math.ceil((d.remainingMs || 0) / 1000) })}</span>
-          <button type="button" class="btn sm danger" disabled=${busy} onClick=${() => execConcierge(`/undo ${d.dispatchId}`, d.channel, t("steward.hub.undoToast"))}>${t("steward.hub.undoShort")}</button>
-        </div>`)}
-        ${cards.map((c) => html`<div key=${c.cardId} class="sg-item-block">
-          <div class="sg-card-head">
-            <strong>${c.peerDisplayName}</strong>
-            <span class="sg-card-hint">${t(c.channel === "feishu" ? "steward.hub.channelFeishu" : "steward.hub.channelWeixin")}</span>
-          </div>
-          <div class="sg-draft-box">${stripSummaryLead(c.summary)}</div>
-          ${c.chatType === "group"
-            ? html`<span class="badge warn">${t("steward.hub.groupReadonly")}</span>`
-            : html`<div class="sg-draft-box">
-                <div>${t("steward.hub.draftSteady", { body: c.draftA.body })}</div>
-                <div>${t("steward.hub.draftActive", { body: c.draftB.body })}</div>
-              </div>
-              <div class="sg-actions">
-                <button type="button" class="btn sm primary" disabled=${busy} onClick=${() => execConcierge(`/send A ${c.cardId} ${c.draftA.confirmHash}`, c.channel, t("steward.hub.sentSteadyToast"))}>${t("steward.hub.sendSteady")}</button>
-                <button type="button" class="btn sm" disabled=${busy} onClick=${() => execConcierge(`/send B ${c.cardId} ${c.draftB.confirmHash}`, c.channel, t("steward.hub.sentActiveToast"))}>${t("steward.hub.sendActive")}</button>
-                <button type="button" class="btn sm" disabled=${busy} onClick=${() => execConcierge(`/ignore ${c.cardId}`, c.channel, t("steward.hub.ignoredToast"))}>${t("steward.hub.ignore")}</button>
-              </div>`}
-        </div>`)}
-      </${HubCard}>`}
-
-      ${skillCandidates.length > 0 && html`<${HubCard} title=${t("steward.hub.skillGateTitle")} hint=${t("steward.hub.skillGateHint", { count: skillCandidates.length })}>
-        ${skillCandidates.map((sc) => html`<div key=${sc.nodeId} class="sg-row">
-          <div>
-            <strong>${sc.name}</strong> <span class="badge">${t("steward.hub.skillReinforce", { count: sc.reinforcements })}</span>
-            <div class="sg-card-hint">${sc.summary}</div>
-          </div>
-          <div class="sg-actions">
-            <button type="button" class="btn sm primary" disabled=${busy} onClick=${() => runAction("/steward/skill-candidates/decide", { nodeId: sc.nodeId, decision: "approve" }, t("steward.hub.skillApprovedToast", { name: sc.name }))}>${t("steward.hub.skillApproveBtn")}</button>
-            <button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/skill-candidates/decide", { nodeId: sc.nodeId, decision: "reject" }, t("steward.hub.skillRejectedToast", { name: sc.name }))}>${t("steward.hub.skillRejectBtn")}</button>
-          </div>
-        </div>`)}
-      </${HubCard}>`}
 
       <div class="sg-grid">
         <${HubCard} title=${t("steward.hub.commitsTitle")} hint=${openCommits.length ? t("steward.hub.commitsHint", { count: openCommits.length }) : undefined}>
@@ -452,9 +413,7 @@ export function StewardHubScreen() {
             <div class="sg-card-hint">${p.requirementText}</div>
             ${(p.outboundDeliverables || []).filter((d) => d.category === "image").slice(0, 2).map((img) => html`<img class="sg-vibe-img" src=${`/amb/api/steward/vibe/artifact?pipelineId=${encodeURIComponent(p.pipelineId)}&file=${encodeURIComponent(img.fileName)}`} alt=${img.fileName} />`)}
             <div class="sg-actions">
-              ${p.stage === "awaiting_plan_approval" && html`<button type="button" class="btn sm primary" disabled=${busy} onClick=${() => runAction("/steward/vibe/decide", { pipelineId: p.pipelineId, action: "approve" }, t("steward.hub.approvedPlanToast"))}>${t("steward.hub.approvePlan")}</button>`}
               ${p.stage === "developing" && html`<button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/vibe/advance", { pipelineId: p.pipelineId }, t("steward.hub.ranGatesToast"))}>${t("steward.hub.runGates")}</button>`}
-              ${p.stage === "awaiting_restart_approval" && html`<button type="button" class="btn sm primary" disabled=${busy} onClick=${() => runAction("/steward/vibe/decide", { pipelineId: p.pipelineId, action: "relaunch_now" }, t("steward.hub.relaunchingToast"))}>${t("steward.hub.relaunchNow")}</button>`}
               ${!["completed", "cancelled", "failed", "rolled_back"].includes(p.stage) && html`<button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/vibe/decide", { pipelineId: p.pipelineId, action: "cancel" }, t("steward.hub.cancelledToast"))}>${t("steward.hub.cancelTask")}</button>`}
             </div>
           </div>`)}
@@ -598,17 +557,7 @@ export function StewardHubScreen() {
               expired: tel.curiosityWhispersExpiredCleanly ?? 0,
             })}
           </div>
-          ${escalations.length === 0 && whispers.length === 0 && dossiers.length === 0 && html`<div class="sg-card-hint">${t("steward.hub.autonomyEmpty")}</div>`}
-          ${escalations.length > 0 && html`<div class="sg-item-block">
-            <div class="sg-card-head"><strong>${t("steward.hub.autonomyEscalationsLabel")}</strong></div>
-            ${escalations.map((esc) => html`<div key=${esc.gateId} class="sg-item-block">
-              <div class="sg-draft-box">${esc.renderedWeChatCard || esc.question}</div>
-              <div class="sg-actions">
-                ${[1, 2, 3].map((num) => html`<button type="button" key=${num} class=${`btn sm${num === 1 ? " primary" : ""}`} disabled=${busy}
-                  onClick=${() => sendAutonomyDirective(String(num))}>${t("steward.hub.autonomyReplyOptionBtn", { num })}</button>`)}
-              </div>
-            </div>`)}
-          </div>`}
+          ${whispers.length === 0 && dossiers.length === 0 && html`<div class="sg-card-hint">${t("steward.hub.autonomyEmpty")}</div>`}
           ${whispers.length > 0 && html`<div class="sg-item-block">
             <div class="sg-card-head"><strong>${t("steward.hub.autonomyWhispersLabel")}</strong></div>
             ${whispers.map((w) => html`<div key=${w.whisperId} class="sg-row">

@@ -186,4 +186,9 @@ export class LiveTurns {
   bots(): string[] {
     return [...new Set([...this.byConv.values()].flat().map((t) => t.botId))];
   }
+
+  /** 有网页消息正在处理的会话 id */
+  conversations(): string[] {
+    return [...this.byConv.keys()];
+  }
 }
