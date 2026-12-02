@@ -364,7 +364,7 @@ describe("Wave P3.3 — External agent-wechat Sidecar Client & Poller", () => {
           }
           if (u.endsWith("/v1/accounts")) {
             return new Response(
-              JSON.stringify({ items: [{ id: "acc_live", alias: "envoy", username: "wxid_envoy_real", displayName: "小助手", state: "connected" }] }),
+              JSON.stringify({ items: [{ id: "acc_live", alias: "envoy", authenticated: true, connection: "online", ownUsername: "wxid_envoy_real" }] }),
               { status: 200 },
             );
           }

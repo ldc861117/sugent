@@ -615,7 +615,12 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
         asNonEmptyString(primaryAcct?.accountId ?? primaryAcct?.account_id ?? primaryAcct?.id);
       if (accountId && !this.cachedAccountId) this.cachedAccountId = accountId;
       const selfWxid = asNonEmptyString(
-        v1Rec?.selfWxid ?? v1Rec?.wxid ?? primaryAcct?.wxid ?? primaryAcct?.username ?? primaryAcct?.peerId,
+        v1Rec?.selfWxid ??
+          v1Rec?.wxid ??
+          primaryAcct?.ownUsername ??
+          primaryAcct?.wxid ??
+          primaryAcct?.username ??
+          primaryAcct?.peerId,
       );
       const selfName = asNonEmptyString(
         v1Rec?.selfName ??
@@ -626,7 +631,11 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
           primaryAcct?.name,
       );
       const connState = asNonEmptyString(
-        primaryAcct?.connectionState ?? primaryAcct?.authState ?? primaryAcct?.state ?? primaryAcct?.status,
+        primaryAcct?.connection ??
+          primaryAcct?.connectionState ??
+          primaryAcct?.authState ??
+          primaryAcct?.state ??
+          primaryAcct?.status,
       )?.toLowerCase();
       const loggedOutStates = new Set([
         "logged_out",
@@ -644,12 +653,14 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
             ? !(
                 (connState && loggedOutStates.has(connState)) ||
                 primaryAcct.online === false ||
-                primaryAcct.loggedIn === false
+                primaryAcct.loggedIn === false ||
+                primaryAcct.authenticated === false
               ) &&
               Boolean(
                 (connState && connectedStates.has(connState)) ||
                   primaryAcct.online === true ||
                   primaryAcct.loggedIn === true ||
+                  primaryAcct.authenticated === true ||
                   selfWxid,
               )
             : Boolean(selfWxid);
