@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -28,6 +29,35 @@ const CLAY_V2_POSES_PATH = path.join(REPO_ROOT, "ui", "design", "bots", "clay-at
 const CLAY_V2_PORTRAIT_PATH = path.join(REPO_ROOT, "ui", "design", "bots", "clay-atelier-portrait.png");
 const HTTP_PROTO = ["http", "://"].join("");
 const LOOPBACK = ["127", "0", "0", "1"].join(".");
+
+async function makeTestJpegFromPng(pngPath: string, quality = 90): Promise<Buffer> {
+  const sharpPkg = path.join(REPO_ROOT, "dsh-runtime", "node_modules", "sharp", "package.json");
+  if (fs.existsSync(sharpPkg)) {
+    try {
+      const req = createRequire(sharpPkg);
+      const sharp = req(".") as (b: Buffer) => any;
+      return await sharp(fs.readFileSync(pngPath)).flatten({ background: "#7d8ea3" }).jpeg({ quality }).toBuffer();
+    } catch {
+      // fall through when dsh-runtime sharp binary is unavailable
+    }
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-test-jpg-"));
+  const outJpg = path.join(tmpDir, "out.jpg");
+  try {
+    try {
+      execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-i", pngPath, "-vf", "format=rgb24", "-q:v", "3", outJpg], { stdio: "ignore" });
+    } catch {
+      try {
+        execFileSync("python3", ["-c", "import sys;from PIL import Image;im=Image.open(sys.argv[1]).convert('RGB');im.save(sys.argv[2],'JPEG')", pngPath, outJpg], { stdio: "ignore" });
+      } catch {
+        execFileSync("/usr/bin/sips", ["-s", "format", "jpeg", pngPath, "--out", outJpg], { stdio: "ignore" });
+      }
+    }
+    return fs.readFileSync(outJpg);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
 
 describe("Sugent Avatar Rig & Gemini Studio", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
@@ -447,10 +477,8 @@ describe("Sugent Avatar Rig & Gemini Studio", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-avatar-jpeg-"));
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-    // Build a real JPEG from clay-atelier-poses.png using sharp from dsh-runtime
-    const req = createRequire(path.join(REPO_ROOT, "dsh-runtime", "node_modules", "sharp", "package.json"));
-    const sharp = req(".") as (b: Buffer) => any;
-    const realJpg: Buffer = await sharp(fs.readFileSync(CLAY_V2_POSES_PATH)).flatten({ background: "#7d8ea3" }).jpeg({ quality: 90 }).toBuffer();
+    // Build a real JPEG from clay-atelier-poses.png (using dsh-runtime sharp or ffmpeg/PIL/sips fallback)
+    const realJpg = await makeTestJpegFromPng(CLAY_V2_POSES_PATH, 90);
 
     const asyncJpg = await decodeImageBufferToRgbaAsync(realJpg);
     expect(asyncJpg.width).toBe(1152);
@@ -520,9 +548,7 @@ describe("Sugent Avatar Rig & Gemini Studio", () => {
   });
 
   it("closes conversational avatar_studio E2E loop across DSH steward_fleet, workspace staging, bot settings sync, and agent revision", async () => {
-    const req = createRequire(path.join(REPO_ROOT, "dsh-runtime", "node_modules", "sharp", "package.json"));
-    const sharp = req(".") as (b: Buffer) => any;
-    const realJpg: Buffer = await sharp(fs.readFileSync(CLAY_V2_POSES_PATH)).flatten({ background: "#7d8ea3" }).jpeg({ quality: 88 }).toBuffer();
+    const realJpg = await makeTestJpegFromPng(CLAY_V2_POSES_PATH, 88);
 
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-ava-e2e-data-"));
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-ava-e2e-home-"));

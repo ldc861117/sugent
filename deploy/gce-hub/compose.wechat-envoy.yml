@@ -28,6 +28,7 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       TMPDIR: /var/cache/agent-wechat
+      AGENT_WECHAT_DATA_DIR: /var/lib/agent-wechat
       PROXY: ${AGENT_WECHAT_PROXY:-}
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m,mode=1777
