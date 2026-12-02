@@ -85,7 +85,7 @@ const MAX_HISTORY_MESSAGES = 20; // 10 user+assistant turns
 
 function normalizeDropzoneChannel(raw: string): DropzoneChannel {
   const clean = raw.trim().toLowerCase();
-  if (clean === "weixin" || clean === "wechat") return "weixin";
+  if (clean === "weixin" || clean === "wechat" || clean === "wechat_envoy") return "weixin";
   if (clean === "feishu" || clean === "lark") return "feishu";
   if (clean === "desktop_hotkey" || clean === "tray_drop") return clean;
   return "web_ui";

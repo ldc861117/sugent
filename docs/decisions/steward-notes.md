@@ -289,3 +289,10 @@
    - [`WeChatEnvoySidecarClient`](../../src/sugent/wechat-envoy-sidecar.ts) 补齐 `GET /v1/accounts/{id}/events?newest=true`、`GET /v1/accounts/{id}/messages/{id}`、`POST /v1/accounts/{id}/auth/login` + `operations/{opId}/qr` PNG 拉取、`POST /v1/accounts/{id}/sends` 严格 `{ threadId, text }` 载荷及 `?key=` 幂等回执查询，并对无 `origin` 字段的真实 `NativeMessage` 强制施加 6 分钟实时新鲜度窗口（防历史同步重放）；[`ConciergeChannelBridge.interceptRuntimeReply`](../../src/sugent/concierge-channel-bridge.ts) 在未开启主号单聊外事接管时亦直接拦截主理人 `/send` / `/undo` / `/ignore` 指令，确保双号耳麦拍板零 LLM 消耗秒执行。
 3. **`agent-wechat 3.8.0` 状态字段与 Watchtower 共享命名空间随动重启**：
    - 实盘 `3.8.0` `/v1/accounts` 返回 `ownUsername`、`authenticated: true` 与 `connection: "online"`（而非 `wxid`/`state`），已在 `getStatus()` 补齐识别；并在 `compose.wechat-envoy.yml` 为 `agent-wechat` 补充 `com.centurylinklabs.watchtower.enable=true` 与 `depends-on=sugent-gce-hub` 标签，确保后续主脑镜像滚动更新重建网络命名空间时边车同步随动重启保持连通。
+
+
+## 2026-12-02 · 微信小号自主接待、平行不误事汇报与主理人并行口头定调（推翻同步 A/B 阻塞模型）
+
+1. **为什么对 `wechat_envoy` 放弃同步「耳麦 A/B 批复锁死」，改为三阶自治 + 平行汇报 + 并行定调**：
+   - 实盘发现三处系统性设计错位：① 主理人主微信号（`dongchenandy`）与小号原生 `wxid` 未统一认领，主理人私聊小号反被当成“首次来访陌生客户”；② `pushToOwner()` 只看 iLink `weixin` 通道，在 24 小时未向 iLink 号发消息时被腾讯协议层扣留（`message held until the user writes again`），放着永不断联的小号原生私聊不用反而产生黑洞；③ 外部来信完全静默等老板回 90 字符 Base64 长指令，既阻塞对端正常对话，又把老板变成“一个字一个字教助理怎么回”的人肉客服。
+   - 现已将 `wechat_envoy` 独立收口至 [`WeChatEnvoyAutonomousCoordinator`](../../src/sugent/wechat-envoy-sidecar.ts)：**Tier 0**（0-Token 随机真人寒暄池 + 10 分钟内纯确认“好的/收到”静默防乒乓）→ **Tier 1**（[`selectLightweightEnvoyModel`](../../src/sugent/wechat-envoy-sidecar.ts) 自动避开重型 `defaultModel` 与图生模型优选 `flash-lite`/`flash` 轻量模型，结合 M5 金丝雀隔离与对端 `standingDirective` 自主自然回复、遇敏感红线先礼貌守界不冷场）→ **异步平行汇报**（外发优先，25s 合并寒暄或红线即刻经原生小号私聊推主理人）→ **并行定调**（主理人在与小号的 1v1 唯一主脑对话里随时说「告诉刚才那个人……」即调用 `manage_wechat_envoy(action='steer_peer')` 更新长期口径并即时跟进，并支持 `演练：<来话>` 模拟检验）。既有 P1 `weixin` / `feishu` `OpcConciergeOrchestrator` 测试与通道零入侵保留。

@@ -235,9 +235,15 @@ import {
   type RecallChatHistoryInput,
 } from "./chat-transcript-recall.js";
 import {
+  WeChatEnvoyAutonomousCoordinator,
   WeChatEnvoyPoller,
   WeChatEnvoySidecarClient,
+  isWeChatEnvoyOwner,
   resolveWeChatEnvoyConfig,
+  selectLightweightEnvoyModel,
+  type EnvoyLightweightEndpoint,
+  type EnvoyPeerSession,
+  type WeChatEnvoyActionableInboundEvent,
   type WeChatEnvoyDmPolicy,
   type WeChatEnvoyGroupPolicy,
   type WeChatEnvoyPollCycleResult,
@@ -346,6 +352,13 @@ export interface SugentStewardHostServiceOptions {
   powerSaveBlockerDriver?: PowerSaveBlockerDriver;
   wechatEnvoyEnv?: Record<string, string | undefined>;
   wechatEnvoyFetch?: typeof fetch;
+  wechatEnvoyBriefingCoalesceMs?: number;
+  onOwnerWeChatEnvoyMessage?: (input: {
+    senderId: string;
+    senderName: string;
+    chatId: string;
+    text: string;
+  }) => Promise<string | undefined> | string | undefined;
   airtokenEnv?: Record<string, string | undefined>;
   airtokenFetch?: typeof fetch;
   stewardCompleteFn?: (system: string, user: string) => Promise<string>;
@@ -467,6 +480,7 @@ export interface StewardWorkbenchSnapshot {
   opsFleet?: OpsStewardPendingSnapshot;
   groupDigests?: GroupScribeDigestCard[];
   publicConciergeQueue?: OpsPublicConciergeItem[];
+  wechatEnvoyThreads?: EnvoyPeerSession[];
   atlasStats?: AtlasPlaneSummary;
   mindJournal?: MindJournalSnapshot;
   duoAnchors?: OwnerDuoAnchor[];
@@ -682,6 +696,7 @@ export class SugentStewardHostService {
   readonly edgeHub: EdgeTentacleHub;
   readonly chatRecall: ChatTranscriptRecallService;
   readonly wechatEnvoyClient: WeChatEnvoySidecarClient;
+  readonly wechatEnvoyCoordinator: WeChatEnvoyAutonomousCoordinator;
   readonly wechatEnvoyPoller: WeChatEnvoyPoller;
   readonly groupScribe: GroupChatScribe;
   readonly airtokenOpsClient: AirTokenOpsBridgeClient;
@@ -905,6 +920,23 @@ export class SugentStewardHostService {
     this.wechatEnvoyClient = new WeChatEnvoySidecarClient(wechatEnvoyCfg, {
       ...(opts.wechatEnvoyFetch ?? opts.llmFetch ? { fetchFn: opts.wechatEnvoyFetch ?? opts.llmFetch } : {}),
     });
+    this.wechatEnvoyCoordinator = new WeChatEnvoyAutonomousCoordinator({
+      dataDir: opts.dataDir,
+      ownerDisplayName:
+        (opts.conciergeBridge?.getStatus().ownerDisplayName &&
+        opts.conciergeBridge.getStatus().ownerDisplayName !== "主理人"
+          ? opts.conciergeBridge.getStatus().ownerDisplayName
+          : opts.wechatEnvoyEnv?.SUGENT_OWNER_DISPLAY_NAME?.trim()) || "东辰",
+      client: this.wechatEnvoyClient,
+      resolveLightweightEndpoint: () => this.resolveLightweightEnvoyEndpoint(),
+      recallPeerContext: (peerId) => this.recallWeChatEnvoyPeerContext(peerId),
+      notifyOwner: (text, urgent) => this.notifyOwnerFromWeChatEnvoy(text, urgent),
+      getSelfAliases: () => this.wechatEnvoyPoller.getConfig().selfAliases,
+      ...(opts.llmFetch ? { fetchFn: opts.llmFetch } : {}),
+      ...(opts.wechatEnvoyBriefingCoalesceMs !== undefined
+        ? { briefingCoalesceMs: opts.wechatEnvoyBriefingCoalesceMs }
+        : {}),
+    });
     this.airtokenOpsClient = new AirTokenOpsBridgeClient({
       ...(opts.airtokenEnv ? { env: opts.airtokenEnv } : {}),
       ...(opts.airtokenFetch ?? opts.llmFetch ? { fetchFn: opts.airtokenFetch ?? opts.llmFetch } : {}),
@@ -926,9 +958,7 @@ export class SugentStewardHostService {
         });
       },
       onActionableInbound: async (ev) => {
-        if (opts.conciergeBridge) {
-          await opts.conciergeBridge.ingestWeChatEnvoyEvent(ev);
-        }
+        await this.handleWeChatEnvoyInbound(ev);
       },
     });
     this.codingHarnesses = new CodingHarnessRegistry([
@@ -1400,6 +1430,7 @@ export class SugentStewardHostService {
 
   dispose(): void {
     this.unsubscribeKgDelta();
+    this.wechatEnvoyCoordinator.dispose();
     this.postTurnDigester.dispose();
     this.duoCrystallizer.dispose();
     this.chatRecall.close();
@@ -1473,9 +1504,29 @@ export class SugentStewardHostService {
     if (gw.baseUrl && gw.apiKey) return { baseUrl: gw.baseUrl, apiKey: gw.apiKey, model: selectModelForRole(gw, role) };
     const def = this.opts.providerRegistry?.getDefaultProvider();
     if (def?.enabled && def.baseUrl) {
-      return { baseUrl: def.baseUrl, apiKey: def.apiKey, model: def.defaultModel || def.models?.[0] || selectModelForRole(gw, role) };
+      const routingKey = role === "computer_use" ? "computerUse" : role;
+      const explicitRoleModel = this.opts.providerRegistry?.routing?.[routingKey];
+      const fallback = def.defaultModel || def.models?.[0] || selectModelForRole(gw, role);
+      const picked =
+        role === "assessor"
+          ? selectLightweightEnvoyModel(explicitRoleModel, def.models ?? [], fallback)
+          : explicitRoleModel || fallback;
+      return { baseUrl: def.baseUrl, apiKey: def.apiKey, model: picked };
     }
     return undefined;
+  }
+
+  private resolveLightweightEnvoyEndpoint(): EnvoyLightweightEndpoint | undefined {
+    const ep = this.resolveLiveRoleEndpoint("assessor");
+    if (!ep) return undefined;
+    const def = this.opts.providerRegistry?.getDefaultProvider();
+    const explicitAssessor = this.opts.providerRegistry?.routing?.assessor;
+    const poolModels = this.modelPoolSync.listChatCandidates().map((m) => m.rawModelId);
+    const mergedModels = Array.from(new Set([...(def?.models ?? []), ...poolModels]));
+    return {
+      ...ep,
+      model: selectLightweightEnvoyModel(explicitAssessor, mergedModels, ep.model),
+    };
   }
 
   private resolveLiveLlmEndpoint(): StewardLlmEndpoint | undefined {
@@ -2104,11 +2155,13 @@ export class SugentStewardHostService {
             const mergedFleet = this.getMergedOpsFleetSnapshot();
             const pendingGroupDigests = this.groupScribe.listDigests({ status: "pending_approval" });
             const pubQueue = this.getPublicConciergeQueue();
+            const envoyThreads = this.wechatEnvoyCoordinator.listThreads(5);
             const synSnap = this.directorSynergy.getStatusSnapshot();
             return {
               ...(mergedFleet ? { opsFleet: mergedFleet } : {}),
               ...(pendingGroupDigests.length ? { groupDigests: pendingGroupDigests } : {}),
               ...(pubQueue.length ? { publicConciergeQueue: pubQueue } : {}),
+              ...(envoyThreads.length ? { wechatEnvoyThreads: envoyThreads } : {}),
               awayBridge: {
                 pendingPauses: synSnap.pendingPauses,
                 pendingCompletionReviews: synSnap.pendingCompletionReviews,
@@ -4044,6 +4097,99 @@ export class SugentStewardHostService {
     };
   }
 
+  isWeChatEnvoyOwnerPeer(peerOrSenderId: string): boolean {
+    return isWeChatEnvoyOwner(this.wechatEnvoyPoller.getConfig(), peerOrSenderId);
+  }
+
+  async notifyOwnerViaWeChatEnvoy(text: string): Promise<boolean> {
+    if (!this.wechatEnvoyClient.isConfigured()) return false;
+    const ownerWxid = this.wechatEnvoyPoller.getConfig().ownerWxids?.[0]?.trim();
+    if (!ownerWxid) return false;
+    const res = await this.wechatEnvoyClient.sendMessage({
+      chatId: ownerWxid,
+      text,
+      isOwnerRecipient: true,
+    });
+    return res.ok;
+  }
+
+  private async notifyOwnerFromWeChatEnvoy(text: string, urgent: boolean): Promise<void> {
+    if (await this.notifyOwnerViaWeChatEnvoy(text)) return;
+    if (this.opts.notifyOwner) {
+      await Promise.resolve(
+        this.opts.notifyOwner(text, { urgency: urgent ? "high" : "normal", title: "微信外联实况" }),
+      ).catch(() => {});
+    }
+  }
+
+  private recallWeChatEnvoyPeerContext(peerId: string): {
+    peerBrief: string;
+    preferences: string[];
+    taboos: string[];
+    canaryTokens: string[];
+  } {
+    const rel = this.ledger
+      .snapshotForCaller("owner_private")
+      .relationships.find((r) => r.id === peerId || r.id === `rel:${peerId}` || r.name === peerId);
+    const peerBrief = rel
+      ? `${rel.name}${rel.roleTag ? `（${rel.roleTag}）` : ""}`
+      : "暂无历史建档记录（首次来访联系人）";
+    const canaryTokens = this.opts.conciergeBridge
+      ? this.opts.conciergeBridge.collectOwnerPrivateCanaryTokens(peerId)
+      : [];
+    return {
+      peerBrief,
+      preferences: rel?.preferences ? [...rel.preferences] : [],
+      taboos: rel?.taboos ? [...rel.taboos] : [],
+      canaryTokens,
+    };
+  }
+
+  async handleWeChatEnvoyInbound(ev: WeChatEnvoyActionableInboundEvent): Promise<void> {
+    const msg = ev.message;
+    const isOwnerDm = !msg.isGroup && (ev.isOwnerDm || this.isWeChatEnvoyOwnerPeer(msg.senderId || msg.chatId));
+    if (isOwnerDm) {
+      const simMatch = /^(?:演练\s*[:：]|\/sim\s+)([\s\S]+)$/i.exec(msg.text.trim());
+      if (simMatch?.[1]) {
+        const sim = await this.wechatEnvoyCoordinator.simulateExternalTurn(simMatch[1].trim());
+        const preview = [
+          `🧪【外联演练 · ${sim.tier}${sim.modelUsed ? ` · ${sim.modelUsed}` : ""}】`,
+          sim.replied ? `我会这样回对方：${sim.replyText}` : "判定为礼貌收尾，静默不打扰对方。",
+          sim.briefingText ? `---\n同步给你看的简报预览：\n${sim.briefingText}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+        await this.wechatEnvoyClient.sendMessage({ chatId: msg.chatId, text: preview, isOwnerRecipient: true });
+        return;
+      }
+      let replyText: string | undefined;
+      if (this.opts.onOwnerWeChatEnvoyMessage) {
+        replyText = await this.opts.onOwnerWeChatEnvoyMessage({
+          senderId: msg.senderId,
+          senderName: msg.senderName,
+          chatId: msg.chatId,
+          text: msg.text,
+        });
+      }
+      if (!replyText) {
+        const out = await this.converse({ text: msg.text, callerDomain: "owner_private", channel: "weixin" });
+        replyText = out.reply;
+      }
+      if (replyText?.trim()) {
+        await this.wechatEnvoyClient.sendMessage({ chatId: msg.chatId, text: replyText.trim(), isOwnerRecipient: true });
+      }
+      return;
+    }
+    if (msg.isGroup && this.opts.conciergeBridge) {
+      await this.opts.conciergeBridge.ingestWeChatEnvoyEvent(ev);
+      return;
+    }
+    await this.wechatEnvoyCoordinator.handleExternalInbound({
+      message: msg,
+      sealedFilePath: ev.envelope.absoluteFilePath,
+    });
+  }
+
   getWeChatEnvoyOverview(): {
     configured: boolean;
     pollerRunning: boolean;
@@ -4051,6 +4197,7 @@ export class SugentStewardHostService {
     whitelistedGroups: string[];
     pendingGroupDigests: GroupScribeDigestCard[];
     publicConciergeQueue: OpsPublicConciergeItem[];
+    recentThreads: EnvoyPeerSession[];
   } {
     const cfg = this.wechatEnvoyPoller.getConfig();
     const { apiToken, ...restCfg } = cfg;
@@ -4061,6 +4208,7 @@ export class SugentStewardHostService {
       whitelistedGroups: this.groupScribe.getWhitelistedGroupIds(),
       pendingGroupDigests: this.groupScribe.listDigests({ status: "pending_approval" }),
       publicConciergeQueue: this.getPublicConciergeQueue(),
+      recentThreads: this.wechatEnvoyCoordinator.listThreads(8),
     };
   }
 
@@ -4144,11 +4292,16 @@ export class SugentStewardHostService {
     action:
       | "status"
       | "poll_now"
+      | "list_threads"
+      | "steer_peer"
       | "distill_group"
       | "approve_digest"
       | "dismiss_digest"
       | "update_allowlist"
       | "reply_public_visitor";
+    peerQuery?: string;
+    directive?: string;
+    immediateMessage?: string;
     groupId?: string;
     groupName?: string;
     projectKey?: string;
@@ -4169,6 +4322,16 @@ export class SugentStewardHostService {
     }
     if (input.action === "poll_now") {
       return { ok: true, cycle: await this.pollWeChatEnvoyOnce(), ...this.getWeChatEnvoyOverview() };
+    }
+    if (input.action === "list_threads") {
+      return { ok: true, threads: this.wechatEnvoyCoordinator.listThreads(15) };
+    }
+    if (input.action === "steer_peer") {
+      return this.wechatEnvoyCoordinator.steerPeer({
+        ...(input.peerQuery ? { peerQuery: input.peerQuery } : {}),
+        ...(input.directive ? { directive: input.directive } : {}),
+        ...(input.immediateMessage ? { immediateMessage: input.immediateMessage } : {}),
+      });
     }
     if (input.action === "distill_group") {
       const gid = String(input.groupId ?? "").trim() || this.groupScribe.getWhitelistedGroupIds()[0] || "";
@@ -5096,8 +5259,21 @@ export class SugentStewardHostService {
     if (op === "avatar_studio" && String(args.subAction ?? "list").trim().toLowerCase() === "list") {
       return this.executeAvatarStudioOp({ botId: params.botId, subAction: "list", args });
     }
+    if (op === "wechat_envoy" && ["status", "list_threads"].includes(String(args.subAction ?? "list_threads"))) {
+      return this.executeWeChatEnvoyToolAction({
+        action: (String(args.subAction ?? "list_threads") as "status" | "list_threads"),
+      });
+    }
     if (params.isObserveRule) {
       return { ok: false, errorCode: "OBSERVE_RULE_READ_ONLY", error: "只读观察规则禁止执行写操作" };
+    }
+    if (op === "wechat_envoy") {
+      return this.executeWeChatEnvoyToolAction({
+        action: String(args.subAction ?? "steer_peer") as Parameters<SugentStewardHostService["executeWeChatEnvoyToolAction"]>[0]["action"],
+        ...(typeof args.peerQuery === "string" ? { peerQuery: args.peerQuery } : {}),
+        ...(typeof args.directive === "string" ? { directive: args.directive } : {}),
+        ...(typeof args.immediateMessage === "string" ? { immediateMessage: args.immediateMessage } : {}),
+      });
     }
     if (op === "avatar_studio") {
       return this.executeAvatarStudioOp({
@@ -6016,8 +6192,19 @@ export class SugentStewardHostService {
       "- 当日常对话或 Gemini 讨论碰撞出反常识洞察或踩坑教训，或主理人审看每周选题时，可调用 `steward_fleet(action='think_tank', subAction='capture_spark'|'weekly_brief'|'select_spark'|'propose_draft'|'publish_confirmed')` 打通公域智库选题与签发流。",
       "- 凡主理人要求新建、导入、微调或切换 Sugent 形象（Avatar），直接调用 `steward_fleet(action='avatar_studio', subAction='generate'|'import'|'activate'|'customize'|'list', title=..., prompt=..., docPath=<可选 inbox/或 media/参考图>)` 一步完成 3×3 姿态生成、自动抠图对齐与全局换装，并用 `present` 交付返回的 `workspacePortraitPath`，严禁先调 `generate_image` 再在 bash 用 `sips`/`PIL` 手工转 JPEG/PNG。",
       `- 主理人标准时区：${this.ownerTimeZone}；设置定时消息/提醒请用 rule_create（相对延迟支持 schedule="in 3m"），写入或查询带定时唤醒的待办请用 steward_fleet(action="upsert_todo"|"list_todos", dueAt="in 3m" | "YYYY-MM-DD HH:MM")。`,
+      "- 若主理人对近期微信外联实况下达口径定调或嘱咐向某人传话/回复（如“告诉刚才那个人周五三点有空”或“以后张三问进度按标准版回”），优先调用 `manage_wechat_envoy(action='list_threads' | 'steer_peer', peerQuery=..., directive=..., immediateMessage=...)` 并用自然口吻向主理人反馈结果。",
       "- 表达自然度铁律：面向主理人的最终回复一律使用清晰自然的人话，禁止裸露内部代码字段名、数据结构名、底层通信细节、原始指令编号（如 `ecmd-*`）或裸退出码，除非主理人明确要求排查技术细节。",
     ].join("\n"));
+    const recentEnvoyThreads = this.wechatEnvoyCoordinator.listThreads(3);
+    if (recentEnvoyThreads.length > 0) {
+      const threadLines = recentEnvoyThreads.map((t) => {
+        const lastPeer = [...t.recentTurns].reverse().find((x) => x.role === "peer")?.text ?? "";
+        const lastEnvoy = [...t.recentTurns].reverse().find((x) => x.role === "envoy")?.text ?? "";
+        const dirTag = t.standingDirective ? ` · 已定调:${t.standingDirective.slice(0, 40)}` : "";
+        return `- ${t.peerDisplayName} (${t.peerId})${dirTag}：对方「${lastPeer.slice(0, 50)}」 / 已回「${lastEnvoy.slice(0, 50)}」`;
+      });
+      parts.push(`【微信外联最近实况】\n${threadLines.join("\n")}`);
+    }
     const decisionBrief = conversationId ? this.decisionHub?.buildThreadDecisionPromptContext(conversationId) : "";
     if (decisionBrief) parts.push(decisionBrief);
     return parts.join("\n\n");

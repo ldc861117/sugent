@@ -201,11 +201,16 @@ export interface StewardLlmToolsPort<TWorkbench extends StewardWorkbenchLike = S
     action:
       | "status"
       | "poll_now"
+      | "list_threads"
+      | "steer_peer"
       | "distill_group"
       | "approve_digest"
       | "dismiss_digest"
       | "update_allowlist"
       | "reply_public_visitor";
+    peerQuery?: string;
+    directive?: string;
+    immediateMessage?: string;
     groupId?: string;
     groupName?: string;
     projectKey?: string;
@@ -553,14 +558,17 @@ const LLM_TOOLS = [
     type: "function",
     function: {
       name: "manage_wechat_envoy",
-      description: "管理独立手机号助理微信号无头边车、白名单项目群静默纪要提炼与审批入账、以及官网数字分身公域访客代回。",
+      description: "管理独立助理微信号：查询外联实况会话(list_threads)、为主理人并行下达外联回复口径定调或立即向指定外部联系人补发话术(steer_peer)、查边车状态(status)、手动拉取(poll_now)、群纪要提炼审批及官网访客代回。",
       parameters: {
         type: "object",
         properties: {
           action: {
             type: "string",
-            enum: ["status", "poll_now", "distill_group", "approve_digest", "dismiss_digest", "update_allowlist", "reply_public_visitor"],
+            enum: ["status", "poll_now", "list_threads", "steer_peer", "distill_group", "approve_digest", "dismiss_digest", "update_allowlist", "reply_public_visitor"],
           },
+          peerQuery: { type: "string", description: "目标外部联系人昵称或 wxid（steer_peer 留空则默认最近一位私聊联系人）" },
+          directive: { type: "string", description: "今后对该联系人持久生效的回复口径指示" },
+          immediateMessage: { type: "string", description: "立即以自然口吻发给该联系人的补充微信消息正文" },
           groupId: { type: "string", description: "项目群 ID（如 xxx@chatroom）" },
           groupName: { type: "string", description: "可选项目群名称" },
           projectKey: { type: "string", description: "可选关联项目标识" },
@@ -772,6 +780,18 @@ function buildSystemPrompt(
       : []),
     ...(wb.opsFleet?.publicConciergeQueue?.length
       ? [`官网数字分身待批来客(${wb.opsFleet.publicConciergeQueue.length}位)：${wb.opsFleet.publicConciergeQueue.slice(0, 3).map((v) => `${v.sessionId}「${v.actorLabel || v.actorName || "访客"}」(${v.intentSummary || v.summary || "待审咨询"})`).join(" | ")}`]
+      : []),
+    ...(wb.wechatEnvoyThreads?.length
+      ? [
+          `近期微信外联实况(${wb.wechatEnvoyThreads.length}位)：${wb.wechatEnvoyThreads
+            .slice(0, 3)
+            .map((t) => {
+              const p = [...t.recentTurns].reverse().find((x) => x.role === "peer")?.text ?? "";
+              const e = [...t.recentTurns].reverse().find((x) => x.role === "envoy")?.text ?? "";
+              return `${t.peerDisplayName}(${t.peerId})${t.standingDirective ? `[定调:${t.standingDirective.slice(0, 24)}]` : ""}：对方「${p.slice(0, 28)}」/ 已回「${e.slice(0, 28)}」`;
+            })
+            .join(" | ")}（若主理人要求定调或向外部联系人传话/补充回复，调用 manage_wechat_envoy(action='steer_peer', peerQuery=..., directive=..., immediateMessage=...)）`,
+        ]
       : []),
     `当前主理人本地时间：${wall.dateTimeText}（${ownerTimeZone}）；设置定时消息/提醒请调用 manage_schedule_or_reminder（相对延迟支持 schedule="in 3m"），记录带准点唤醒的待办请调用 capture_note_or_todo 并填写 dueAt / wakeInOrAt。`,
     `价值红线与墓碑：${guards.length ? guards.join("；") : "暂无"}`,
@@ -1466,6 +1486,9 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
     const action = String(args.action ?? "status") as Parameters<NonNullable<StewardLlmToolsPort["manageWeChatEnvoy"]>>[0]["action"];
     return fn({
       action,
+      ...(typeof args.peerQuery === "string" ? { peerQuery: args.peerQuery } : {}),
+      ...(typeof args.directive === "string" ? { directive: args.directive } : {}),
+      ...(typeof args.immediateMessage === "string" ? { immediateMessage: args.immediateMessage } : {}),
       ...(typeof args.groupId === "string" ? { groupId: args.groupId } : {}),
       ...(typeof args.groupName === "string" ? { groupName: args.groupName } : {}),
       ...(typeof args.projectKey === "string" ? { projectKey: args.projectKey } : {}),

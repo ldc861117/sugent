@@ -96,14 +96,29 @@ describe("Hybrid project planning & /ops commitment bridge", () => {
       expect(toolOut.roadmapItemId).toBe("P3.6");
       expect(host.drainPendingOpsCommitmentUpdates().some((u) => u.id === "todo:repo:ldc/sugent:e5f60708" && u.status === "closed")).toBe(true);
 
-      // TS roadmap parser parses real Wave P3 ROADMAP.md into monitoring with dual-track counts
+      // TS roadmap parser parses Wave P3 monitoring state with dual-track counts accurately
+      const waveP3MonitoringFixture = [
+        "# Sugent Roadmap",
+        "### Wave P3（第 12–13 周 · 双微信号闭环）",
+        "- [x] **P3.1 [AI] 双通道转发提取**",
+        "- [x] **P3.2 [AI] 3s 转发简报**",
+        "- [x] **P3.3 [AI] 边车协议客户端**",
+        "- [x] **P3.4 [AI] 群纪要脱敏器**",
+        "- [x] **P3.5 [观察窗] 稳态观测**",
+        "- [ ] **P3.6 [我] 养号 5-7 天**",
+        "- [ ] **P3.7 [我] 真机扫码绑定**",
+      ].join("\n");
+      const parsedFixture = parseRepoRoadmapMarkdown(waveP3MonitoringFixture);
+      expect(parsedFixture.activeNode?.status).toBe("monitoring");
+      expect(parsedFixture.activeNode?.progress.codeDone).toBe(4);
+      expect(parsedFixture.activeNode?.progress.realDone).toBe(1);
+      expect(parsedFixture.activeNode?.progress.realTotal).toBe(3);
+      expect(parsedFixture.activeNode?.progress.pct).toBeLessThan(100);
+
       const realRoadmap = fs.readFileSync(path.resolve(process.cwd(), "docs/ROADMAP.md"), "utf8");
-      const parsed = parseRepoRoadmapMarkdown(realRoadmap);
-      expect(parsed.activeNode?.status).toBe("monitoring");
-      expect(parsed.activeNode?.progress.codeDone).toBe(4);
-      expect(parsed.activeNode?.progress.realDone).toBe(1);
-      expect(parsed.activeNode?.progress.realTotal).toBe(3);
-      expect(parsed.activeNode?.progress.pct).toBeLessThan(100);
+      const parsedReal = parseRepoRoadmapMarkdown(realRoadmap);
+      expect(parsedReal.nodes?.length).toBeGreaterThanOrEqual(8);
+      expect(parsedReal.overallProgress?.total).toBeGreaterThan(0);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
