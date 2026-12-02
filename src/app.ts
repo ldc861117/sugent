@@ -84,6 +84,7 @@ import {
   resolveSugentGatewayConfig,
   resolveUnifiedCausalLedgerDir,
   resolveUnifiedKnowledgeGraphDir,
+  selectLightweightEnvoyModel,
   type CustomOpenAIMediaProviderConfig,
   type GeminiWeb2ApiProbeResult,
   type ProviderSyncResult,
@@ -284,11 +285,19 @@ export class App {
         if (gw.baseUrl && gw.apiKey) return { baseUrl: gw.baseUrl, apiKey: gw.apiKey, model };
         const def = this.providers.getDefaultProvider();
         if (def?.enabled && def.baseUrl) {
-          return { baseUrl: def.baseUrl, apiKey: def.apiKey, model: def.defaultModel || def.models?.[0] || model };
+          const picked = selectLightweightEnvoyModel(
+            this.providers.routing.assessor,
+            def.models ?? [],
+            def.defaultModel || model,
+          );
+          return { baseUrl: def.baseUrl, apiKey: def.apiKey, model: picked };
         }
         return undefined;
       },
       resolveActorRole: ({ channel, botId, account, conversationId, senderId }) => {
+        if (channel === "wechat_envoy" && this.stewardService?.isWeChatEnvoyOwnerPeer(senderId || conversationId)) {
+          return "owner";
+        }
         const acctKey = account || botId;
         const ownerPeer = this.access.owner(acctKey, channel)?.peerId;
         if (ownerPeer && (ownerPeer === conversationId || ownerPeer === senderId)) {
@@ -377,6 +386,21 @@ export class App {
       duoBridgeTokens: [duoBridgeToken].filter(Boolean),
       allowedDuoEnvoyGroupIds: duoAllowedGroups,
       wechatEnvoyEnv: this.opsEnv,
+      onOwnerWeChatEnvoyMessage: async ({ senderId, chatId, text }) => {
+        const peerId = senderId || chatId;
+        const conv = this.store.ensureConversation("default", "wechat_envoy", peerId, "Owner", "dm");
+        this.activeOwnerConvByChannel.set("wechat_envoy", { botId: "default", conversationId: conv.id });
+        const res = await this.ownerStewardRouter.tryHandleInbound({
+          botId: "default",
+          account: "default",
+          channel: "wechat_envoy",
+          peerId,
+          isGroup: false,
+          isOwnerPeer: true,
+          text,
+        });
+        return res.handled ? res.reply : undefined;
+      },
       knowledgeGraph: this.knowledgeGraph,
       localBudgets: this.localBudgets,
       providerRegistry: this.providers,
@@ -1554,7 +1578,13 @@ export class App {
       deliveredOrHeld = true;
     };
 
+    if (await this.stewardService.notifyOwnerViaWeChatEnvoy(text).catch(() => false)) {
+      deliveredOrHeld = true;
+      sentLiveIm = true;
+    }
+
     for (const [key, ch] of this.channels) {
+      if (sentLiveIm) break;
       try {
         if (ch?.weixin) {
           if (typeof ch.weixin.ownerQuotaSnapshot === "function") {

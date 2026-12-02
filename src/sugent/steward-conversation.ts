@@ -19,6 +19,7 @@ import type { CapabilityAwarenessSnapshot } from "./capability-awareness.js";
 import type { AuthorizedFileMatch, ReadAuthorizedFileResult } from "./authorized-file-reader.js";
 import type { OpsStewardPendingSnapshot } from "./ops-bridge-client.js";
 import { isSelfPortraitInquiry, type HolisticOwnerPortrait } from "./panoramic-confidant.js";
+import type { EnvoyPeerSession } from "./wechat-envoy-sidecar.js";
 
 export interface StewardConversationTurnInput {
   text: string;
@@ -147,6 +148,7 @@ export interface StewardWorkbenchLike {
     status: string;
     threeLineSummary: [string, string, string];
   }>;
+  wechatEnvoyThreads?: EnvoyPeerSession[];
 }
 export interface StewardConversationHostPort<TWorkbench extends StewardWorkbenchLike = StewardWorkbenchLike> {
   getWorkbench(callerDomain?: CallerAccessDomain): TWorkbench;
