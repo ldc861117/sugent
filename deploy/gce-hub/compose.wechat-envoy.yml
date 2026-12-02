@@ -25,6 +25,9 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.depends-on=sugent-gce-hub"
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       TMPDIR: /var/cache/agent-wechat
