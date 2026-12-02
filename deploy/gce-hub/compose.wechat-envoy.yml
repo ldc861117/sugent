@@ -16,6 +16,9 @@ services:
     network_mode: "service:sugent-hub"
     depends_on:
       - sugent-hub
+    user: "10001:10001"
+    read_only: true
+    command: ["serve", "--data-dir", "/var/lib/agent-wechat", "--listen", "127.0.0.1:6174"]
     mem_limit: 384m
     memswap_limit: 512m
     cap_drop:
@@ -25,7 +28,6 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       TMPDIR: /var/cache/agent-wechat
-      AGENT_WECHAT_TOKEN: ${SUGENT_WECHAT_ENVOY_TOKEN:-}
       PROXY: ${AGENT_WECHAT_PROXY:-}
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m,mode=1777

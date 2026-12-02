@@ -902,9 +902,6 @@ export class ConciergeChannelBridge {
   }
 
   interceptRuntimeReply(ev: InboundEvent): { handled: boolean; ack?: string } | undefined {
-    if (!this.config.enabled) {
-      return undefined;
-    }
     if (ev.channel !== "weixin" && ev.channel !== "feishu") {
       return undefined;
     }
@@ -930,6 +927,10 @@ export class ConciergeChannelBridge {
       }
       this.enqueueTask(this.processInboundEvent(ev));
       return { handled: true };
+    }
+
+    if (!this.config.enabled) {
+      return undefined;
     }
 
     this.enqueueTask(this.processInboundEvent(ev));
