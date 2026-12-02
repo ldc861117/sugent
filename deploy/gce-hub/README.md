@@ -63,12 +63,14 @@ docker compose ps
 
 ### 5.3 组合启动与首次建号扫码
 
-`compose.wechat-envoy.yml` 采用 `network_mode: "service:sugent-hub"` 与 `sugent-gce-hub` 共享同一环回网络命名空间，使 `wx serve` 严守 `127.0.0.1:6174` 环回绑定的同时，主脑可直接经 `http://127.0.0.1:6174` 零桥接损耗通信：
+`compose.wechat-envoy.yml` 采用 `network_mode: "service:sugent-hub"` 与 `sugent-gce-hub` 共享同一环回网络命名空间，使 `wx serve` 严守 `127.0.0.1:6174` 环回绑定的同时，主脑可直接经 `http://127.0.0.1:6174` 零桥接损耗通信。首次启动会在容器内 `/var/lib/agent-wechat/api-token` 生成鉴权令牌，须写入 `.env` 的 `SUGENT_WECHAT_ENVOY_TOKEN` 后重建容器生效：
 
 ```bash
 docker compose -f compose.yml -f compose.wechat-envoy.yml up -d
-docker exec -it agent-wechat-native wx accounts create --alias envoy
-docker exec -it agent-wechat-native wx --account envoy auth login
+docker exec agent-wechat-native wx --data-dir /var/lib/agent-wechat accounts create --alias envoy --json
+# 将 /var/lib/agent-wechat/api-token 填入 .env 的 SUGENT_WECHAT_ENVOY_TOKEN 与 SUGENT_WECHAT_ENVOY_ACCOUNT_ID 后同时重建两者以共享网络命名空间：
+docker compose -f compose.yml -f compose.wechat-envoy.yml up -d --force-recreate sugent-hub agent-wechat
+docker exec -it agent-wechat-native wx --data-dir /var/lib/agent-wechat --account envoy auth login
 ```
 
 ### 5.4 快照缓存定期清理（`/var/cache/agent-wechat`）

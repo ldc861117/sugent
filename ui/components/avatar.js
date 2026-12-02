@@ -235,8 +235,8 @@ export function BotAvatar({
   onDoubleClick,
   onContextMenu,
 }) {
-  const studio = useAvatarStudio(false);
   const rawKey = char ? char : neutral ? MAIN_CHAR : charOf(bot || (id || name ? { id, name } : null));
+  const studio = useAvatarStudio(Boolean(useActivePack || String(rawKey || "").startsWith("custom:")));
   const resolvedPack = pack || (useActivePack && studio?.activePack) || getAvatarPackById(rawKey);
   const key = resolvedPack ? resolvedPack.id : (BOT_CHARS[rawKey] ? rawKey : MAIN_CHAR);
   const c = (resolvedPack && resolvedPack.rig) || BOT_CHARS[key] || BOT_CHARS[MAIN_CHAR];
@@ -351,9 +351,11 @@ export function BotAvatar({
   </div>`;
 }
 
-/** 选角色：一排 6 个头像（单选）。value 为空时高亮 fallback（当前由 id 决定的那个） */
+/** 选角色：内置角色 + Avatar Studio 自定义形象（单选）。value 为空时高亮 fallback */
 export function AvatarPicker({ value, fallback, onChange, size = 44, label = t("avatar.label") }) {
+  const studio = useAvatarStudio(true);
   const cur = value || fallback;
+  const customPacks = (studio?.packs || []).filter((p) => p.kind === "custom");
   return html`<div class="avatar-picker" role="radiogroup" aria-label=${label}>
     ${CHAR_KEYS.map((k) => {
       const c = charText(k);
@@ -361,6 +363,15 @@ export function AvatarPicker({ value, fallback, onChange, size = 44, label = t("
           title=${`${c.name} · ${c.about}`} onClick=${() => k !== cur && onChange(k)}>
         <${BotAvatar} char=${k} size=${size} state=${k === cur ? "listening" : "idle"} />
         <span class="avatar-name">${c.name}</span>
+      </button>`;
+    })}
+    ${customPacks.map((p) => {
+      const optKey = `custom:${p.id}`;
+      const selected = cur === optKey || cur === p.id;
+      return html`<button type="button" key=${optKey} class=${`avatar-opt${selected ? " on" : ""}`} role="radio" aria-checked=${selected}
+          title=${`${p.name} · ${p.about || ""}`} onClick=${() => !selected && onChange(optKey)}>
+        <${BotAvatar} pack=${p} size=${size} state=${selected ? "listening" : "idle"} />
+        <span class="avatar-name">${p.name}</span>
       </button>`;
     })}
   </div>`;

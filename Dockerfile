@@ -33,7 +33,7 @@ RUN node scripts/prepare-dsh.mjs && npm cache clean --force
 # ---- 运行时 ----
 FROM node:22-bookworm-slim
 # bubblewrap：DSH 的 bash 沙箱（容器内若禁止 user namespace，DSH 自动回退到 Landlock）
-RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap python3 git ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap python3 python3-pil git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 ENV NODE_ENV=production \

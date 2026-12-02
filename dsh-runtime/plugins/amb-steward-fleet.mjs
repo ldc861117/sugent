@@ -34,29 +34,29 @@ export function apply(ctx) {
   ctx.tools.register(defineTool({
     name: 'steward_fleet',
     description:
-      'Query real-time /ops + edge project status, gitSyncAlerts, TASKS.md queue, full roadmap stages/items, holistic owner portrait, Duo/Atlas memory, cross-channel/cross-year chat transcripts (recall_chat_history), and Topic Sparks / Think Tank publishing pipeline (think_tank); read sanitized governance docs; upsert/list/complete human todos with timed wakeup; or dispatch coding tasks.',
+      'Query /ops + edge status, TASKS.md, roadmap, owner portrait, Atlas/chat recall, Think Tank, Avatar Studio (generate/import/activate/customize/list), governance docs, todos, decision_hub, or dispatch_coding.',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'recall_chat_history', 'dispatch_coding', 'upsert_todo', 'list_todos', 'complete_todo', 'director_synergy', 'think_tank', 'decision_hub'],
-        description: 'Operation: overview, read_doc, panoramic_portrait, recall_memory, recall_chat_history, dispatch_coding, upsert_todo, list_todos, complete_todo, director_synergy, think_tank, or decision_hub.',
+        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'recall_chat_history', 'dispatch_coding', 'upsert_todo', 'list_todos', 'complete_todo', 'director_synergy', 'think_tank', 'decision_hub', 'avatar_studio'],
+        description: 'Operation to perform.',
       },
       projectQuery: {
         type: 'string',
-        description: 'Project name/slug filter or target (e.g. Andy-web, self-a-web, sugent, airtoken).',
+        description: 'Project name/slug filter or target.',
       },
       additionalProjects: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Optional extra repo names/keys when dispatch_coding spans multiple coupled repositories.',
+        description: 'Extra repo keys for multi-repo dispatch_coding.',
       },
       subAction: {
         type: 'string',
-        description: 'Sub-action for director_synergy (status, respond_pause, respond_completion, approve_release, correct_proxy, audit_closeout) or think_tank (capture_spark, list_sparks, weekly_brief, select_spark, propose_draft, publish_confirmed).',
+        description: 'Sub-action for director_synergy, think_tank, decision_hub, or avatar_studio (list|generate|import|activate|customize|delete).',
       },
-      sparkId: { type: 'string', description: 'Topic spark ID (SPK-...) for think_tank select_spark.' },
-      targetKind: { type: 'string', description: 'Target publication genre for think_tank: insight_essay, tombstone, or radio_log.' },
+      sparkId: { type: 'string', description: 'Spark ID (SPK-...) for think_tank.' },
+      targetKind: { type: 'string', description: 'think_tank genre or avatar_studio layout (grid_3x3|grid_3x2|single).' },
       sourceKind: { type: 'string', description: 'Spark source kind: sugent_chat, gemini_drop, public_signal, or manual.' },
       counterIntuitiveHook: { type: 'string', description: 'Counter-intuitive insight angle for think_tank capture_spark.' },
       evidenceAnchor: { type: 'string', description: 'Evidence or ledger excerpt for think_tank capture_spark.' },
@@ -89,7 +89,7 @@ export function apply(ctx) {
       },
       docPath: {
         type: 'string',
-        description: 'Relative markdown path for read_doc (default ROADMAP.md; also TASKS.md, STATUS.md, AGENTS.md, docs/plans/<file>.md).',
+        description: 'Relative path for read_doc (ROADMAP.md/TASKS.md/STATUS.md) or workspace image path (inbox/xxx.jpg) for avatar_studio.',
       },
       todoQuery: {
         type: 'string',

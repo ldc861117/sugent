@@ -257,8 +257,10 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
   };
   const COMPANION_SIGNAL_KINDS = new Set(["main_state", "handoff", "studio_updated", "toggle_quiet"]);
   let lastCompanionSignal: CompanionSignalRecord | null = null;
+  let lastSeenStudioAt = app.stewardService.avatarStudio.lastMutatedAt;
   const emitCompanionSignal = (signal: CompanionSignalRecord): CompanionSignalRecord => {
     lastCompanionSignal = signal;
+    lastSeenStudioAt = app.stewardService.avatarStudio.lastMutatedAt;
     app.desktop?.notifyCompanion?.({ ...signal });
     return signal;
   };
@@ -1411,7 +1413,6 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         const b = await readJson(req);
         try {
           const out = await app.stewardService.avatarStudio.generateFromBlank(b);
-          emitCompanionSignal({ kind: "studio_updated", at: Date.now() });
           return send(res, 200, out);
         } catch (e) {
           throw new HttpError(400, (e as Error).message);
@@ -1420,8 +1421,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       if (sub === "avatars/import" && m === "POST") {
         const b = await readJson(req, 12_000_000);
         try {
-          const out = app.stewardService.avatarStudio.importFromImage(b);
-          emitCompanionSignal({ kind: "studio_updated", at: Date.now() });
+          const out = await app.stewardService.avatarStudio.importFromImageAsync(b);
           return send(res, 200, out);
         } catch (e) {
           throw new HttpError(400, (e as Error).message);
@@ -1430,22 +1430,24 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       if (sub === "avatars/activate" && m === "POST") {
         const b = await readJson(req);
         const out = app.stewardService.avatarStudio.setActivePack(String(b.id ?? ""));
-        emitCompanionSignal({ kind: "studio_updated", at: Date.now() });
         return send(res, 200, out);
       }
       if (sub === "avatars/customize" && m === "PUT") {
         const b = await readJson(req);
         const out = app.stewardService.avatarStudio.updatePackAppearance(b);
-        emitCompanionSignal({ kind: "studio_updated", at: Date.now() });
         return send(res, 200, out);
       }
       if (seg[1] === "avatars" && seg[2] && seg.length === 3 && m === "DELETE") {
         const out = app.stewardService.avatarStudio.deletePack(seg[2]);
-        emitCompanionSignal({ kind: "studio_updated", at: Date.now() });
         return send(res, 200, out);
       }
       if (sub === "companion" && m === "GET") {
         const base = app.desktop?.companionState?.() ?? { supported: false, visible: false, expanded: false };
+        const studioAt = app.stewardService.avatarStudio.lastMutatedAt;
+        if (studioAt > lastSeenStudioAt) {
+          lastSeenStudioAt = studioAt;
+          lastCompanionSignal = { kind: "studio_updated", at: studioAt };
+        }
         return send(res, 200, { ...base, lastSignal: lastCompanionSignal });
       }
       if (sub === "companion" && m === "POST") {
@@ -1803,7 +1805,8 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       }
       const agentStatus = app.agent.status();
       const busyConversations = [...new Set([...live.conversations(), ...app.agent.turnsInProgress.keys()])];
-      return send(res, 200, { ...agentStatus, busy: [...new Set([...live.bots(), ...app.runtime.busyBots()])], busyConversations, background: app.tasks.background(), attention: items.length, needs: app.attention.byBot(items), consoleHead, webHeads });
+      const avatarStudioRev = app.stewardService.avatarStudio.getRevision();
+      return send(res, 200, { ...agentStatus, busy: [...new Set([...live.bots(), ...app.runtime.busyBots()])], busyConversations, background: app.tasks.background(), attention: items.length, needs: app.attention.byBot(items), consoleHead, webHeads, avatarStudioRev });
     }
     if (seg[0] === "channel-accounts") {
       if (seg.length === 1 && m === "GET") return send(res, 200, { accounts: app.channelAccounts() });
@@ -2358,6 +2361,18 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           steward: { ...cur.steward, ...(b.steward ?? {}) },
         });
         app.store.updateBot(id, { settings: merged });
+        if (b.avatar !== undefined && merged.avatar) {
+          const allBots = app.store.listBots();
+          const isPrimary = id === "default" || (allBots.length === 1 && allBots[0]?.id === id);
+          if (isPrimary) {
+            const cleanId = merged.avatar.replace(/^custom:/, "");
+            if (app.stewardService.avatarStudio.getActiveId() !== cleanId) {
+              try {
+                app.stewardService.avatarStudio.setActivePack(cleanId);
+              } catch { /* ignore unknown pack id */ }
+            }
+          }
+        }
         if (cur.selfEvolution.enabled !== merged.selfEvolution.enabled) {
           for (const c of app.store.listConversations(id)) {
             app.store.clearAgentSession(c.id);

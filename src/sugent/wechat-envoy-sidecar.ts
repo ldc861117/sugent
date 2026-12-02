@@ -31,6 +31,7 @@ export interface WeChatEnvoyInboundMessage {
   timestampMs: number;
   fromSelf: boolean;
   mentionedIds: string[];
+  mentionedSelf?: boolean;
   origin?: string;
   recalled?: boolean;
   rawPayload: Record<string, unknown>;
@@ -83,6 +84,7 @@ export type WeChatEnvoyLoginQrResult =
       qrUrl?: string;
       qrImageBase64?: string;
       qrAscii?: string;
+      operationId?: string;
       data: unknown;
     };
 
@@ -261,10 +263,15 @@ function normalizeTimestampMs(value: unknown, fallbackMs: number): number {
 }
 
 function extractMentionedIds(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
+  const list = Array.isArray(raw)
+    ? raw
+    : Array.isArray(asRecord(raw)?.userIds)
+      ? (asRecord(raw)?.userIds as unknown[])
+      : null;
+  if (!list) return [];
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const item of raw) {
+  for (const item of list) {
     let id: string | undefined;
     if (typeof item === "string") id = item.trim();
     else {
@@ -379,7 +386,16 @@ function normalizeInboundRecord(
   const inner = asRecord(outer.message ?? outer.payload ?? outer.data) ?? outer;
   const chatId =
     asNonEmptyString(
-      inner.chatId ?? inner.chat_id ?? inner.roomId ?? inner.room_id ?? inner.talker ?? outer.chatId ?? fallbackChatId,
+      inner.threadId ??
+        inner.thread_id ??
+        outer.threadId ??
+        inner.chatId ??
+        inner.chat_id ??
+        inner.roomId ??
+        inner.room_id ??
+        inner.talker ??
+        outer.chatId ??
+        fallbackChatId,
     ) ?? "";
   const messageId =
     asNonEmptyString(inner.messageId ?? inner.message_id ?? inner.msgId ?? inner.msg_id ?? inner.id ?? outer.id) ?? "";
@@ -400,18 +416,30 @@ function normalizeInboundRecord(
     ) ?? senderId;
   const text =
     asNonEmptyString(inner.text ?? inner.content ?? inner.body ?? inner.message) ?? "";
-  const fromSelf = Boolean(inner.fromSelf ?? inner.from_self ?? inner.isSelf ?? inner.self);
-  const mentionedIds = extractMentionedIds(
-    inner.mentionedIds ?? inner.mentioned_ids ?? inner.mentions ?? inner.atUserList,
+  const fromSelf = Boolean(
+    inner.fromSelf ?? inner.from_self ?? inner.isSelf ?? inner.self ?? (inner.direction === "outgoing"),
   );
+  const rawMentions = inner.mentionedIds ?? inner.mentioned_ids ?? inner.mentions ?? inner.atUserList;
+  const mentionedIds = extractMentionedIds(rawMentions);
+  const mentionsRec = asRecord(inner.mentions);
+  const mentionedSelf = Boolean(mentionsRec?.self === true || inner.mentionedSelf === true);
   const timestampMs = normalizeTimestampMs(
-    inner.timestampMs ?? inner.timestamp_ms ?? inner.timestamp ?? inner.createTime ?? outer.timestamp,
+    inner.timestampMs ??
+      inner.timestamp_ms ??
+      inner.timestamp ??
+      inner.createTime ??
+      inner.createdAt ??
+      inner.created_at ??
+      outer.timestamp ??
+      outer.createdAt,
     nowMs,
   );
   const origin = asNonEmptyString(inner.origin ?? outer.origin);
-  const recalled = Boolean(
-    inner.recalled ?? inner.isRecalled ?? outer.recalled ?? outer.type === "message.recalled",
-  );
+  const recalled =
+    Boolean(inner.recalled ?? inner.isRecalled ?? outer.recalled) ||
+    outer.type === "message.recalled" ||
+    Boolean(asRecord(inner.recall)) ||
+    inner.body === "[Message recalled]";
 
   return {
     messageId,
@@ -423,6 +451,7 @@ function normalizeInboundRecord(
     timestampMs,
     fromSelf,
     mentionedIds,
+    ...(mentionedSelf ? { mentionedSelf: true } : {}),
     ...(origin ? { origin } : {}),
     ...(recalled ? { recalled: true } : {}),
     rawPayload: inner,
@@ -586,16 +615,43 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
         asNonEmptyString(primaryAcct?.accountId ?? primaryAcct?.account_id ?? primaryAcct?.id);
       if (accountId && !this.cachedAccountId) this.cachedAccountId = accountId;
       const selfWxid = asNonEmptyString(
-        v1Rec?.selfWxid ?? v1Rec?.wxid ?? primaryAcct?.wxid ?? primaryAcct?.username,
+        v1Rec?.selfWxid ?? v1Rec?.wxid ?? primaryAcct?.wxid ?? primaryAcct?.username ?? primaryAcct?.peerId,
       );
       const selfName = asNonEmptyString(
-        v1Rec?.selfName ?? v1Rec?.nickname ?? primaryAcct?.nickname ?? primaryAcct?.alias ?? primaryAcct?.name,
+        v1Rec?.selfName ??
+          v1Rec?.nickname ??
+          primaryAcct?.displayName ??
+          primaryAcct?.nickname ??
+          primaryAcct?.alias ??
+          primaryAcct?.name,
       );
+      const connState = asNonEmptyString(
+        primaryAcct?.connectionState ?? primaryAcct?.authState ?? primaryAcct?.state ?? primaryAcct?.status,
+      )?.toLowerCase();
+      const loggedOutStates = new Set([
+        "logged_out",
+        "unauthenticated",
+        "disconnected",
+        "signed_out",
+        "awaiting_scan",
+        "awaiting_approval",
+      ]);
+      const connectedStates = new Set(["connected", "logged_in", "online", "ready"]);
       const loggedIn =
         typeof v1Rec?.loggedIn === "boolean"
           ? v1Rec.loggedIn
           : primaryAcct
-            ? primaryAcct.online !== false && primaryAcct.loggedIn !== false && primaryAcct.state !== "logged_out"
+            ? !(
+                (connState && loggedOutStates.has(connState)) ||
+                primaryAcct.online === false ||
+                primaryAcct.loggedIn === false
+              ) &&
+              Boolean(
+                (connState && connectedStates.has(connState)) ||
+                  primaryAcct.online === true ||
+                  primaryAcct.loggedIn === true ||
+                  selfWxid,
+              )
             : Boolean(selfWxid);
       return {
         ok: true,
@@ -654,10 +710,57 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
     };
   }
 
+  private async pollV1OperationQrPng(accountId: string, opId: string): Promise<string | undefined> {
+    const qrPath = `/v1/accounts/${encodeURIComponent(accountId)}/operations/${encodeURIComponent(opId)}/qr`;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      try {
+        const qrRes = await this.fetchFn(`${this.baseUrl}${qrPath}`, {
+          method: "GET",
+          headers: { authorization: `Bearer ${this.apiToken}`, accept: "image/png" },
+          signal: AbortSignal.timeout(this.timeoutMs),
+        });
+        const ct = qrRes.headers?.get("content-type") ?? "";
+        if (qrRes.ok && ct.toLowerCase().startsWith("image/png")) {
+          const buf = await qrRes.arrayBuffer();
+          return Buffer.from(buf).toString("base64");
+        }
+      } catch {
+        // retry shortly while login operation prepares QR
+      }
+      if (attempt < 7) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
+    return undefined;
+  }
+
   async getLoginQr(): Promise<WeChatEnvoyLoginQrResult> {
     if (!this.isConfigured()) return { ok: false, skipped: true };
-    let res = this.cachedAccountId
-      ? await this.requestJson("POST", `/v1/accounts/${encodeURIComponent(this.cachedAccountId)}/login`, {})
+    const v1AccountId = this.cachedAccountId || (await this.resolveV1AccountId());
+    if (v1AccountId) {
+      const loginRes = await this.requestJson(
+        "POST",
+        `/v1/accounts/${encodeURIComponent(v1AccountId)}/auth/login`,
+        { strategy: "qr", allowQr: true, forceQr: true, timeoutSeconds: 300, computerName: "Sugent-Envoy" },
+        { "idempotency-key": crypto.randomUUID() },
+      );
+      if (loginRes.ok) {
+        const opId = asNonEmptyString(asRecord(loginRes.data)?.id);
+        const qrImageBase64 = opId ? await this.pollV1OperationQrPng(v1AccountId, opId) : undefined;
+        if (qrImageBase64) {
+          return { ok: true, qrImageBase64, ...(opId ? { operationId: opId } : {}), data: loginRes.data };
+        }
+      } else if (loginRes.status !== 404 && loginRes.status !== 405) {
+        return {
+          ok: false,
+          ...(loginRes.status ? { status: loginRes.status } : {}),
+          error: loginRes.error ?? "LOGIN_QR_FAILED",
+        };
+      }
+    }
+
+    let res = v1AccountId
+      ? await this.requestJson("POST", `/v1/accounts/${encodeURIComponent(v1AccountId)}/login`, {})
       : await this.requestJson("POST", "/api/auth/login", {});
     if (!res.ok && (res.status === 404 || res.status === 405)) {
       res = await this.requestJson("POST", "/api/auth/login", {});
@@ -690,14 +793,123 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
     if (msg.origin !== undefined && msg.origin !== "live") {
       return false;
     }
-    if (msg.origin === "live") {
-      const skewAllowanceMs = 60_000;
-      const ageMs = nowMs - msg.timestampMs;
-      if (ageMs > this.liveMaxAgeMs || ageMs < -skewAllowanceMs) {
-        return false;
-      }
+    const skewAllowanceMs = 60_000;
+    const ageMs = nowMs - msg.timestampMs;
+    if (ageMs > this.liveMaxAgeMs || ageMs < -skewAllowanceMs) {
+      return false;
     }
     return true;
+  }
+
+  private async fetchV1MessageDetail(accountId: string | undefined, refMsgId: string) {
+    if (accountId) {
+      const acctRes = await this.requestJson(
+        "GET",
+        `/v1/accounts/${encodeURIComponent(accountId)}/messages/${encodeURIComponent(refMsgId)}`,
+      );
+      if (acctRes.ok || acctRes.status !== 404) return acctRes;
+    }
+    return this.requestJson("GET", `/v1/messages/${encodeURIComponent(refMsgId)}`);
+  }
+
+  private async fetchV1AccountEventsPage(
+    accountId: string,
+    cursor: string | undefined,
+    nowMs: number,
+    liveServerId: string | undefined,
+  ): Promise<WeChatEnvoyFetchUnreadResult | null> {
+    const query = cursor ? `?after=${encodeURIComponent(cursor)}&limit=100` : "?newest=true&limit=20";
+    let evRes = await this.requestJson("GET", `/v1/accounts/${encodeURIComponent(accountId)}/events${query}`);
+    if (!evRes.ok && !cursor && evRes.status === 400) {
+      evRes = await this.requestJson("GET", `/v1/accounts/${encodeURIComponent(accountId)}/events?after=0&limit=50`);
+    }
+    if (evRes.status === 410) {
+      const newestRes = await this.requestJson(
+        "GET",
+        `/v1/accounts/${encodeURIComponent(accountId)}/events?newest=true&limit=1`,
+      );
+      const newestRec = newestRes.ok ? asRecord(newestRes.data) : null;
+      const freshCursor = asNonEmptyString(newestRec?.nextCursor ?? newestRec?.next_cursor ?? newestRec?.cursor);
+      return {
+        ok: true,
+        messages: [],
+        ...(freshCursor ? { nextCursor: freshCursor } : {}),
+        ...(liveServerId ? { serverId: liveServerId } : {}),
+        cursorResetOnServerChange: true,
+        mode: "v1_events",
+      };
+    }
+    if (!evRes.ok) {
+      if (evRes.status === 404) return null;
+      return {
+        ok: false,
+        ...(evRes.status ? { status: evRes.status } : {}),
+        error: evRes.error ?? "FETCH_V1_EVENTS_FAILED",
+      };
+    }
+    const pageRec = asRecord(evRes.data);
+    if (!Array.isArray(pageRec?.items)) return null;
+
+    let nextCursor = asNonEmptyString(pageRec?.nextCursor ?? pageRec?.next_cursor ?? pageRec?.cursor) ?? cursor;
+    const recalledIds = new Set<string>();
+    const candidateItems: Record<string, unknown>[] = [];
+    for (const rawEv of pageRec.items) {
+      const evRec = asRecord(rawEv);
+      if (!evRec) continue;
+      const evCursor = asNonEmptyString(evRec.cursor);
+      if (evCursor) nextCursor = evCursor;
+      const kind = asNonEmptyString(evRec.kind ?? evRec.type ?? evRec.event) ?? "";
+      const evData = asRecord(evRec.data) ?? {};
+      const rId = asNonEmptyString(evData.messageId ?? evData.message_id ?? evData.id);
+      if (kind === "message.recalled" || evData.recalled === true) {
+        if (rId) recalledIds.add(rId);
+        continue;
+      }
+      if (!kind || kind === "message.committed" || kind === "message") {
+        candidateItems.push({
+          ...evData,
+          ...(rId ? { id: rId } : {}),
+          ...(evRec.createdAt ? { createdAt: evRec.createdAt } : {}),
+        });
+      }
+    }
+
+    const messages: WeChatEnvoyInboundMessage[] = [];
+    let ignoredStaleOrHistory = 0;
+    for (const itemRec of candidateItems) {
+      const refMsgId = asNonEmptyString(itemRec.messageId ?? itemRec.message_id ?? itemRec.id);
+      if (refMsgId && recalledIds.has(refMsgId)) {
+        ignoredStaleOrHistory += 1;
+        continue;
+      }
+      let norm = normalizeInboundRecord(itemRec, undefined, nowMs);
+      if ((!norm || !norm.text) && refMsgId) {
+        const detailRes = await this.fetchV1MessageDetail(accountId, refMsgId);
+        if (detailRes.ok) {
+          const detailRec = asRecord(detailRes.data);
+          norm = normalizeInboundRecord(
+            { ...itemRec, ...(detailRec ?? {}), origin: detailRec?.origin ?? itemRec.origin },
+            undefined,
+            nowMs,
+          );
+        }
+      }
+      if (!norm || !norm.text) continue;
+      if (recalledIds.has(norm.messageId) || !this.isFreshLiveV1Message(norm, nowMs)) {
+        ignoredStaleOrHistory += 1;
+        continue;
+      }
+      messages.push(norm);
+    }
+
+    return {
+      ok: true,
+      messages,
+      ...(nextCursor ? { nextCursor } : {}),
+      ...(liveServerId ? { serverId: liveServerId } : {}),
+      ...(ignoredStaleOrHistory > 0 ? { ignoredStaleOrHistory } : {}),
+      mode: "v1_events",
+    };
   }
 
   async fetchUnreadEvents(cursor?: string, serverIdHint?: string): Promise<WeChatEnvoyFetchUnreadResult> {
@@ -722,7 +934,14 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
       }
     }
 
-    // 2. If Native /v1 is detected (or /v1/events/stream returns SSE/v1 payload), consume /v1/events/stream
+    // 2. If Native /v1 is detected, prefer /v1/accounts/{id}/events JSON polling, then /v1/events/stream
+    const v1AccountId =
+      this.cachedAccountId || (liveServerId ? await this.resolveV1AccountId() : undefined);
+    if (v1AccountId) {
+      const acctEvents = await this.fetchV1AccountEventsPage(v1AccountId, cursor, nowMs, liveServerId);
+      if (acctEvents) return acctEvents;
+    }
+
     if (liveServerId || this.cachedAccountId) {
       const qs = cursor ? `?after=${encodeURIComponent(cursor)}` : "";
       const streamHeaders: Record<string, string> = {
@@ -794,7 +1013,7 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
 
           let norm = normalizeInboundRecord(item, undefined, nowMs);
           if ((!norm || !norm.text) && refMsgId) {
-            const detailRes = await this.requestJson("GET", `/v1/messages/${encodeURIComponent(refMsgId)}`);
+            const detailRes = await this.fetchV1MessageDetail(v1AccountId, refMsgId);
             if (detailRes.ok) {
               const detailRec = asRecord(detailRes.data);
               const merged = {
@@ -972,12 +1191,16 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
       this.cachedAccountId || (this.cachedServerId ? await this.resolveV1AccountId() : undefined);
     if (v1AccountId) {
       const v1SendPath = `/v1/accounts/${encodeURIComponent(v1AccountId)}/sends`;
-      const v1Res = await this.requestJson("POST", v1SendPath, payload, {
+      const v1Payload: Record<string, unknown> =
+        chatId.endsWith("@chatroom") && input.mentions?.length
+          ? { kind: "text", threadId: chatId, text, mentions: { userIds: [...input.mentions] } }
+          : { threadId: chatId, text };
+      const v1Res = await this.requestJson("POST", v1SendPath, v1Payload, {
         "idempotency-key": idempotencyKey,
       });
       if (v1Res.ok) {
         const rec = asRecord(v1Res.data);
-        const sendStatus = asNonEmptyString(rec?.status);
+        const sendStatus = asNonEmptyString(rec?.state ?? rec?.status);
         if (sendStatus === "partial" || sendStatus === "needs_review") {
           return {
             ok: false,
@@ -986,9 +1209,18 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
             error: `WECHAT_ENVOY_SEND_NEEDS_REVIEW: status=${sendStatus} (do not auto-resend)`,
           };
         }
+        if (sendStatus === "failed" || sendStatus === "cancelled") {
+          return {
+            ok: false,
+            idempotencyKey,
+            error: asNonEmptyString(rec?.errorCode) ?? `WECHAT_ENVOY_SEND_${sendStatus.toUpperCase()}`,
+          };
+        }
         prevStamps.push(now);
         this.sendWindows.set(chatId, prevStamps);
-        const messageId = asNonEmptyString(rec?.messageId ?? rec?.message_id ?? rec?.id);
+        const messageId = asNonEmptyString(
+          rec?.localMessageId ?? rec?.messageId ?? rec?.message_id ?? rec?.serverId ?? rec?.id,
+        );
         const sendId = asNonEmptyString(rec?.sendId ?? rec?.send_id ?? rec?.id);
         return {
           ok: true,
@@ -1001,17 +1233,31 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
 
       // Uncertain network timeout / 408 / 429 / 5xx -> inspect receipt by Idempotency-Key instead of blind resend
       if (v1Res.status === 0 || v1Res.status === 408 || v1Res.status === 429 || v1Res.status >= 500) {
-        const receiptRes = await this.requestJson(
+        let receiptRes = await this.requestJson(
           "GET",
-          `/v1/accounts/${encodeURIComponent(v1AccountId)}/sends/by-idempotency-key/${encodeURIComponent(idempotencyKey)}`,
+          `/v1/accounts/${encodeURIComponent(v1AccountId)}/sends/by-idempotency-key?key=${encodeURIComponent(idempotencyKey)}`,
         );
+        if (!receiptRes.ok && receiptRes.status === 404) {
+          receiptRes = await this.requestJson(
+            "GET",
+            `/v1/accounts/${encodeURIComponent(v1AccountId)}/sends/by-idempotency-key/${encodeURIComponent(idempotencyKey)}`,
+          );
+        }
         if (receiptRes.ok) {
           const rRec = asRecord(receiptRes.data);
-          const rStatus = asNonEmptyString(rRec?.status);
-          if (rStatus === "accepted" || rStatus === "sent" || rStatus === "completed") {
+          const rStatus = asNonEmptyString(rRec?.state ?? rRec?.status);
+          if (
+            rStatus === "accepted" ||
+            rStatus === "sent" ||
+            rStatus === "completed" ||
+            rStatus === "queued" ||
+            rStatus === "submitting"
+          ) {
             prevStamps.push(now);
             this.sendWindows.set(chatId, prevStamps);
-            const messageId = asNonEmptyString(rRec?.messageId ?? rRec?.message_id ?? rRec?.id);
+            const messageId = asNonEmptyString(
+              rRec?.localMessageId ?? rRec?.messageId ?? rRec?.message_id ?? rRec?.serverId ?? rRec?.id,
+            );
             const sendId = asNonEmptyString(rRec?.sendId ?? rRec?.send_id ?? rRec?.id);
             return {
               ok: true,
@@ -1203,6 +1449,9 @@ export class WeChatEnvoyPoller {
   }
 
   private isMentioningSelf(msg: WeChatEnvoyInboundMessage): boolean {
+    if (msg.mentionedSelf === true) {
+      return true;
+    }
     if (this.config.selfWxid && msg.mentionedIds.includes(this.config.selfWxid)) {
       return true;
     }

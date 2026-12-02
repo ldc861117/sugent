@@ -224,6 +224,11 @@ export interface StewardLlmToolsPort<TWorkbench extends StewardWorkbenchLike = S
     maxResults?: number;
     callerDomain: CallerAccessDomain;
   }): Promise<Record<string, unknown>>;
+  executeAvatarStudioOp?(params: {
+    botId?: string;
+    subAction?: string;
+    args?: Record<string, unknown>;
+  }): Promise<Record<string, unknown>>;
   scheduleRulePort?: StewardScheduleRulePort;
   getOwnerTimeZone?(): string;
 }
@@ -366,13 +371,19 @@ const LLM_TOOLS = [
     type: "function",
     function: {
       name: "manage_briefing_and_prefs",
-      description: "主动扫描今日提醒与早间简报、开关免打扰、或调整主人信任自治等级。",
+      description: "主动扫描今日提醒与早间简报、开关免打扰、调整主人信任自治等级，或管理/生成/切换桌面与网页 Avatar 形象。",
       parameters: {
         type: "object",
         properties: {
-          action: { type: "string", enum: ["get_briefing", "set_quiet_hours", "set_trust_mode"] },
+          action: { type: "string", enum: ["get_briefing", "set_quiet_hours", "set_trust_mode", "avatar_studio"] },
           quietHours: { type: "boolean" },
           trustMode: { type: "string", enum: ["record_only", "whisper", "autonomous"] },
+          subAction: { type: "string", enum: ["list", "generate", "activate", "customize", "delete"] },
+          avatarName: { type: "string" },
+          prompt: { type: "string" },
+          avatarId: { type: "string" },
+          accentColor: { type: "string" },
+          motionPersonality: { type: "string", enum: ["calm", "lively", "minimal"] },
         },
         required: ["action"],
       },
@@ -1059,7 +1070,7 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
     if (name === "manage_airtoken_ops") return this.executeManageAirTokenOpsTool(args, domain);
     if (name === "search_web_brief") return this.executeSearchWebBriefTool(args, domain);
     if (name === "manage_schedule_or_reminder") return this.executeManageScheduleOrReminderTool(args, domain, channel);
-    return this.executePrefsTool(args, wb, domain);
+    return await this.executePrefsTool(args, wb, domain);
   }
 
   private async executeModelRoutingTool(args: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -1213,9 +1224,18 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
     return { ...out };
   }
 
-  private executePrefsTool(args: Record<string, unknown>, wb: TWorkbench, domain: CallerAccessDomain): Record<string, unknown> {
+  private async executePrefsTool(args: Record<string, unknown>, wb: TWorkbench, domain: CallerAccessDomain): Promise<Record<string, unknown>> {
     const p = this.opts.toolsPort;
     const act = String(args.action ?? "get_briefing");
+    if (act === "avatar_studio") {
+      if (!p.executeAvatarStudioOp) return { ok: false, errorCode: "AVATAR_STUDIO_UNAVAILABLE" };
+      if (domain !== "owner_private") return { ok: false, errorCode: "OWNER_PRIVATE_ONLY" };
+      return p.executeAvatarStudioOp({
+        botId: "default",
+        subAction: typeof args.subAction === "string" ? args.subAction : "list",
+        args,
+      });
+    }
     if (act === "set_quiet_hours") {
       const next = p.setQuietHours(Boolean(args.quietHours), domain);
       return { ok: true, quietHoursActive: next.quietHoursActive };

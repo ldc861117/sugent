@@ -472,6 +472,21 @@ export class App {
           return Promise.resolve({ ok: true });
         },
       },
+      customMediaProviders: () => this.listCustomOpenAIMediaProviders(),
+      defaultImageModel: () => this.config.media.imageModel,
+      resolveBotWorkspace: (botId) => path.join(config.dataDir, "workspaces", botId || "default"),
+      onAvatarStudioChanged: (state) => {
+        const bots = this.store.listBots();
+        const primary = bots.find((b) => b.id === "default") ?? (bots.length === 1 ? bots[0] : undefined);
+        if (primary) {
+          const targetAvatar = state.activePack.kind === "custom" ? `custom:${state.activeId}` : state.activeId;
+          const next = normalizeSettings({ ...primary.settings, avatar: targetAvatar });
+          if (next.avatar && next.avatar !== primary.settings.avatar) {
+            this.store.updateBot(primary.id, { settings: next });
+          }
+        }
+        this.desktop?.notifyCompanion?.({ kind: "studio_updated", at: Date.now() });
+      },
       vibeNotifyChannel: async (ev) => {
         for (const [key, ch] of this.channels) {
           if ((ev.channel === "weixin" || ev.channel === "sugent_app") && ch.weixin) {

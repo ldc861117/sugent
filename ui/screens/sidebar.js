@@ -138,7 +138,7 @@ export function Sidebar({ bots, botsError, reloadBots, selectedId, view, preview
       ${onCloseDrawer && html`<${IconButton} class="side-close-btn" icon="close" iconSize="md" label=${t("app.closeNav")} onClick=${onCloseDrawer} />`}
     </div>
     ${primary && html`<div class="side-hero">
-      <${BotAvatar} bot=${primary} useActivePack=${primary.id === "default"} size=${40} state=${primaryNeeds > 0 ? "waiting" : primaryWorking ? "working" : "idle"} />
+      <${BotAvatar} bot=${primary} useActivePack=${primary.id === "default" || (bots && bots.length === 1)} size=${40} state=${primaryNeeds > 0 ? "waiting" : primaryWorking ? "working" : "idle"} />
       <div class="side-hero-info">
         <div class="side-hero-name">${studio?.activePack?.name || primary.name}</div>
         <div class="side-hero-sub">${t("steward.nav.primaryBadge")}</div>
@@ -227,7 +227,7 @@ export function Sidebar({ bots, botsError, reloadBots, selectedId, view, preview
         return html`<div class="thread-item" key=${b.id}>
           <button type="button" class=${`thread bot-hover${sel ? " sel" : ""}`} aria-current=${sel ? "page" : undefined}
             onClick=${() => onSelect(b.id)} onContextMenu=${(e) => { e.preventDefault(); setCtx({ bot: b, x: e.clientX, y: e.clientY }); }}>
-            <span class="avatar-wrap"><${BotAvatar} bot=${b} useActivePack=${b.id === "default"} size=${38} state=${n > 0 ? "waiting" : working[b.id] ? "working" : "idle"} />${working[b.id] && html`<span class="working-dot" title=${t("sidebar.working")}></span>`}</span>
+            <span class="avatar-wrap"><${BotAvatar} bot=${b} useActivePack=${b.id === "default" || (primary && b.id === primary.id)} size=${38} state=${n > 0 ? "waiting" : working[b.id] ? "working" : "idle"} />${working[b.id] && html`<span class="working-dot" title=${t("sidebar.working")}></span>`}</span>
             <span class="body">
               <span class="line"><span class="title">${b.name}</span>${pv?.at && html`<span class="when num">${fmtAgo(pv.at)}</span>`}</span>
               <span class="line"><span class="snip">${nd?.line || (working[b.id] ? t("sidebar.workingNow") : pv?.text || t("sidebar.noChats"))}</span>${n > 0 && html`<span class="badge count" title=${t("sidebar.needs", { count: n })}>${n}</span>`}</span>

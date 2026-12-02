@@ -273,3 +273,17 @@
    - ⑤ Stage-1 MVP 验真 `bigfive-duo-site`，Stage-2 紧接接入 Git 研发舰队 + `andylyu.com` 智库与 NotebookLM。
 
 
+## 2026-12-01 · Avatar 跨平台零挂死解码与对话端到端闭环合龙
+
+1. **为什么之前会卡死在 JPEG 转 PNG（及 GCE Docker 缺 `PIL` 崩溃）**：
+   - Gemini 生图模型默认常返回 `image/jpeg`。[`decodeImageBufferToRgba`](../../src/sugent/avatar-rig.ts) 过去先在主线程同步调 `python3 PIL`（未装 Xcode CLT 的 macOS 会弹窗阻塞，GCE 运行时容器缺 `python3-pil` 直接抛错），且回退 `sips` 使用无后缀 `input.bin` 易触发 `Error 13`；此外对话侧（DSH `steward_fleet` 与 `StewardLlmAgent`）完全没有 Avatar 工具，代理只能先调 `generate_image` 得到 JPEG 再在沙盒 bash 里盲目折腾 `convert`/`sips`/`PIL`。
+   - 现已升级为异步零挂死解码管线 [`decodeImageBufferToRgbaAsync`](../../src/sugent/avatar-rig.ts)（进程内复用 `dsh-runtime/node_modules/sharp` → Electron `nativeImage` → 异步 `execFile` 兜底，macOS 优先 `/usr/bin/sips` 配真实扩展名与 `stdio` 隔离，[`Dockerfile`](../../Dockerfile) 补齐 `python3-pil`），`decodePngToRgba` 同步兼容 1/2/4/8/16-bit PNG，[`SugentAvatarStudio`](../../src/sugent/avatar-studio.ts) 接入 `custom-openai-media.ts` 根治 `/v1beta` 90s 盲等。
+2. **双脑对话新建/导入/换装与全表面实时同步闭环**：
+   - 不新增冗余顶层工具，复用 [`amb-steward-fleet.mjs`](../../dsh-runtime/plugins/amb-steward-fleet.mjs)（`steward_fleet(action='avatar_studio')`，精简参数描述后工具定义净减 510 字节）与 [`StewardLlmAgent`](../../src/sugent/steward-llm-agent.ts) 的 `manage_briefing_and_prefs(action='avatar_studio')`，在 [`bridge.ts`](../../src/agent/bridge.ts) 为长耗时生图走 `longCall` 保活；生成/导入后自动同步主助手 `settings.avatar`、复制到工作区 `media/avatar-<id>-portrait.png` 供 `present` 交付，并通过 `GET /amb/api/agent` 的 `avatarStudioRev` 与 `studio_updated` 信号实时刷新侧栏、顶栏、舞台、工坊与桌面浮标。
+
+## 2026-12-02 · P3.7 实盘前 `agent-wechat-native` `/v1` 账户路由、`NativeMessage` 字段与主号 `/send` 零 Token 拦截对齐
+
+1. **Docker 容器启动与令牌来源修正（`deploy/gce-hub/compose.wechat-envoy.yml`）**：
+   - 上游 `ghcr.io/thisnick/agent-wechat-native:latest` 默认 `CMD` 读取镜像内不存在的 `/etc/agent-wechat/server/config.toml`，且令牌由 `wx serve` 生成/读取于 `/var/lib/agent-wechat/api-token`（`UID 10001:10001`）而非环境变量 `AGENT_WECHAT_TOKEN`。现已显式指定 `user: "10001:10001"`、`read_only: true` 与 `command: ["serve", "--data-dir", "/var/lib/agent-wechat", "--listen", "127.0.0.1:6174"]`，并在部署文档明确先读取 `/var/lib/agent-wechat/api-token` 注入 `.env` 后再联同 `sugent-hub` 一起重建。
+2. **`/v1/accounts/{accountId}` 真实契约、实时窗与主号 `/send` 零消耗拦截**：
+   - [`WeChatEnvoySidecarClient`](../../src/sugent/wechat-envoy-sidecar.ts) 补齐 `GET /v1/accounts/{id}/events?newest=true`、`GET /v1/accounts/{id}/messages/{id}`、`POST /v1/accounts/{id}/auth/login` + `operations/{opId}/qr` PNG 拉取、`POST /v1/accounts/{id}/sends` 严格 `{ threadId, text }` 载荷及 `?key=` 幂等回执查询，并对无 `origin` 字段的真实 `NativeMessage` 强制施加 6 分钟实时新鲜度窗口（防历史同步重放）；[`ConciergeChannelBridge.interceptRuntimeReply`](../../src/sugent/concierge-channel-bridge.ts) 在未开启主号单聊外事接管时亦直接拦截主理人 `/send` / `/undo` / `/ignore` 指令，确保双号耳麦拍板零 LLM 消耗秒执行。

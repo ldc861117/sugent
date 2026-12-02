@@ -233,7 +233,7 @@ function ErrorNotice({ text, onRetry, onFixKey }) {
     ${onRetry && html`<button type="button" class="btn" onClick=${onRetry}>${t("common.retry")}</button>`}`}>${auth ? t("chat.error.authInvalid") : text}<//>`;
 }
 
-export function ChatScreen({ bot, threadId = "console", models, modelsError, reloadModels, defaultModel, infoOpen, onToggleInfo, mobileNavOpen = false, onOpenNav, navBtnRef, onWorking, onOpenNeeds, onDialogActivity, onOpenSettings, onOpenBotSettings, onBotUpdated, pending = 0, serverBusy = false, serverConsoleHead = null }) {
+export function ChatScreen({ bot, isPrimaryBot = false, threadId = "console", models, modelsError, reloadModels, defaultModel, infoOpen, onToggleInfo, mobileNavOpen = false, onOpenNav, navBtnRef, onWorking, onOpenNeeds, onDialogActivity, onOpenSettings, onOpenBotSettings, onBotUpdated, pending = 0, serverBusy = false, serverConsoleHead = null }) {
   const activeThread = threadId || "console";
   const scopeKey = chatScopeKey(bot.id, activeThread);
   const resolvedConvId = `${bot.id}:web:${activeThread}`;
@@ -1098,7 +1098,7 @@ export function ChatScreen({ bot, threadId = "console", models, modelsError, rel
       ${onOpenNav && html`<button type="button" ref=${navBtnRef} class="icon-btn mobile-nav-btn" title=${t("app.openNav")} aria-label=${t("app.openNav")}
         aria-expanded=${mobileNavOpen} aria-controls="sugent-side-drawer" onClick=${onOpenNav}><${Icon} name="menu" size="md" /></button>`}
       <button type="button" class="head-bot bot-hover" data-guide="info" aria-pressed=${infoOpen} title=${t("chat.infoPanel")} onClick=${onToggleInfo}>
-        <${BotAvatar} bot=${bot} useActivePack=${bot.id === "default"} size=${22} state=${face} cue=${cue} />
+        <${BotAvatar} bot=${bot} useActivePack=${bot.id === "default" || isPrimaryBot} size=${22} state=${face} cue=${cue} />
         <span class="name">${bot.name}</span>
       </button>
       <span class="grow"></span>
@@ -1131,7 +1131,7 @@ export function ChatScreen({ bot, threadId = "console", models, modelsError, rel
         ${loadErr && html`<${Notice} tone="red" action=${html`<button type="button" class="btn" onClick=${() => load()}>${t("common.retry")}</button>`}>${t("chat.error.loadHistory", { error: loadErr })}<//>`}
         ${items === null && html`<div class="chat-skel"><${Skeleton} w="40%" /><${Skeleton} w="28%" /></div>`}
         ${empty && html`<div class=${`chat-empty${showGuide ? " with-guide" : ""}`}>
-          <${BotAvatar} bot=${bot} useActivePack=${bot.id === "default"} size=${88} state=${face} cue=${cue} lively pokeable greet />
+          <${BotAvatar} bot=${bot} useActivePack=${bot.id === "default" || isPrimaryBot} size=${88} state=${face} cue=${cue} lively pokeable greet />
           ${showGuide
             ? html`<h2>${t("chat.empty.guideTitle", { name: bot.name })}</h2>
               <p>${t("chat.empty.guideBody")}</p>

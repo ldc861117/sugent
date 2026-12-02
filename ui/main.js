@@ -10,7 +10,7 @@ import { SettingsScreen, SettingsSide, TABS } from "./screens/settings.js";
 import { BotSettingsScreen } from "./screens/bot-settings.js";
 import { NewBotScreen } from "./screens/new-bot.js";
 import { NeedsYouScreen } from "./screens/needs-you.js";
-import { BotAvatar, MAIN_CHAR, charOf, useAvatarStudio } from "./components/avatar.js";
+import { BotAvatar, MAIN_CHAR, charOf, loadAvatarStudio, useAvatarStudio } from "./components/avatar.js";
 import "./components/concierge-drawer.js";
 import { StewardHubScreen, CoolingUndoBanner } from "./components/jarvis-workbench.js";
 import { MemoryAtlasScreen } from "./components/memory-atlas-view.js";
@@ -168,6 +168,7 @@ function App() {
   const [lastThreadByBot, setLastThreadByBot] = useState({});
   const prevConsoleHeadRef = useRef({});
   const prevWebHeadsRef = useRef({});
+  const prevAvatarRevRef = useRef("");
   const inFlightSideRef = useRef(null);
   const inFlightWorkingRef = useRef(null);
   const dialogMutSeqRef = useRef(0);
@@ -335,6 +336,11 @@ function App() {
         setConsoleHead(nextHeads);
         setWebHeads(nextWebHeads);
         if (headChanged) void pollSide(true);
+        if (a.avatarStudioRev && a.avatarStudioRev !== prevAvatarRevRef.current) {
+          const hadPrev = Boolean(prevAvatarRevRef.current);
+          prevAvatarRevRef.current = a.avatarStudioRev;
+          if (hadPrev) void loadAvatarStudio(true);
+        }
       })
       .catch(() => {})
       .finally(() => {
@@ -605,7 +611,9 @@ function App() {
   const routedBot = view === "bot-settings" && bots ? bots.find((b) => b.id === route.botId) : null;
   // 环境光的色相跟着当前机器人角色的主色（主助手与管家/工坊视图跟随形象工坊当前皮肤）
   const auraBot = view === "chat" ? bot : view === "bot-settings" ? routedBot : null;
-  const useStudioHue = view === "steward" || view === "atlas" || view === "studio" || (auraBot && auraBot.id === "default");
+  const primaryBotId = (bots && (bots.find((b) => b.id === "default") || (bots.length === 1 ? bots[0] : null))?.id) || "default";
+  const isPrimaryBot = Boolean(bot && (bot.id === "default" || bot.id === primaryBotId));
+  const useStudioHue = view === "steward" || view === "atlas" || view === "studio" || (auraBot && (auraBot.id === "default" || auraBot.id === primaryBotId));
   const auraHue = (useStudioHue && studio?.activePack?.auraHue) || (auraBot && AURA_HUE[charOf(auraBot)]) || 84;
   const mobileTitle = view === "steward"
     ? t("steward.nav.hub")
@@ -641,7 +649,7 @@ function App() {
         <span class="grow"></span>
         ${bots && bots.length > 0 && html`<button type="button" class="text" onClick=${() => openChat()}>${t("app.backToChat")}</button>`}
       </header>`}
-      ${view === "chat" && bot && html`<${ChatScreen} key=${`${bot.id}:${activeThreadId}`} bot=${bot} threadId=${activeThreadId} models=${models} modelsError=${modelsError} reloadModels=${reloadModels}
+      ${view === "chat" && bot && html`<${ChatScreen} key=${`${bot.id}:${activeThreadId}`} bot=${bot} isPrimaryBot=${isPrimaryBot} threadId=${activeThreadId} models=${models} modelsError=${modelsError} reloadModels=${reloadModels}
         defaultModel=${settings && settings.defaultModel} infoOpen=${infoOpen} onToggleInfo=${() => setInfoOpen((v) => !v)}
         mobileNavOpen=${mobileNavOpen} onOpenNav=${() => setMobileNavOpen(true)} navBtnRef=${navBtnRef}
         onWorking=${onWorking} pending=${pending[bot.id] || 0}

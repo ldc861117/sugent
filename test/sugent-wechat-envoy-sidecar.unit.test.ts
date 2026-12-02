@@ -8,6 +8,8 @@ import {
   assertSafeEnvoyTransportUrl,
   resolveWeChatEnvoyConfig,
 } from "../src/sugent/wechat-envoy-sidecar.js";
+import { ConciergeChannelBridge } from "../src/sugent/concierge-channel-bridge.js";
+import { SugentKnowledgeGraph } from "../src/sugent/knowledge-graph.js";
 
 const HTTP_SCHEME = ["http", "://"].join("");
 const LOOPBACK_ENVOY = `${HTTP_SCHEME}127.0.0.1:6174`;
@@ -343,5 +345,96 @@ describe("Wave P3.3 — External agent-wechat Sidecar Client & Poller", () => {
     }
     expect(sendPostCount).toBe(1);
     expect(seenSendIdempKeys).toEqual(["idem-fixed-001"]);
+  });
+
+  it("aligns real agent-wechat-native /v1 accounts, events, NativeMessage, sends, QR login, and owner /send intercept", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-p37-native-v1-"));
+    tmpDirs.push(dir);
+    const nowMs = Date.parse("2026-12-02T09:30:00.000Z");
+    const sentBodies: unknown[] = [];
+
+    const client = new WeChatEnvoySidecarClient(
+      { enabled: true, baseUrl: LOOPBACK_ENVOY, apiToken: "tok-native" },
+      {
+        nowFn: () => nowMs,
+        fetchFn: async (input, init) => {
+          const u = String(input);
+          if (u.endsWith("/v1/status")) {
+            return new Response(JSON.stringify({ serverId: "srv_real_1", state: "ready" }), { status: 200 });
+          }
+          if (u.endsWith("/v1/accounts")) {
+            return new Response(
+              JSON.stringify({ items: [{ id: "acc_live", alias: "envoy", username: "wxid_envoy_real", displayName: "小助手", state: "connected" }] }),
+              { status: 200 },
+            );
+          }
+          if (u.endsWith("/v1/accounts/acc_live/events?newest=true&limit=20")) {
+            return new Response(
+              JSON.stringify({
+                items: [
+                  { cursor: "201", kind: "message.committed", data: { messageId: "msg_old", threadId: "wxid_p1" }, createdAt: "2026-12-02T09:00:00.000Z" },
+                  { cursor: "202", kind: "message.committed", data: { messageId: "msg_live_dm", threadId: "wxid_p1" }, createdAt: "2026-12-02T09:29:10.000Z" },
+                  { cursor: "203", kind: "message.committed", data: { messageId: "msg_live_grp", threadId: "grp1@chatroom" }, createdAt: "2026-12-02T09:29:20.000Z" },
+                ],
+                nextCursor: "203",
+              }),
+              { status: 200 },
+            );
+          }
+          if (u.endsWith("/v1/accounts/acc_live/messages/msg_old")) {
+            return new Response(JSON.stringify({ id: "msg_old", threadId: "wxid_p1", senderId: "wxid_p1", direction: "incoming", body: "太久前", createdAt: "2026-12-02T09:00:00.000Z" }), { status: 200 });
+          }
+          if (u.endsWith("/v1/accounts/acc_live/messages/msg_live_dm")) {
+            return new Response(JSON.stringify({ id: "msg_live_dm", threadId: "wxid_p1", senderId: "wxid_p1", direction: "incoming", body: "报价单发我一份", createdAt: "2026-12-02T09:29:10.000Z" }), { status: 200 });
+          }
+          if (u.endsWith("/v1/accounts/acc_live/messages/msg_live_grp")) {
+            return new Response(JSON.stringify({ id: "msg_live_grp", threadId: "grp1@chatroom", senderId: "wxid_p2", direction: "incoming", body: "@小助手 周五联调", createdAt: "2026-12-02T09:29:20.000Z", mentions: { state: "known", userIds: ["wxid_envoy_real"], self: true, all: false } }), { status: 200 });
+          }
+          if (u.endsWith("/v1/accounts/acc_live/sends") && init?.method === "POST") {
+            sentBodies.push(JSON.parse(String(init.body)));
+            return new Response(JSON.stringify({ error: "timeout" }), { status: 504 });
+          }
+          if (u.endsWith("/v1/accounts/acc_live/sends/by-idempotency-key?key=ik-real-1")) {
+            return new Response(JSON.stringify({ id: "snd_real_1", state: "accepted", localMessageId: "msg_sent_1" }), { status: 200 });
+          }
+          if (u.endsWith("/v1/accounts/acc_live/auth/login") && init?.method === "POST") {
+            return new Response(JSON.stringify({ id: "op_login_1", kind: "login", state: "awaiting_scan" }), { status: 202 });
+          }
+          if (u.endsWith("/v1/accounts/acc_live/operations/op_login_1/qr")) {
+            return new Response(Uint8Array.from([137, 80, 78, 71]), { status: 200, headers: { "content-type": "image/png" } });
+          }
+          return new Response("{}", { status: 404 });
+        },
+      },
+    );
+
+    const st = await client.getStatus();
+    expect(st.ok && st.loggedIn && st.accountId === "acc_live" && st.selfWxid === "wxid_envoy_real").toBe(true);
+    const qr = await client.getLoginQr();
+    expect(qr.ok && qr.operationId === "op_login_1" && Boolean(qr.qrImageBase64)).toBe(true);
+
+    const actionable: string[] = [];
+    const poller = new WeChatEnvoyPoller({
+      config: resolveWeChatEnvoyConfig({ SUGENT_WECHAT_ENVOY_ENABLED: "true", SUGENT_WECHAT_ENVOY_TOKEN: "tok-native", SUGENT_WECHAT_ENVOY_DM_POLICY: "open", SUGENT_WECHAT_ENVOY_ALLOW_GROUPS: "grp1@chatroom" }),
+      client,
+      dataDir: dir,
+      onActionableInbound: (ev) => { actionable.push(ev.message.messageId); },
+    });
+    const cycle = await poller.runCycleOnce();
+    expect(cycle.ok && cycle.nextCursor === "203").toBe(true);
+    expect(actionable).toEqual(["msg_live_dm", "msg_live_grp"]);
+
+    const sendRes = await client.sendMessage({ chatId: "wxid_p1", text: "好的，马上发您", idempotencyKey: "ik-real-1" });
+    expect(sendRes.ok && sendRes.recoveredViaReceipt && sendRes.messageId === "msg_sent_1").toBe(true);
+    expect(sentBodies).toEqual([{ threadId: "wxid_p1", text: "好的，马上发您" }]);
+
+    const bridge = new ConciergeChannelBridge({
+      dataDir: path.join(dir, "bridge"),
+      knowledgeGraph: new SugentKnowledgeGraph(path.join(dir, "kg")),
+      resolveActorRole: () => "owner",
+      defaultTransport: { notifyOwner: async () => {}, sendPeerDirectMessage: async () => {} },
+    });
+    expect(bridge.getStatus().enabled).toBe(false);
+    expect(bridge.interceptRuntimeReply({ id: "ev1", channel: "weixin", botId: "b1", conversation: { id: "owner", kind: "dm" }, sender: { id: "owner" }, parts: [{ type: "text", text: "/send A card_1 a1b2c3d4" }], replyHandle: {}, receivedAt: nowMs })?.handled).toBe(true);
   });
 });

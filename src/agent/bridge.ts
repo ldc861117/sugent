@@ -318,6 +318,7 @@ export class AgentBridge {
     else if (url === "/dsh/steward-fleet" && this.h.stewardFleet) {
       const ac = new AbortController();
       res.on("close", () => ac.abort());
+      if (body?.op === "avatar_studio") return this.longCall(res, this.h.stewardFleet(body, ac.signal));
       out = await this.h.stewardFleet(body, ac.signal);
     }
     else if (url === "/dsh/media" && this.h.media) return this.longCall(res, this.h.media(body));

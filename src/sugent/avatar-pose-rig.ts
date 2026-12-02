@@ -1,4 +1,9 @@
-import { decodeImageBufferToRgba, encodeRgbaToPng } from "./avatar-rig.js";
+import {
+  decodeImageBufferToRgba,
+  decodeImageBufferToRgbaAsync,
+  encodeRgbaToPng,
+  type DecodedRgbaImage,
+} from "./avatar-rig.js";
 
 export const POSE_KEYS = ["idle", "listening", "thinking", "working", "waiting", "sleep"] as const;
 export const POSE_KEYS_3X3 = [
@@ -438,10 +443,10 @@ function detectCellEyeSpots(
   };
 }
 
-export function rigPoseSheetImageBuffer(imageBuffer: Buffer, opts: RigPoseSheetOptions = {}): RiggedPoseSheetResult {
+export function rigPoseSheetDecodedImage(decoded: DecodedRgbaImage, opts: RigPoseSheetOptions = {}): RiggedPoseSheetResult {
   const cellSize = opts.cellSize ?? 384;
   const portraitSize = opts.portraitSize ?? 256;
-  const { width: w, height: h, rgba: srcRgba } = decodeImageBufferToRgba(imageBuffer);
+  const { width: w, height: h, rgba: srcRgba } = decoded;
   const layout: PoseSheetLayoutMode = opts.layout ?? (w / Math.max(1, h) >= 1.22 ? "grid_3x2" : "grid_3x3");
   const gridRows = layout === "single" ? 0 : layout === "grid_3x3" ? 3 : 2;
   const outRows: 2 | 3 = layout === "grid_3x3" ? 3 : 2;
@@ -553,8 +558,16 @@ export function rigPoseSheetImageBuffer(imageBuffer: Buffer, opts: RigPoseSheetO
   };
 }
 
-export function inferPoseSheetLayout(imageBuffer: Buffer): PoseSheetLayoutMode {
-  const { width: w, height: h, rgba } = decodeImageBufferToRgba(imageBuffer);
+export function rigPoseSheetImageBuffer(imageBuffer: Buffer, opts: RigPoseSheetOptions = {}): RiggedPoseSheetResult {
+  return rigPoseSheetDecodedImage(decodeImageBufferToRgba(imageBuffer), opts);
+}
+
+export async function rigPoseSheetImageBufferAsync(imageBuffer: Buffer, opts: RigPoseSheetOptions = {}): Promise<RiggedPoseSheetResult> {
+  return rigPoseSheetDecodedImage(await decodeImageBufferToRgbaAsync(imageBuffer), opts);
+}
+
+export function inferPoseSheetLayoutFromDecoded(decoded: DecodedRgbaImage): PoseSheetLayoutMode {
+  const { width: w, height: h, rgba } = decoded;
   if (w / Math.max(1, h) >= 1.22) return "grid_3x2";
   if (w < 192 || h < 192 || Math.abs(w - h) > Math.max(w, h) * 0.22) return "single";
   const { alpha } = removePoseSheetBackground(rgba, w, h, 3);
@@ -576,4 +589,8 @@ export function inferPoseSheetLayout(imageBuffer: Buffer): PoseSheetLayoutMode {
     if (fg / area >= 0.035) occupied++;
   }
   return occupied >= 6 ? "grid_3x3" : "single";
+}
+
+export function inferPoseSheetLayout(imageBuffer: Buffer): PoseSheetLayoutMode {
+  return inferPoseSheetLayoutFromDecoded(decodeImageBufferToRgba(imageBuffer));
 }
