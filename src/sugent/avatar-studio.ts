@@ -5,26 +5,37 @@ import { fileURLToPath } from "node:url";
 import {
   CANONICAL_VISOR_RIG_V1,
   decodeImageBufferToRgba,
-  rigAvatarImageBuffer,
+  decodeImageBufferToRgbaAsync,
+  detectAvatarImageFormat,
+  rigAvatarDecodedImage,
   type AvatarEyeStyle,
   type AvatarMotionPersonality,
   type AvatarPackManifest,
   type AvatarRigGeometry,
+  type DecodedRgbaImage,
 } from "./avatar-rig.js";
 import {
   CANONICAL_POSE_SHEET_META,
-  inferPoseSheetLayout,
-  rigPoseSheetImageBuffer,
+  inferPoseSheetLayoutFromDecoded,
+  rigPoseSheetDecodedImage,
   type PoseSheetLayoutMode,
   type PoseSheetRigMetadata,
 } from "./avatar-pose-rig.js";
+import {
+  generateCustomOpenAIImage,
+  inferPreferredCustomOpenAIProtocol,
+  isLikelyCustomOpenAIImageModel,
+  type CustomOpenAIMediaProviderConfig,
+  type DiscoveredCustomOpenAIImageModel,
+} from "./custom-openai-media.js";
 import type { ProviderRegistry } from "./provider-registry.js";
 
 export interface GeminiImageEndpoint {
   baseUrl: string;
   apiKey: string;
   model: string;
-  source: "override" | "provider_registry" | "env_gateway" | "env_google";
+  source: "override" | "provider_registry" | "custom_openai" | "env_gateway" | "env_google";
+  customProvider?: CustomOpenAIMediaProviderConfig;
 }
 
 export interface AvatarStudioState {
@@ -235,6 +246,8 @@ export function buildPoseSheetGenerationPrompt(stylePrompt: string): string {
 export function resolveGeminiImageEndpoint(opts: {
   override?: Partial<GeminiImageEndpoint>;
   providerRegistry?: ProviderRegistry;
+  customProviders?: CustomOpenAIMediaProviderConfig[];
+  defaultImageModel?: string;
   env?: NodeJS.ProcessEnv;
   requestedModel?: string;
 } = {}): GeminiImageEndpoint | undefined {
@@ -243,7 +256,9 @@ export function resolveGeminiImageEndpoint(opts: {
     explicit?.trim() ||
     opts.requestedModel?.trim() ||
     env.SUGENT_IMAGE_MODEL?.trim() ||
+    opts.defaultImageModel?.trim() ||
     providerModels?.find((m) => /gemini.*image/i.test(m)) ||
+    providerModels?.find((m) => isLikelyCustomOpenAIImageModel(m)) ||
     DEFAULT_GEMINI_IMAGE_MODEL;
 
   if (opts.override?.baseUrl && opts.override?.apiKey) {
@@ -252,25 +267,60 @@ export function resolveGeminiImageEndpoint(opts: {
       apiKey: opts.override.apiKey,
       model: pickModel(opts.override.model),
       source: "override",
+      ...(opts.override.customProvider ? { customProvider: opts.override.customProvider } : {}),
     };
   }
   const list = opts.providerRegistry?.listProviders() ?? [];
-  const geminiProv = list.find((p) => p.enabled && p.apiKey && (p.preset === "gemini" || p.models?.some((m) => /gemini.*image/i.test(m))));
+  const customList: CustomOpenAIMediaProviderConfig[] = [
+    ...(opts.customProviders ?? []),
+    ...list
+      .filter((p) => p.enabled && p.preset === "custom-openai" && p.baseUrl?.trim())
+      .map((p) => ({
+        id: p.id, name: p.name, baseUrl: p.baseUrl, apiKey: p.apiKey, enabled: p.enabled,
+        models: p.models, defaultModel: p.defaultModel, imageModels: p.imageModels,
+        imageProtocol: p.imageProtocol, modelCapabilities: p.modelCapabilities,
+      })),
+  ].filter((p, i, arr) => p.enabled !== false && Boolean(p.baseUrl?.trim()) && arr.findIndex((x) => x.id === p.id && x.baseUrl === p.baseUrl) === i);
+
+  const geminiProv = list.find((p) => p.enabled && (p.apiKey || p.preset === "custom-openai") && (p.preset === "gemini" || p.models?.some((m) => /gemini.*image/i.test(m))));
   if (geminiProv) {
+    const matchedCustom = geminiProv.preset === "custom-openai" ? customList.find((c) => c.id === geminiProv.id) : undefined;
     return {
       baseUrl: geminiProv.baseUrl.replace(/\/+$/, ""),
       apiKey: geminiProv.apiKey,
-      model: pickModel(undefined, geminiProv.models),
-      source: "provider_registry",
+      model: pickModel(undefined, [...(geminiProv.imageModels ?? []), ...(geminiProv.models ?? [])]),
+      source: matchedCustom ? "custom_openai" : "provider_registry",
+      ...(matchedCustom ? { customProvider: matchedCustom } : {}),
+    };
+  }
+  const customImagePick = customList
+    .map((p) => {
+      const imgs = Array.from(new Set([
+        ...(p.imageModels ?? []),
+        ...Object.entries(p.modelCapabilities ?? {}).filter(([, c]) => c?.image).map(([m]) => m),
+        ...(p.models ?? []).filter((m) => isLikelyCustomOpenAIImageModel(m)),
+      ]));
+      return { p, imgs };
+    })
+    .sort((a, b) => Number(Boolean(b.p.isDefault)) - Number(Boolean(a.p.isDefault)) || b.imgs.length - a.imgs.length)[0];
+  if (customImagePick && (customImagePick.imgs.length > 0 || opts.requestedModel?.trim() || env.SUGENT_IMAGE_MODEL?.trim() || opts.defaultImageModel?.trim())) {
+    return {
+      baseUrl: customImagePick.p.baseUrl.replace(/\/+$/, ""),
+      apiKey: customImagePick.p.apiKey,
+      model: pickModel(undefined, customImagePick.imgs),
+      source: "custom_openai",
+      customProvider: customImagePick.p,
     };
   }
   const activeProv = opts.providerRegistry?.getDefaultProvider();
-  if (activeProv?.enabled && activeProv.apiKey && activeProv.baseUrl) {
+  if (activeProv?.enabled && (activeProv.apiKey || activeProv.preset === "custom-openai") && activeProv.baseUrl) {
+    const matchedCustom = activeProv.preset === "custom-openai" ? customList.find((c) => c.id === activeProv.id) : undefined;
     return {
       baseUrl: activeProv.baseUrl.replace(/\/+$/, ""),
       apiKey: activeProv.apiKey,
-      model: pickModel(undefined, activeProv.models),
-      source: "provider_registry",
+      model: pickModel(undefined, [...(activeProv.imageModels ?? []), ...(activeProv.models ?? [])]),
+      source: matchedCustom ? "custom_openai" : "provider_registry",
+      ...(matchedCustom ? { customProvider: matchedCustom } : {}),
     };
   }
   const gwUrl = (env.SUGENT_IMAGE_GATEWAY_URL || env.SUGENT_GATEWAY_URL || env.AMB_MAGPIE_BASE_URL || "").trim().replace(/\/+$/, "");
@@ -285,65 +335,93 @@ export function resolveGeminiImageEndpoint(opts: {
   return undefined;
 }
 
-function decodeDataUrl(dataUrl: string): Buffer | undefined {
-  const m = /^data:image\/[\w.+-]+;base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl.trim());
-  return m ? Buffer.from(m[1]!.replace(/\s+/g, ""), "base64") : undefined;
+function refMimeOf(buf: Buffer): string {
+  const fmt = detectAvatarImageFormat(buf);
+  return fmt === "jpg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : fmt === "gif" ? "image/gif" : "image/png";
 }
 
 export async function callGeminiImageModel(
   endpoint: GeminiImageEndpoint,
-  referencePng: Buffer | null,
+  referencePng: Buffer | Buffer[] | null,
   prompt: string,
   fetchImpl: typeof fetch = fetch,
   opts: { aspectRatio?: "1:1" | "3:2" } = {},
 ): Promise<{ imageBuffer: Buffer; wireProtocol: "gemini-generate-content" | "openai-chat-completions" }> {
   const aspectRatio = opts.aspectRatio ?? "1:1";
+  const refs = (Array.isArray(referencePng) ? referencePng : referencePng ? [referencePng] : []).filter((b) => Boolean(b?.length));
   const base = endpoint.baseUrl.replace(/\/+$/, "");
   const root = base.replace(/\/v1beta(?:\/openai)?$/, "").replace(/\/v1$/, "");
   const isOfficialGoogle = /generativelanguage\.googleapis\.com/i.test(base);
-  const nativeUrl = `${root}/v1beta/models/${encodeURIComponent(endpoint.model)}:generateContent`;
-  const nativeHeaders: Record<string, string> = {
-    "content-type": "application/json",
-    ...(isOfficialGoogle ? { "x-goog-api-key": endpoint.apiKey } : { Authorization: `Bearer ${endpoint.apiKey}` }),
+  const preferCustomOpenAI = endpoint.source === "custom_openai" || Boolean(endpoint.customProvider);
+
+  const tryNative = async (): Promise<{ imageBuffer: Buffer; wireProtocol: "gemini-generate-content" }> => {
+    const nativeUrl = `${root}/v1beta/models/${encodeURIComponent(endpoint.model)}:generateContent`;
+    const nativeHeaders: Record<string, string> = {
+      "content-type": "application/json",
+      ...(isOfficialGoogle ? { "x-goog-api-key": endpoint.apiKey } : { Authorization: `Bearer ${endpoint.apiKey}` }),
+    };
+    const parts: Array<Record<string, unknown>> = [{ text: prompt }];
+    for (const ref of refs) parts.push({ inlineData: { mimeType: refMimeOf(ref), data: ref.toString("base64") } });
+    const nativeBody = {
+      contents: [{ role: "user", parts }],
+      generationConfig: { responseModalities: ["TEXT", "IMAGE"], imageConfig: { aspectRatio } },
+    };
+    const res = await fetchImpl(nativeUrl, { method: "POST", headers: nativeHeaders, body: JSON.stringify(nativeBody), signal: AbortSignal.timeout(90_000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = (await res.json()) as { candidates?: Array<{ content?: { parts?: Array<{ inlineData?: { data?: string }; inline_data?: { data?: string } }> } }> };
+    for (const c of json.candidates ?? []) for (const p of c.content?.parts ?? []) {
+      const b64 = p.inlineData?.data ?? p.inline_data?.data;
+      if (b64) return { imageBuffer: Buffer.from(b64, "base64"), wireProtocol: "gemini-generate-content" };
+    }
+    throw new Error("Gemini generateContent returned no image part");
   };
-  const parts: Array<Record<string, unknown>> = [{ text: prompt }];
-  if (referencePng) parts.push({ inlineData: { mimeType: "image/png", data: referencePng.toString("base64") } });
-  const nativeBody = {
-    contents: [{ role: "user", parts }],
-    generationConfig: { responseModalities: ["TEXT", "IMAGE"], imageConfig: { aspectRatio } },
+
+  const tryOpenAI = async (): Promise<{ imageBuffer: Buffer; wireProtocol: "openai-chat-completions" }> => {
+    const cp = endpoint.customProvider;
+    const oaiBase = /\/v1(?:beta\/openai)?$/i.test(base) ? base : `${root}/v1`;
+    const refUrls = refs.map((ref) => `data:${refMimeOf(ref)};base64,${ref.toString("base64")}`);
+    const modelMeta: DiscoveredCustomOpenAIImageModel = {
+      id: endpoint.model,
+      rawModelId: endpoint.model,
+      providerId: cp?.id ?? "avatar-studio",
+      providerName: cp?.name ?? "AvatarStudio",
+      source: "custom-openai",
+      protocol: cp?.imageProtocol ?? "auto",
+      preferredProtocol: inferPreferredCustomOpenAIProtocol(endpoint.model),
+      priority: 0,
+    };
+    const res = await generateCustomOpenAIImage({
+      provider: { id: modelMeta.providerId, name: modelMeta.providerName, baseUrl: oaiBase, apiKey: endpoint.apiKey, enabled: true, imageProtocol: modelMeta.protocol },
+      model: modelMeta,
+      prompt,
+      args: refUrls.length > 0 ? { reference_images: refUrls } : {},
+      fetchImpl,
+    });
+    const img = res.images[0];
+    if (!img) throw new Error("图像模型未返回可解析图片");
+    return { imageBuffer: img.data, wireProtocol: "openai-chat-completions" };
   };
+
+  if (preferCustomOpenAI) {
+    try {
+      return await tryOpenAI();
+    } catch (oaiErr) {
+      const status = (oaiErr as { status?: number })?.status;
+      if (status !== 404 && status !== 405 && status !== 501) throw oaiErr;
+      try { return await tryNative(); } catch (nativeErr) {
+        throw new Error(`图像生成失败（OpenAI: ${(oaiErr as Error).message}；原生回退: ${(nativeErr as Error).message}）`);
+      }
+    }
+  }
   let nativeErr = "";
   try {
-    const res = await fetchImpl(nativeUrl, { method: "POST", headers: nativeHeaders, body: JSON.stringify(nativeBody), signal: AbortSignal.timeout(90_000) });
-    if (res.ok) {
-      const json = (await res.json()) as { candidates?: Array<{ content?: { parts?: Array<{ inlineData?: { data?: string }; inline_data?: { data?: string } }> } }> };
-      for (const c of json.candidates ?? []) for (const p of c.content?.parts ?? []) {
-        const b64 = p.inlineData?.data ?? p.inline_data?.data;
-        if (b64) return { imageBuffer: Buffer.from(b64, "base64"), wireProtocol: "gemini-generate-content" };
-      }
-      nativeErr = "Gemini generateContent returned no image part";
-    } else nativeErr = `HTTP ${res.status}`;
+    return await tryNative();
   } catch (e) { nativeErr = (e as Error).message; }
-  const chatUrl = `${base.endsWith("/v1") ? base : `${root}/v1`}/chat/completions`;
-  const chatContent: Array<Record<string, unknown>> = [{ type: "text", text: prompt }];
-  if (referencePng) chatContent.push({ type: "image_url", image_url: { url: `data:image/png;base64,${referencePng.toString("base64")}` } });
-  const chatBody = {
-    model: endpoint.model,
-    messages: [{ role: "user", content: chatContent }],
-  };
-  const chatRes = await fetchImpl(chatUrl, { method: "POST", headers: { "content-type": "application/json", Authorization: `Bearer ${endpoint.apiKey}` }, body: JSON.stringify(chatBody), signal: AbortSignal.timeout(90_000) });
-  if (!chatRes.ok) throw new Error(`Gemini 图像生成失败（原生: ${nativeErr}；回退: HTTP ${chatRes.status}）`);
-  const chatJson = (await chatRes.json()) as { choices?: Array<{ message?: { content?: unknown; images?: Array<{ image_url?: { url?: string } }> } }> };
-  const msg = chatJson.choices?.[0]?.message;
-  for (const img of msg?.images ?? []) {
-    const buf = img.image_url?.url ? decodeDataUrl(img.image_url.url) : undefined;
-    if (buf) return { imageBuffer: buf, wireProtocol: "openai-chat-completions" };
+  try {
+    return await tryOpenAI();
+  } catch (oaiErr) {
+    throw new Error(`Gemini 图像生成失败（原生: ${nativeErr}；回退: ${(oaiErr as Error).message}）`);
   }
-  const rawContent = typeof msg?.content === "string" ? msg.content : JSON.stringify(msg?.content ?? "");
-  const m = /data:image\/[\w.+-]+;base64,[A-Za-z0-9+/=\s]+/.exec(rawContent);
-  const buf = m ? decodeDataUrl(m[0]) : undefined;
-  if (!buf) throw new Error(`图像模型未返回可解析图片（${nativeErr}）`);
-  return { imageBuffer: buf, wireProtocol: "openai-chat-completions" };
 }
 
 export interface GenerateCustomAvatarInput {
@@ -351,6 +429,7 @@ export interface GenerateCustomAvatarInput {
   prompt: string;
   model?: string;
   legacyVisor?: boolean;
+  referenceImages?: Buffer[];
   accentColor?: string;
   eyeStyle?: AvatarEyeStyle;
   eyeColor?: string;
@@ -393,11 +472,16 @@ export class SugentAvatarStudio {
   private readonly overridesPath: string;
   private readonly blankAssetPath: string;
   private readonly mannequinAssetPath: string;
+  private cachedRevision = "";
+  lastMutatedAt = 0;
 
   constructor(
     dataDir: string,
     private readonly opts: {
       providerRegistry?: ProviderRegistry;
+      customProviders?: () => CustomOpenAIMediaProviderConfig[];
+      defaultImageModel?: () => string;
+      onStateMutated?: (state: AvatarStudioState) => void;
       endpointOverride?: Partial<GeminiImageEndpoint>;
       blankAssetPath?: string;
       mannequinAssetPath?: string;
@@ -421,6 +505,35 @@ export class SugentAvatarStudio {
     this.blankAssetPath = pickAsset(opts.blankAssetPath, "blank-visor-toy.png");
     this.mannequinAssetPath = pickAsset(opts.mannequinAssetPath, "mannequin-pose-sheet-v2.png");
     fs.mkdirSync(this.storeDir, { recursive: true });
+  }
+
+  private computeRevision(state: AvatarStudioState): string {
+    return `${state.activeId}:${state.activePack.updatedAt}:${state.packs.length}`;
+  }
+
+  getRevision(): string {
+    if (!this.cachedRevision) {
+      this.cachedRevision = this.computeRevision(this.listState());
+    }
+    return this.cachedRevision;
+  }
+
+  private notifyMutated(state: AvatarStudioState): AvatarStudioState {
+    this.lastMutatedAt = Date.now();
+    this.cachedRevision = this.computeRevision(state);
+    this.opts.onStateMutated?.(state);
+    return state;
+  }
+
+  private resolveEndpoint(requestedModel?: string): GeminiImageEndpoint | undefined {
+    return resolveGeminiImageEndpoint({
+      override: this.opts.endpointOverride,
+      providerRegistry: this.opts.providerRegistry,
+      customProviders: this.opts.customProviders?.(),
+      defaultImageModel: this.opts.defaultImageModel?.(),
+      env: this.opts.env,
+      requestedModel,
+    });
   }
 
   private readJson<T>(filePath: string, fallback: T): T {
@@ -483,13 +596,9 @@ export class SugentAvatarStudio {
     const packs = this.listPacks();
     const activeId = this.getActiveId();
     const activePack = packs.find((p) => p.id === activeId) ?? packs[0]!;
-    const ep = resolveGeminiImageEndpoint({
-      override: this.opts.endpointOverride,
-      providerRegistry: this.opts.providerRegistry,
-      env: this.opts.env,
-    });
+    const ep = this.resolveEndpoint();
     const hasMannequin = fs.existsSync(this.mannequinAssetPath);
-    return {
+    const state: AvatarStudioState = {
       activeId,
       activePack,
       packs,
@@ -499,13 +608,15 @@ export class SugentAvatarStudio {
       activeImageModel: ep?.model ?? DEFAULT_GEMINI_IMAGE_MODEL,
       imageModelSource: ep?.source ?? "none",
     };
+    this.cachedRevision = this.computeRevision(state);
+    return state;
   }
 
   setActivePack(id: string): AvatarStudioState {
     const packs = this.listPacks();
     if (!packs.some((p) => p.id === id)) throw new Error(`未知形象包: ${id}`);
     this.writeJson(this.activePath, { activeId: id, updatedAt: Date.now() });
-    return this.listState();
+    return this.notifyMutated(this.listState());
   }
 
   updatePackAppearance(input: CustomizeAvatarInput): { pack: AvatarPackManifest; state: AvatarStudioState } {
@@ -529,12 +640,12 @@ export class SugentAvatarStudio {
       const next = { ...cur, ...patch, id: cur.id, kind: "custom" as const };
       this.writeJson(path.join(this.storeDir, cur.id, "manifest.json"), next);
     }
-    const state = this.listState();
+    const state = this.notifyMutated(this.listState());
     return { pack: state.packs.find((p) => p.id === cur.id)!, state };
   }
 
-  private persistPoseSheetPack(
-    imageBuffer: Buffer,
+  private persistPoseSheetDecoded(
+    decoded: DecodedRgbaImage,
     meta: {
       name: string;
       about: string;
@@ -548,7 +659,7 @@ export class SugentAvatarStudio {
     },
     layout?: PoseSheetLayoutMode,
   ): { pack: AvatarPackManifest; state: AvatarStudioState; warnings: string[] } {
-    const rigged = rigPoseSheetImageBuffer(imageBuffer, layout ? { layout } : {});
+    const rigged = rigPoseSheetDecodedImage(decoded, layout ? { layout } : {});
     const id = `ava-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
     const dir = path.join(this.storeDir, id);
     fs.mkdirSync(dir, { recursive: true });
@@ -583,8 +694,8 @@ export class SugentAvatarStudio {
     return { pack, state, warnings: rigged.warnings };
   }
 
-  private persistRiggedPack(
-    imageBuffer: Buffer,
+  private persistRiggedDecoded(
+    decoded: DecodedRgbaImage,
     meta: {
       name: string;
       about: string;
@@ -596,7 +707,7 @@ export class SugentAvatarStudio {
       motionPersonality?: AvatarMotionPersonality;
     },
   ): { pack: AvatarPackManifest; state: AvatarStudioState; warnings: string[] } {
-    const rigged = rigAvatarImageBuffer(imageBuffer, { cleanVisor: true, preserveGlow: true });
+    const rigged = rigAvatarDecodedImage(decoded, { cleanVisor: true, preserveGlow: true });
     const id = `ava-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
     const dir = path.join(this.storeDir, id);
     fs.mkdirSync(dir, { recursive: true });
@@ -629,19 +740,16 @@ export class SugentAvatarStudio {
   async generateFromBlank(input: GenerateCustomAvatarInput): Promise<{ ok: true; pack: AvatarPackManifest; state: AvatarStudioState; wireProtocol: string; warnings: string[] }> {
     const style = String(input.prompt ?? "").trim();
     if (!style) throw new Error("请填写形象风格描述");
-    const ep = resolveGeminiImageEndpoint({
-      override: this.opts.endpointOverride,
-      providerRegistry: this.opts.providerRegistry,
-      env: this.opts.env,
-      requestedModel: input.model,
-    });
+    const ep = this.resolveEndpoint(input.model);
     if (!ep) throw new Error("尚未配置可用的 Gemini 图像模型或网关，请先配置 API Key 或使用本地图片导入");
+    const extraRefs = (input.referenceImages ?? []).filter((b) => Boolean(b?.length)).slice(0, 3);
     const useLegacy = input.legacyVisor === true || !fs.existsSync(this.mannequinAssetPath);
     if (useLegacy) {
       if (!fs.existsSync(this.blankAssetPath)) throw new Error(`找不到素体白模文件: ${this.blankAssetPath}`);
       const blankPng = fs.readFileSync(this.blankAssetPath);
-      const { imageBuffer, wireProtocol } = await callGeminiImageModel(ep, blankPng, buildVisorToyGenerationPrompt(style), this.opts.fetchImpl);
-      const saved = this.persistRiggedPack(imageBuffer, {
+      const { imageBuffer, wireProtocol } = await callGeminiImageModel(ep, [blankPng, ...extraRefs], buildVisorToyGenerationPrompt(style), this.opts.fetchImpl);
+      const decoded = await decodeImageBufferToRgbaAsync(imageBuffer);
+      const saved = this.persistRiggedDecoded(decoded, {
         name: input.name?.trim() || style.slice(0, 16),
         about: `Gemini (${ep.model}) 定制生成`,
         stylePrompt: style,
@@ -654,8 +762,13 @@ export class SugentAvatarStudio {
       return { ok: true, ...saved, wireProtocol };
     }
     const refPng = fs.readFileSync(this.mannequinAssetPath);
-    const { imageBuffer, wireProtocol } = await callGeminiImageModel(ep, refPng, buildPoseSheetGenerationPrompt(style), this.opts.fetchImpl, { aspectRatio: "1:1" });
-    const saved = this.persistPoseSheetPack(imageBuffer, {
+    const basePrompt = buildPoseSheetGenerationPrompt(style);
+    const fullPrompt = extraRefs.length > 0
+      ? `${basePrompt}\n\nAdditional character reference image(s) attached after the 3x3 pose sheet: adopt the character identity, palette, and outfit from the additional reference image(s) while strictly preserving the 3x3 pose layout of the first reference sheet.`
+      : basePrompt;
+    const { imageBuffer, wireProtocol } = await callGeminiImageModel(ep, [refPng, ...extraRefs], fullPrompt, this.opts.fetchImpl, { aspectRatio: "1:1" });
+    const decoded = await decodeImageBufferToRgbaAsync(imageBuffer);
+    const saved = this.persistPoseSheetDecoded(decoded, {
       name: input.name?.trim() || style.slice(0, 16),
       about: `Gemini (${ep.model}) 3×3 全身雕塑生成`,
       stylePrompt: style,
@@ -669,27 +782,39 @@ export class SugentAvatarStudio {
     return { ok: true, ...saved, wireProtocol };
   }
 
-  importFromImage(input: ImportCustomAvatarInput): { ok: true; pack: AvatarPackManifest; state: AvatarStudioState; warnings: string[] } {
+  private buildImportMeta(input: ImportCustomAvatarInput, layout: PoseSheetLayoutMode) {
+    return {
+      name: input.name?.trim() || "本地定制形象",
+      about: layout === "single" ? "本地单图立绘自动装配" : layout === "grid_3x3" ? "本地 3×3 姿态板自动切分装配" : "本地 3×2 姿态板自动切分装配",
+      stylePrompt: input.stylePrompt,
+      accentColor: input.accentColor,
+      eyeStyle: input.eyeStyle,
+      eyeColor: input.eyeColor,
+      glowColor: input.glowColor,
+      auraHue: input.auraHue,
+      motionPersonality: input.motionPersonality,
+    };
+  }
+
+  private parseImportBuffer(input: ImportCustomAvatarInput): Buffer {
     const raw = String(input.dataBase64 ?? "").trim();
     const cleaned = raw.includes(",") ? raw.split(",")[1] ?? "" : raw;
     const buf = Buffer.from(cleaned, "base64");
     if (!buf.length) throw new Error("图片数据为空");
-    const layout: PoseSheetLayoutMode = input.layout ?? inferPoseSheetLayout(buf);
-    const saved = this.persistPoseSheetPack(
-      buf,
-      {
-        name: input.name?.trim() || "本地定制形象",
-        about: layout === "single" ? "本地单图立绘自动装配" : layout === "grid_3x3" ? "本地 3×3 姿态板自动切分装配" : "本地 3×2 姿态板自动切分装配",
-        stylePrompt: input.stylePrompt,
-        accentColor: input.accentColor,
-        eyeStyle: input.eyeStyle,
-        eyeColor: input.eyeColor,
-        glowColor: input.glowColor,
-        auraHue: input.auraHue,
-        motionPersonality: input.motionPersonality,
-      },
-      layout,
-    );
+    return buf;
+  }
+
+  importFromImage(input: ImportCustomAvatarInput): { ok: true; pack: AvatarPackManifest; state: AvatarStudioState; warnings: string[] } {
+    const decoded = decodeImageBufferToRgba(this.parseImportBuffer(input));
+    const layout: PoseSheetLayoutMode = input.layout ?? inferPoseSheetLayoutFromDecoded(decoded);
+    const saved = this.persistPoseSheetDecoded(decoded, this.buildImportMeta(input, layout), layout);
+    return { ok: true, ...saved };
+  }
+
+  async importFromImageAsync(input: ImportCustomAvatarInput): Promise<{ ok: true; pack: AvatarPackManifest; state: AvatarStudioState; warnings: string[] }> {
+    const decoded = await decodeImageBufferToRgbaAsync(this.parseImportBuffer(input));
+    const layout: PoseSheetLayoutMode = input.layout ?? inferPoseSheetLayoutFromDecoded(decoded);
+    const saved = this.persistPoseSheetDecoded(decoded, this.buildImportMeta(input, layout), layout);
     return { ok: true, ...saved };
   }
 
@@ -698,8 +823,8 @@ export class SugentAvatarStudio {
     if (!VALID_ID.test(id)) throw new Error("非法形象包 ID");
     const dir = path.join(this.storeDir, id);
     if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
-    if (this.getActiveId() === id) this.setActivePack("sugent-core");
-    return this.listState();
+    if (this.getActiveId() === id) return this.setActivePack("sugent-core");
+    return this.notifyMutated(this.listState());
   }
 
   resolveAssetFile(id: string, kind: "sprite" | "source" | "blank" | "poses" | "portrait" | "mannequin"): string | undefined {

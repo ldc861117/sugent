@@ -1,7 +1,7 @@
 // 机器人设置（信息面板的 ⚙，参考 Codex 的编辑页）：返回 + 头像 + 大标题；身份是头像角色 + 带标签的输入框，其余是白色圆角 list + 行，改动即保存。
 import { useEffect, useRef, useState } from "preact/hooks";
 import { html, Icon, Seg, Switch, MenuButton, Notice, Skeleton, autoGrow } from "../components/ui.js";
-import { BotAvatar, AvatarPicker, charOf } from "../components/avatar.js";
+import { BotAvatar, AvatarPicker, charOf, loadAvatarStudio } from "../components/avatar.js";
 import { ModelPicker, shortModel } from "../components/model-picker.js";
 import { api } from "../lib/api.js";
 import { confirmSheet, failed, saved } from "../lib/store.js";
@@ -132,6 +132,7 @@ export function BotSettingsScreen({ bot, section, models, modelsError, reloadMod
   };
   const pickAvatar = async (k) => {
     await put({ avatar: k });
+    void loadAvatarStudio(true);
     setHi({ kind: "hello", at: Date.now() });
     onBotUpdated();
   };

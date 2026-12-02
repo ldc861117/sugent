@@ -1,9 +1,37 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import zlib from "node:zlib";
 import type { PoseSheetRigMetadata } from "./avatar-pose-rig.js";
+
+const execFileAsync = promisify(execFile);
+
+export interface DecodedRgbaImage {
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+}
+
+export type SupportedAvatarImageFormat = "png" | "jpg" | "webp" | "gif";
+
+export function detectAvatarImageFormat(buf: Buffer): SupportedAvatarImageFormat | undefined {
+  if (!buf || buf.length < 3) return undefined;
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    return "png";
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "jpg";
+  if (buf.length >= 6 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38 && (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61) {
+    return "gif";
+  }
+  if (buf.length >= 12 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) {
+    return "webp";
+  }
+  return undefined;
+}
 
 export type AvatarEyeStyle = "capsule" | "round" | "visor" | "minimal";
 export type AvatarMotionPersonality = "calm" | "lively" | "minimal";
@@ -118,9 +146,8 @@ function paeth(a: number, b: number, c: number): number {
   return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
 }
 
-export function decodePngToRgba(buf: Buffer): { width: number; height: number; rgba: Uint8Array } {
-  const sig = [137, 80, 78, 71, 13, 10, 26, 10];
-  if (buf.length < 24 || sig.some((b, i) => buf[i] !== b)) throw new Error("Not a PNG buffer");
+export function decodePngToRgba(buf: Buffer): DecodedRgbaImage {
+  if (detectAvatarImageFormat(buf) !== "png") throw new Error("Not a PNG buffer");
   let off = 8, width = 0, height = 0, depth = 0, ctype = 0, interlace = 0;
   const idats: Buffer[] = [];
   let plte: Buffer | undefined, trns: Buffer | undefined;
@@ -137,12 +164,14 @@ export function decodePngToRgba(buf: Buffer): { width: number; height: number; r
     else if (type === "IDAT") idats.push(data);
     else if (type === "IEND") break;
   }
-  if (!width || !height || depth !== 8 || interlace !== 0) {
+  const okDepth = depth === 1 || depth === 2 || depth === 4 || depth === 8 || depth === 16;
+  if (!width || !height || !okDepth || interlace !== 0) {
     throw new Error(`Unsupported PNG format: ${width}x${height} depth=${depth} interlace=${interlace}`);
   }
   const ch = ctype === 6 ? 4 : ctype === 2 ? 3 : ctype === 4 ? 2 : 1;
+  const bpp = Math.max(1, Math.ceil((ch * depth) / 8));
+  const stride = Math.ceil((width * ch * depth) / 8);
   const raw = zlib.inflateSync(Buffer.concat(idats));
-  const stride = width * ch;
   const scan = new Uint8Array(height * stride);
   for (let y = 0; y < height; y++) {
     const f = raw[y * (stride + 1)]!;
@@ -150,42 +179,181 @@ export function decodePngToRgba(buf: Buffer): { width: number; height: number; r
     const dOff = y * stride;
     for (let x = 0; x < stride; x++) {
       const cur = raw[rOff + x]!;
-      const a = x >= ch ? scan[dOff + x - ch]! : 0;
+      const a = x >= bpp ? scan[dOff + x - bpp]! : 0;
       const b = y > 0 ? scan[dOff - stride + x]! : 0;
-      const c = x >= ch && y > 0 ? scan[dOff - stride + x - ch]! : 0;
+      const c = x >= bpp && y > 0 ? scan[dOff - stride + x - bpp]! : 0;
       scan[dOff + x] = (f === 0 ? cur : f === 1 ? cur + a : f === 2 ? cur + b : f === 3 ? cur + ((a + b) >> 1) : cur + paeth(a, b, c)) & 0xff;
     }
   }
   const rgba = new Uint8Array(width * height * 4);
-  for (let i = 0; i < width * height; i++) {
-    const p = i * ch, o = i * 4;
-    if (ctype === 6) { rgba[o] = scan[p]!; rgba[o + 1] = scan[p + 1]!; rgba[o + 2] = scan[p + 2]!; rgba[o + 3] = scan[p + 3]!; }
-    else if (ctype === 2) { rgba[o] = scan[p]!; rgba[o + 1] = scan[p + 1]!; rgba[o + 2] = scan[p + 2]!; rgba[o + 3] = 255; }
-    else if (ctype === 4) { rgba[o] = rgba[o + 1] = rgba[o + 2] = scan[p]!; rgba[o + 3] = scan[p + 1]!; }
-    else if (ctype === 3 && plte) {
-      const idx = scan[p]!;
-      rgba[o] = plte[idx * 3] ?? 0; rgba[o + 1] = plte[idx * 3 + 1] ?? 0; rgba[o + 2] = plte[idx * 3 + 2] ?? 0;
-      rgba[o + 3] = trns && idx < trns.length ? trns[idx]! : 255;
-    } else { rgba[o] = rgba[o + 1] = rgba[o + 2] = scan[p]!; rgba[o + 3] = 255; }
+  if (depth === 8 || depth === 16) {
+    const sb = depth === 16 ? 2 : 1;
+    for (let i = 0; i < width * height; i++) {
+      const p = i * ch * sb, o = i * 4;
+      if (ctype === 6) { rgba[o] = scan[p]!; rgba[o + 1] = scan[p + sb]!; rgba[o + 2] = scan[p + sb * 2]!; rgba[o + 3] = scan[p + sb * 3]!; }
+      else if (ctype === 2) { rgba[o] = scan[p]!; rgba[o + 1] = scan[p + sb]!; rgba[o + 2] = scan[p + sb * 2]!; rgba[o + 3] = 255; }
+      else if (ctype === 4) { rgba[o] = rgba[o + 1] = rgba[o + 2] = scan[p]!; rgba[o + 3] = scan[p + sb]!; }
+      else if (ctype === 3 && plte) {
+        const idx = scan[p]!;
+        rgba[o] = plte[idx * 3] ?? 0; rgba[o + 1] = plte[idx * 3 + 1] ?? 0; rgba[o + 2] = plte[idx * 3 + 2] ?? 0;
+        rgba[o + 3] = trns && idx < trns.length ? trns[idx]! : 255;
+      } else { rgba[o] = rgba[o + 1] = rgba[o + 2] = scan[p]!; rgba[o + 3] = 255; }
+    }
+    return { width, height, rgba };
+  }
+  const mask = (1 << depth) - 1;
+  const maxVal = mask || 1;
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * stride;
+    for (let x = 0; x < width; x++) {
+      const bitPos = x * depth;
+      const byte = scan[rowOff + (bitPos >> 3)]!;
+      const val = (byte >> (8 - depth - (bitPos & 7))) & mask;
+      const o = (y * width + x) * 4;
+      if (ctype === 3 && plte) {
+        rgba[o] = plte[val * 3] ?? 0; rgba[o + 1] = plte[val * 3 + 1] ?? 0; rgba[o + 2] = plte[val * 3 + 2] ?? 0;
+        rgba[o + 3] = trns && val < trns.length ? trns[val]! : 255;
+      } else {
+        const g = Math.round((val * 255) / maxVal);
+        rgba[o] = rgba[o + 1] = rgba[o + 2] = g; rgba[o + 3] = 255;
+      }
+    }
   }
   return { width, height, rgba };
 }
 
-export function decodeImageBufferToRgba(buf: Buffer): { width: number; height: number; rgba: Uint8Array } {
-  const isPng = buf.length >= 8 && buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71;
-  if (isPng) return decodePngToRgba(buf);
+type SharpFactory = (input: Buffer) => {
+  rotate(): any;
+  ensureAlpha(): any;
+  raw(): any;
+  toBuffer(opts: { resolveWithObject: true }): Promise<{ data: Buffer; info: { width: number; height: number; channels: number } }>;
+};
+
+let cachedSharpFactory: SharpFactory | null | undefined;
+function locateSharpRuntimeDir(): string | undefined {
+  const modDir = path.dirname(fileURLToPath(import.meta.url));
+  const res = (process as any).resourcesPath as string | undefined;
+  const cands = [
+    process.env.AMB_DSH_RUNTIME,
+    path.resolve(process.cwd(), "dsh-runtime"),
+    path.resolve(modDir, "..", "..", "dsh-runtime"),
+    path.resolve(modDir, "..", "..", "..", "dsh-runtime"),
+    res ? path.join(res, "dsh") : undefined,
+  ].filter((x): x is string => Boolean(x));
+  return cands.find((d) => fs.existsSync(path.join(d, "node_modules", "sharp", "package.json")));
+}
+
+function loadSharpFactory(): SharpFactory | null {
+  if (cachedSharpFactory !== undefined) return cachedSharpFactory;
+  if (process.platform === "linux" && Boolean(process.versions.electron)) {
+    cachedSharpFactory = null;
+    return null;
+  }
+  const dshDir = locateSharpRuntimeDir();
+  if (!dshDir) {
+    cachedSharpFactory = null;
+    return null;
+  }
+  try {
+    const req = createRequire(path.join(dshDir, "node_modules", "sharp", "package.json"));
+    const mod = req(".");
+    cachedSharpFactory = typeof mod === "function" ? (mod as SharpFactory) : typeof mod?.default === "function" ? (mod.default as SharpFactory) : null;
+  } catch {
+    cachedSharpFactory = null;
+  }
+  return cachedSharpFactory;
+}
+
+const PIL_SCRIPT = "import sys;from PIL import Image,ImageOps;im=ImageOps.exif_transpose(Image.open(sys.argv[1])).convert('RGBA');im.save(sys.argv[2],'PNG')";
+
+export async function decodeImageBufferToRgbaAsync(buf: Buffer): Promise<DecodedRgbaImage> {
+  const fmt = detectAvatarImageFormat(buf);
+  if (!fmt) throw new Error("Unsupported or corrupt image payload (expected PNG, JPEG, WebP, or GIF)");
+  if (fmt === "png") {
+    try { return decodePngToRgba(buf); } catch { /* fall through for interlaced PNG */ }
+  }
+  const sharp = loadSharpFactory();
+  if (sharp) {
+    try {
+      const { data, info } = await sharp(buf).rotate().ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+      if (info.width > 0 && info.height > 0 && info.channels === 4) {
+        return { width: info.width, height: info.height, rgba: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) };
+      }
+    } catch { /* fall through */ }
+  }
+  if (process.versions.electron) {
+    try {
+      const electronMod: any = await import("electron");
+      const nativeImg = electronMod?.nativeImage ?? electronMod?.default?.nativeImage;
+      const img = nativeImg?.createFromBuffer?.(buf);
+      if (img && !img.isEmpty()) {
+        const pngBuf = img.toPNG();
+        if (pngBuf?.length) return decodePngToRgba(pngBuf);
+      }
+    } catch { /* fall through */ }
+  }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-rig-decode-"));
-  const inFile = path.join(tmpDir, "input.bin");
+  const inFile = path.join(tmpDir, `input.${fmt}`);
   const outPng = path.join(tmpDir, "out.png");
   try {
     fs.writeFileSync(inFile, buf);
-    try {
-      execFileSync("python3", ["-c", "import sys;from PIL import Image;Image.open(sys.argv[1]).convert('RGBA').save(sys.argv[2],'PNG')", inFile, outPng], { timeout: 15000, stdio: "pipe" });
-    } catch {
-      if (process.platform === "darwin") {
-        execFileSync("sips", ["-s", "format", "png", inFile, "--out", outPng], { timeout: 15000, stdio: "pipe" });
-      } else throw new Error("Unsupported non-PNG image format and Pillow unavailable");
-    }
+    const trySips = async () => {
+      if (process.platform !== "darwin") return false;
+      await execFileAsync("/usr/bin/sips", ["-s", "format", "png", inFile, "--out", outPng], { timeout: 6000 });
+      return fs.existsSync(outPng);
+    };
+    const tryPil = async () => {
+      await execFileAsync("python3", ["-c", PIL_SCRIPT, inFile, outPng], { timeout: 6000 });
+      return fs.existsSync(outPng);
+    };
+    const ok = process.platform === "darwin"
+      ? (await trySips().catch(() => false)) || (await tryPil().catch(() => false))
+      : (await tryPil().catch(() => false));
+    if (!ok) throw new Error(`Failed to decode ${fmt.toUpperCase()} image (sharp/sips/PIL unavailable)`);
+    return decodePngToRgba(fs.readFileSync(outPng));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+export function decodeImageBufferToRgba(buf: Buffer): DecodedRgbaImage {
+  const fmt = detectAvatarImageFormat(buf);
+  if (!fmt) throw new Error("Unsupported or corrupt image payload (expected PNG, JPEG, WebP, or GIF)");
+  if (fmt === "png") {
+    try { return decodePngToRgba(buf); } catch { /* fall through for interlaced PNG */ }
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-rig-decode-"));
+  const inFile = path.join(tmpDir, `input.${fmt}`);
+  const outPng = path.join(tmpDir, "out.png");
+  try {
+    fs.writeFileSync(inFile, buf);
+    const trySips = () => {
+      if (process.platform !== "darwin") return false;
+      execFileSync("/usr/bin/sips", ["-s", "format", "png", inFile, "--out", outPng], { timeout: 5000, stdio: ["ignore", "pipe", "pipe"] });
+      return fs.existsSync(outPng);
+    };
+    const trySharpChild = () => {
+      if (process.platform === "linux" && Boolean(process.versions.electron)) return false;
+      const dshDir = locateSharpRuntimeDir();
+      if (!dshDir) return false;
+      const sharpPkg = path.join(dshDir, "node_modules", "sharp", "package.json");
+      const code = "const {createRequire}=require('node:module');const s=createRequire(process.argv[1])('.');s(process.argv[2]).rotate().png().toFile(process.argv[3]).then(()=>process.exit(0),e=>{console.error(e);process.exit(1)})";
+      execFileSync(process.execPath, ["-e", code, sharpPkg, inFile, outPng], {
+        timeout: 8000,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+      });
+      return fs.existsSync(outPng);
+    };
+    const tryPil = () => {
+      execFileSync("python3", ["-c", PIL_SCRIPT, inFile, outPng], { timeout: 5000, stdio: ["ignore", "pipe", "pipe"] });
+      return fs.existsSync(outPng);
+    };
+    const run = (fn: () => boolean) => { try { return fn(); } catch { return false; } };
+    const ok = process.platform === "darwin"
+      ? run(trySips) || run(trySharpChild) || run(tryPil)
+      : run(trySharpChild) || run(tryPil);
+    if (!ok) throw new Error(`Failed to decode ${fmt.toUpperCase()} image (sharp/sips/PIL unavailable)`);
     return decodePngToRgba(fs.readFileSync(outPng));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -465,9 +633,8 @@ export function assembleEightCellSpriteSheet(
   return { spritePng: encodeRgbaToPng(sheetW, size, sheet), hasGlow: glowPixels > 45 };
 }
 
-export function rigAvatarImageBuffer(imageBuffer: Buffer, opts: RigOptions = {}): RiggedAvatarResult {
+export function rigAvatarDecodedImage(decoded: DecodedRgbaImage, opts: RigOptions = {}): RiggedAvatarResult {
   const cellSize = opts.targetCellSize ?? 448;
-  const decoded = decodeImageBufferToRgba(imageBuffer);
   const bg = removeStudioBackground(decoded.rgba, decoded.width, decoded.height);
   const norm = normalizeAndCenterSubject(bg.rgba, bg.alpha, decoded.width, decoded.height, cellSize);
   const { rig, visor } = detectVisorAndCalibrateRig(norm.rgba, norm.alpha, cellSize, opts.cleanVisor !== false);
@@ -477,4 +644,12 @@ export function rigAvatarImageBuffer(imageBuffer: Buffer, opts: RigOptions = {})
   const { spritePng, hasGlow } = assembleEightCellSpriteSheet(norm.rgba, norm.alpha, cellSize, rig, visor, opts.preserveGlow !== false);
   const sourcePng = encodeRgbaToPng(cellSize, cellSize, norm.rgba);
   return { spritePng, sourcePng, rig, hasGlow, foregroundCoverage: Number(bg.coverage.toFixed(4)), visorCoverage: Number(visor.coverage.toFixed(4)), warnings };
+}
+
+export function rigAvatarImageBuffer(imageBuffer: Buffer, opts: RigOptions = {}): RiggedAvatarResult {
+  return rigAvatarDecodedImage(decodeImageBufferToRgba(imageBuffer), opts);
+}
+
+export async function rigAvatarImageBufferAsync(imageBuffer: Buffer, opts: RigOptions = {}): Promise<RiggedAvatarResult> {
+  return rigAvatarDecodedImage(await decodeImageBufferToRgbaAsync(imageBuffer), opts);
 }

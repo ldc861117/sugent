@@ -919,9 +919,11 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
     const studio = new SugentAvatarStudio(aDir, { env: {}, blankAssetPath: blankPath, mannequinAssetPath: mannequinPath });
     assert.equal(studio.listState().activeId, "sugent-core");
     assert.equal(studio.listState().activePack.schemaVersion, "pose_sheet_v2");
-    const imp = studio.importFromImage({ name: "契约测试机", dataBase64: blankBuf.toString("base64") });
+    const revBefore = studio.getRevision();
+    const imp = await studio.importFromImageAsync({ name: "契约测试机", dataBase64: blankBuf.toString("base64") });
     assert.equal(imp.ok && imp.pack.schemaVersion === "pose_sheet_v2", true);
     assert.equal(studio.listState().activeId, imp.pack.id);
+    assert.notEqual(studio.getRevision(), revBefore);
     assert.throws(() => studio.deletePack("sugent-core"));
     assert.throws(() => studio.deletePack("clay-atelier"));
     assert.equal(studio.deletePack(imp.pack.id).activeId, "sugent-core");

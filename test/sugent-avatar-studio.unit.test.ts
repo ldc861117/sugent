@@ -1,12 +1,20 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { App } from "../src/app.js";
 import { normalizeSettings } from "../src/agent/settings.js";
 import { loadConfig } from "../src/config.js";
-import { decodePngToRgba, encodeRgbaToPng, rigAvatarImageBuffer } from "../src/sugent/avatar-rig.js";
+import {
+  decodeImageBufferToRgba,
+  decodeImageBufferToRgbaAsync,
+  decodePngToRgba,
+  encodeRgbaToPng,
+  rigAvatarImageBuffer,
+} from "../src/sugent/avatar-rig.js";
 import { inferPoseSheetLayout, POSE_KEYS, POSE_KEYS_3X3, rigPoseSheetImageBuffer } from "../src/sugent/avatar-pose-rig.js";
 import { ALL_BUILTIN_AVATARS, SugentAvatarStudio } from "../src/sugent/avatar-studio.js";
 
@@ -433,5 +441,196 @@ describe("Sugent Avatar Rig & Gemini Studio", () => {
       draftText: "Continue reviewing contract",
       source: "companion",
     });
+  });
+
+  it("decodes real JPEG & 16-bit PNG without hanging and routes custom-openai image endpoints directly", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-avatar-jpeg-"));
+    cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    // Build a real JPEG from clay-atelier-poses.png using sharp from dsh-runtime
+    const req = createRequire(path.join(REPO_ROOT, "dsh-runtime", "node_modules", "sharp", "package.json"));
+    const sharp = req(".") as (b: Buffer) => any;
+    const realJpg: Buffer = await sharp(fs.readFileSync(CLAY_V2_POSES_PATH)).flatten({ background: "#7d8ea3" }).jpeg({ quality: 90 }).toBuffer();
+
+    const asyncJpg = await decodeImageBufferToRgbaAsync(realJpg);
+    expect(asyncJpg.width).toBe(1152);
+    expect(asyncJpg.height).toBe(1152);
+    const syncJpg = decodeImageBufferToRgba(realJpg);
+    expect(syncJpg.width).toBe(1152);
+
+    // Build a valid 16-bit RGBA PNG (2x2) to verify 16-bit depth support
+    const crc = (b: Buffer) => {
+      let c = 0xffffffff;
+      for (const byte of b) { c ^= byte; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; }
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const chunk = (t: string, d: Buffer) => {
+      const l = Buffer.alloc(4); l.writeUInt32BE(d.length, 0);
+      const body = Buffer.concat([Buffer.from(t, "ascii"), d]);
+      const cb = Buffer.alloc(4); cb.writeUInt32BE(crc(body), 0);
+      return Buffer.concat([l, body, cb]);
+    };
+    const ihdr = Buffer.from([0, 0, 0, 2, 0, 0, 0, 2, 16, 6, 0, 0, 0]);
+    const raw16 = Buffer.alloc(2 * (1 + 2 * 8));
+    for (let y = 0; y < 2; y++) {
+      const row = y * 17;
+      for (let x = 0; x < 2; x++) {
+        const p = row + 1 + x * 8;
+        raw16[p] = 0xaa; raw16[p + 2] = 0x55; raw16[p + 4] = 0xff; raw16[p + 6] = 0xff;
+      }
+    }
+    const png16 = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw16)), chunk("IEND", Buffer.alloc(0))]);
+    const dec16 = await decodeImageBufferToRgbaAsync(png16);
+    expect(dec16.width).toBe(2);
+    expect([dec16.rgba[0], dec16.rgba[1], dec16.rgba[2], dec16.rgba[3]]).toEqual([0xaa, 0x55, 0xff, 0xff]);
+
+    const seenUrls: string[] = [];
+    const customStudio = new SugentAvatarStudio(tmp, {
+      env: {},
+      blankAssetPath: BLANK_PNG_PATH,
+      mannequinAssetPath: MANNEQUIN_V2_PATH,
+      customProviders: () => [{
+        id: "proxy-1",
+        name: "Local Proxy",
+        baseUrl: `${HTTP_PROTO}${LOOPBACK}:9998/v1`,
+        apiKey: "tok",
+        enabled: true,
+        isDefault: true,
+        imageModels: ["gemini-3.1-flash-image"],
+      }],
+      fetchImpl: (async (url) => {
+        seenUrls.push(String(url));
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: `![avatar](data:image/jpeg;base64,${realJpg.toString("base64")})` } }],
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }) as typeof fetch,
+    });
+    expect(customStudio.listState().imageModelReady).toBe(true);
+    const gen = await customStudio.generateFromBlank({ prompt: "柴犬管家", name: "自定义通道测试" });
+    expect(gen.ok).toBe(true);
+    expect(gen.wireProtocol).toBe("openai-chat-completions");
+    expect(seenUrls.every((u) => !u.includes(":generateContent"))).toBe(true);
+
+    const impJpg = await customStudio.importFromImageAsync({
+      name: "JPEG导入",
+      dataBase64: `data:image/jpeg;base64,${realJpg.toString("base64")}`,
+    });
+    expect(impJpg.ok).toBe(true);
+    expect(impJpg.pack.schemaVersion).toBe("pose_sheet_v2");
+  });
+
+  it("closes conversational avatar_studio E2E loop across DSH steward_fleet, workspace staging, bot settings sync, and agent revision", async () => {
+    const req = createRequire(path.join(REPO_ROOT, "dsh-runtime", "node_modules", "sharp", "package.json"));
+    const sharp = req(".") as (b: Buffer) => any;
+    const realJpg: Buffer = await sharp(fs.readFileSync(CLAY_V2_POSES_PATH)).flatten({ background: "#7d8ea3" }).jpeg({ quality: 88 }).toBuffer();
+
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-ava-e2e-data-"));
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-ava-e2e-home-"));
+    const cfg = loadConfig({
+      dataDir,
+      env: { AMB_MAGPIE_BASE_URL: `${HTTP_PROTO}${LOOPBACK}:43199/v1`, AMB_UI_PORT: "0", AMB_AGENT: "off", AMB_WEIXIN_API_BASE: `${HTTP_PROTO}${LOOPBACK}:9` },
+    });
+    const app = new App(cfg, {
+      printQrToTerminal: false,
+      fileLog: false,
+      stewardHomeDir: homeDir,
+    });
+    app.providers.upsertProvider({
+      id: "custom-img",
+      name: "Custom Img",
+      preset: "custom-openai",
+      baseUrl: `${HTTP_PROTO}${LOOPBACK}:43211/v1`,
+      apiKey: "tok",
+      enabled: true,
+      models: ["gpt-mock"],
+      defaultModel: "gpt-mock",
+      imageModels: ["gemini-3.1-flash-image"],
+      setDefault: true,
+    });
+    const notified: Array<Record<string, unknown>> = [];
+    let llmCall = 0;
+    app.desktop = {
+      autostart: () => ({ supported: false, on: false }),
+      setAutostart: () => {}, applyZoom: () => {}, openDataDir: () => {}, openInBrowser: () => {}, openExternal: () => {},
+      companionState: () => ({ supported: true, visible: true, expanded: false }),
+      notifyCompanion: (p) => notified.push(p),
+      fetch: (async (_url: unknown, init?: RequestInit) => {
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+        if (Array.isArray(body.tools)) {
+          llmCall++;
+          if (llmCall === 1) {
+            return new Response(JSON.stringify({
+              choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "tc_ava_1", type: "function", function: { name: "manage_briefing_and_prefs", arguments: JSON.stringify({ action: "avatar_studio", subAction: "activate", avatarId: "sugent-core" }) } }] } }],
+            }), { status: 200, headers: { "content-type": "application/json" } });
+          }
+          return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "已为你切换形象。" } }] }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify({
+          choices: [{ message: { images: [{ image_url: { url: `data:image/jpeg;base64,${realJpg.toString("base64")}` } }] } }],
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }) as typeof fetch,
+    };
+    await app.start();
+    cleanups.push(async () => {
+      await app.stop();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    });
+
+    const agentBefore = JSON.parse((await app.web!.inject("/amb/api/agent")).text);
+    const rev0 = agentBefore.avatarStudioRev as string;
+    expect(typeof rev0).toBe("string");
+
+    const genRes = await app.stewardService.executeDshStewardFleetOp({
+      botId: "default",
+      op: "avatar_studio",
+      args: { subAction: "generate", title: "对话柴犬", prompt: "穿风衣的柴犬管家" },
+    });
+    expect(genRes.ok).toBe(true);
+    const createdId = genRes.activeId as string;
+    expect(typeof genRes.workspacePortraitPath).toBe("string");
+    expect(fs.existsSync(path.join(dataDir, "workspaces", "default", String(genRes.workspacePortraitPath)))).toBe(true);
+    expect(app.store.getBot("default")?.settings.avatar).toBe(`custom:${createdId}`);
+    expect(notified.at(-1)?.kind).toBe("studio_updated");
+
+    const agentAfter = JSON.parse((await app.web!.inject("/amb/api/agent")).text);
+    expect(agentAfter.avatarStudioRev).not.toBe(rev0);
+
+    // Workspace JPEG import + traversal rejection
+    const wsInbox = path.join(dataDir, "workspaces", "default", "inbox");
+    fs.mkdirSync(wsInbox, { recursive: true });
+    fs.writeFileSync(path.join(wsInbox, "pasted.jpg"), realJpg);
+    const impRes = await app.stewardService.executeDshStewardFleetOp({
+      botId: "default",
+      op: "avatar_studio",
+      args: { subAction: "import", title: "工作区JPG", docPath: "inbox/pasted.jpg" },
+    });
+    expect(impRes.ok).toBe(true);
+    const travRes = await app.stewardService.executeDshStewardFleetOp({
+      botId: "default",
+      op: "avatar_studio",
+      args: { subAction: "import", docPath: "../outside.jpg" },
+    });
+    expect(travRes.ok).toBe(false);
+    expect(travRes.errorCode).toBe("INVALID_WORKSPACE_PATH");
+
+    // Bidirectional sync from bot settings back to Avatar Studio
+    const putSet = await app.web!.inject("/amb/api/bots/default/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ avatar: "clay-atelier" }),
+    });
+    expect(putSet.status).toBe(200);
+    expect(app.stewardService.avatarStudio.getActiveId()).toBe("clay-atelier");
+
+    // StewardLlmAgent tool closure via manage_briefing_and_prefs(action="avatar_studio")
+    const turn = await app.stewardService.llmAgent.runTurn({
+      text: "把头像切换回曜石雕塑",
+      channel: "weixin",
+      callerDomain: "owner_private",
+    });
+    if (!turn.ok) throw new Error(turn.fallbackReason);
+    expect(turn.toolCallsExecuted).toContain("manage_briefing_and_prefs");
+    expect(app.stewardService.avatarStudio.getActiveId()).toBe("sugent-core");
   });
 });

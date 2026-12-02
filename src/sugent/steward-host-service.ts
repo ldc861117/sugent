@@ -161,7 +161,10 @@ import { SafeRelaunchCoordinator, writeBootHealthyStamp, type PostBootNotice } f
 import { LazyDesktopPermissionGate } from "./worktree-and-platform-guard.js";
 import { SugentSIMStore, type SimEditAttempt } from "./self-improvement-memory.js";
 import { VibeCodingPipelineOrchestrator, type CommandExecPort, type VibeNotificationEvent, type VibePipelineRecord } from "./vibe-coding-pipeline.js";
-import { SugentAvatarStudio } from "./avatar-studio.js";
+import { SugentAvatarStudio, type AvatarStudioState } from "./avatar-studio.js";
+import type { AvatarEyeStyle, AvatarMotionPersonality } from "./avatar-rig.js";
+import type { PoseSheetLayoutMode } from "./avatar-pose-rig.js";
+import type { CustomOpenAIMediaProviderConfig } from "./custom-openai-media.js";
 import { ProviderRegistry } from "./provider-registry.js";
 import { SugentModelCatalog, type ModelTier } from "./model-catalog.js";
 import { ModelPoolSyncer, type ProviderSyncResult } from "./model-pool-sync.js";
@@ -360,6 +363,10 @@ export interface SugentStewardHostServiceOptions {
   timeZone?: string;
   scheduleRulePort?: StewardScheduleRulePort;
   onWakeupScheduleChanged?: () => void;
+  customMediaProviders?: () => CustomOpenAIMediaProviderConfig[];
+  defaultImageModel?: () => string;
+  resolveBotWorkspace?: (botId: string) => string;
+  onAvatarStudioChanged?: (state: AvatarStudioState) => void;
 }
 
 export interface RecentDropRecord {
@@ -961,6 +968,9 @@ export class SugentStewardHostService {
     });
     this.avatarStudio = new SugentAvatarStudio(opts.dataDir, {
       providerRegistry: opts.providerRegistry,
+      customProviders: opts.customMediaProviders,
+      defaultImageModel: opts.defaultImageModel,
+      onStateMutated: opts.onAvatarStudioChanged,
       fetchImpl: opts.llmFetch,
     });
     this.conversationEngine = new StewardConversationEngine({
@@ -1080,6 +1090,7 @@ export class SugentStewardHostService {
         manageWeChatEnvoy: (input) => this.executeWeChatEnvoyToolAction(input),
         manageAirTokenOps: (input) => this.executeAirTokenOpsToolAction(input),
         searchWebBrief: (input) => this.searchWebBrief(input),
+        executeAvatarStudioOp: (input) => this.executeAvatarStudioOp(input),
         getOwnerTimeZone: () => this.ownerTimeZone,
         ...(opts.scheduleRulePort ? { scheduleRulePort: opts.scheduleRulePort } : {}),
         ...(opts.delegateLocalTask ? { delegateLocalTask: opts.delegateLocalTask } : {}),
@@ -4821,6 +4832,149 @@ export class SugentStewardHostService {
     };
   }
 
+  private resolveAvatarWorkspaceImage(botId: string, rawRelPath: string): { ok: true; buf: Buffer; absPath: string } | { ok: false; errorCode: string; error: string } {
+    const cleanRel = rawRelPath.trim().replace(/^workspace(?:-base64)?:/i, "").replace(/^[/\\]+/, "");
+    if (!cleanRel) return { ok: false, errorCode: "MISSING_IMAGE_PATH", error: "缺少工作区图片路径" };
+    const wsRoot = path.resolve(this.opts.resolveBotWorkspace?.(botId) ?? path.join(this.opts.dataDir, "workspaces", botId || "default"));
+    if (!fs.existsSync(wsRoot)) return { ok: false, errorCode: "WORKSPACE_NOT_FOUND", error: "工作区目录不存在" };
+    const wsReal = fs.realpathSync(wsRoot);
+    const candidate = path.resolve(wsReal, cleanRel);
+    if (!candidate.startsWith(wsReal + path.sep) || !fs.existsSync(candidate)) {
+      return { ok: false, errorCode: "INVALID_WORKSPACE_PATH", error: "图片路径不存在或越出工作区安全边界" };
+    }
+    const targetReal = fs.realpathSync(candidate);
+    if (!targetReal.startsWith(wsReal + path.sep) || !fs.statSync(targetReal).isFile()) {
+      return { ok: false, errorCode: "INVALID_WORKSPACE_PATH", error: "拒绝读取工作区外的符号链接或目录" };
+    }
+    const buf = fs.readFileSync(targetReal);
+    if (!buf.length || buf.length > 20 * 1024 * 1024) {
+      return { ok: false, errorCode: "INVALID_IMAGE_SIZE", error: "图片文件为空或超过 20MB 上限" };
+    }
+    return { ok: true, buf, absPath: targetReal };
+  }
+
+  private stageAvatarDeliverables(botId: string, state: AvatarStudioState): { workspacePortraitPath?: string; workspacePoseSheetPath?: string } {
+    const wsRoot = this.opts.resolveBotWorkspace?.(botId) ?? path.join(this.opts.dataDir, "workspaces", botId || "default");
+    if (!this.opts.resolveBotWorkspace && !fs.existsSync(wsRoot)) return {};
+    const portraitSrc = this.avatarStudio.resolveAssetFile(state.activeId, "portrait");
+    const posesSrc = this.avatarStudio.resolveAssetFile(state.activeId, "poses");
+    if (!portraitSrc && !posesSrc) return {};
+    const mediaDir = path.join(path.resolve(wsRoot), "media");
+    fs.mkdirSync(mediaDir, { recursive: true });
+    const out: { workspacePortraitPath?: string; workspacePoseSheetPath?: string } = {};
+    if (portraitSrc) {
+      const rel = `media/avatar-${state.activeId}-portrait.png`;
+      fs.copyFileSync(portraitSrc, path.join(path.resolve(wsRoot), rel));
+      out.workspacePortraitPath = rel;
+    }
+    if (posesSrc) {
+      const rel = `media/avatar-${state.activeId}-poses.png`;
+      fs.copyFileSync(posesSrc, path.join(path.resolve(wsRoot), rel));
+      out.workspacePoseSheetPath = rel;
+    }
+    return out;
+  }
+
+  async executeAvatarStudioOp(params: {
+    botId?: string;
+    subAction?: string;
+    args?: Record<string, unknown>;
+  }): Promise<Record<string, unknown>> {
+    const botId = String(params.botId ?? "default").trim() || "default";
+    const args = params.args ?? {};
+    const subAction = String(params.subAction ?? args.subAction ?? "list").trim().toLowerCase();
+    const summarizePack = (p: AvatarStudioState["activePack"]) => ({
+      id: p.id, name: p.name, kind: p.kind, schemaVersion: p.schemaVersion ?? "visor_v1", about: p.about,
+      accentColor: p.accentColor, eyeStyle: p.eyeStyle, motionPersonality: p.motionPersonality,
+    });
+    if (subAction === "list") {
+      const st = this.avatarStudio.listState();
+      return {
+        ok: true, action: "list", activeId: st.activeId, activePack: summarizePack(st.activePack),
+        imageModelReady: st.imageModelReady, activeImageModel: st.activeImageModel, imageModelSource: st.imageModelSource,
+        packs: st.packs.map(summarizePack),
+      };
+    }
+    const pickStr = (...vals: unknown[]) => vals.find((v) => typeof v === "string" && v.trim()) as string | undefined;
+    const rawName = pickStr(args.avatarName, args.name, args.title)?.trim();
+    const rawPrompt = pickStr(args.prompt, args.customText, args.summary)?.trim() ?? "";
+    const stylePatch = {
+      ...(typeof args.accentColor === "string" ? { accentColor: args.accentColor } : {}),
+      ...(typeof args.eyeStyle === "string" ? { eyeStyle: args.eyeStyle as AvatarEyeStyle } : {}),
+      ...(typeof args.eyeColor === "string" ? { eyeColor: args.eyeColor } : {}),
+      ...(typeof args.glowColor === "string" ? { glowColor: args.glowColor } : {}),
+      ...(typeof args.auraHue === "number" ? { auraHue: args.auraHue } : {}),
+      ...(typeof args.motionPersonality === "string" ? { motionPersonality: args.motionPersonality as AvatarMotionPersonality } : {}),
+    };
+    try {
+      if (subAction === "generate") {
+        if (!rawPrompt) return { ok: false, errorCode: "MISSING_PROMPT", error: "请提供形象风格描述 prompt" };
+        const refPath = pickStr(args.docPath, args.workspaceFile, args.referencePath);
+        const referenceImages: Buffer[] = [];
+        if (refPath) {
+          const ref = this.resolveAvatarWorkspaceImage(botId, refPath);
+          if (!ref.ok) return ref;
+          referenceImages.push(ref.buf);
+        }
+        const res = await this.avatarStudio.generateFromBlank({
+          ...(rawName ? { name: rawName } : {}),
+          prompt: rawPrompt,
+          ...(typeof args.model === "string" ? { model: args.model } : {}),
+          ...(referenceImages.length > 0 ? { referenceImages } : {}),
+          ...stylePatch,
+        });
+        const files = this.stageAvatarDeliverables(botId, res.state);
+        return { ok: true, action: "generate", activeId: res.state.activeId, pack: summarizePack(res.pack), wireProtocol: res.wireProtocol, warnings: res.warnings, ...files };
+      }
+      if (subAction === "import") {
+        const wsPath = pickStr(args.docPath, args.workspaceFile, args.filePath);
+        let dataBase64 = typeof args.dataBase64 === "string" ? args.dataBase64.trim() : "";
+        if (wsPath) {
+          const resolved = this.resolveAvatarWorkspaceImage(botId, wsPath);
+          if (!resolved.ok) return resolved;
+          dataBase64 = resolved.buf.toString("base64");
+        }
+        if (!dataBase64) return { ok: false, errorCode: "MISSING_IMAGE_DATA", error: "请提供工作区图片路径 docPath 或 dataBase64" };
+        const rawLayout = pickStr(args.layout, args.targetKind);
+        const layout = rawLayout === "grid_3x3" || rawLayout === "grid_3x2" || rawLayout === "single" ? (rawLayout as PoseSheetLayoutMode) : undefined;
+        const res = await this.avatarStudio.importFromImageAsync({
+          ...(rawName ? { name: rawName } : {}),
+          dataBase64,
+          ...(layout ? { layout } : {}),
+          ...(rawPrompt ? { stylePrompt: rawPrompt } : {}),
+          ...stylePatch,
+        });
+        const files = this.stageAvatarDeliverables(botId, res.state);
+        return { ok: true, action: "import", activeId: res.state.activeId, pack: summarizePack(res.pack), warnings: res.warnings, ...files };
+      }
+      if (subAction === "activate") {
+        const q = pickStr(args.avatarId, args.id, args.slug, args.targetKind, args.title, args.name)?.replace(/^custom:/, "").trim() ?? "";
+        if (!q) return { ok: false, errorCode: "MISSING_AVATAR_ID", error: "请提供要切换的形象 ID 或名称" };
+        const packs = this.avatarStudio.listPacks();
+        const qLow = q.toLowerCase();
+        const target = packs.find((p) => p.id === q) ?? packs.find((p) => p.name.toLowerCase() === qLow) ?? packs.find((p) => p.name.toLowerCase().includes(qLow) || p.id.toLowerCase().includes(qLow));
+        if (!target) return { ok: false, errorCode: "AVATAR_NOT_FOUND", error: `未找到形象: ${q}` };
+        const state = this.avatarStudio.setActivePack(target.id);
+        const files = this.stageAvatarDeliverables(botId, state);
+        return { ok: true, action: "activate", activeId: state.activeId, pack: summarizePack(state.activePack), ...files };
+      }
+      if (subAction === "customize") {
+        const id = pickStr(args.avatarId, args.id, args.slug)?.replace(/^custom:/, "").trim() || this.avatarStudio.getActiveId();
+        const res = this.avatarStudio.updatePackAppearance({ id, ...(rawName ? { name: rawName } : {}), ...stylePatch });
+        return { ok: true, action: "customize", activeId: res.state.activeId, pack: summarizePack(res.pack) };
+      }
+      if (subAction === "delete") {
+        const id = pickStr(args.avatarId, args.id, args.slug)?.replace(/^custom:/, "").trim() ?? "";
+        if (!id) return { ok: false, errorCode: "MISSING_AVATAR_ID", error: "请提供要删除的自定义形象 ID" };
+        const state = this.avatarStudio.deletePack(id);
+        return { ok: true, action: "delete", activeId: state.activeId, packsCount: state.packs.length };
+      }
+      return { ok: false, errorCode: `UNKNOWN_AVATAR_SUBACTION:${subAction}` };
+    } catch (e) {
+      return { ok: false, errorCode: "AVATAR_STUDIO_ERROR", error: (e as Error).message };
+    }
+  }
+
   async executeDshStewardFleetOp(params: {
     botId?: string;
     conversationId?: string;
@@ -4939,8 +5093,18 @@ export class SugentStewardHostService {
     if (op === "think_tank" && ["list_sparks", "weekly_brief"].includes(String(args.subAction ?? "weekly_brief"))) {
       return this.executeThinkTankOp(String(args.subAction ?? "weekly_brief"), args);
     }
+    if (op === "avatar_studio" && String(args.subAction ?? "list").trim().toLowerCase() === "list") {
+      return this.executeAvatarStudioOp({ botId: params.botId, subAction: "list", args });
+    }
     if (params.isObserveRule) {
       return { ok: false, errorCode: "OBSERVE_RULE_READ_ONLY", error: "只读观察规则禁止执行写操作" };
+    }
+    if (op === "avatar_studio") {
+      return this.executeAvatarStudioOp({
+        botId: params.botId,
+        subAction: typeof args.subAction === "string" ? args.subAction : undefined,
+        args,
+      });
     }
     if (op === "upsert_todo") {
       const summary = String(args.summary ?? args.prompt ?? args.title ?? "").trim();
@@ -5850,6 +6014,7 @@ export class SugentStewardHostService {
       "- 凡主理人询问过去聊过什么、某主题/某人历史讨论内容，优先调用 `steward_fleet(action='recall_chat_history', query=...)` 或 `steward_fleet(action='recall_memory', query=...)` 检索全渠道跨年历史原话与图谱，不必重复并发多次同类工具调用。",
       "- 凡主理人询问项目进展、未合入代码、路线图或工单队列（#slug 与 AC），或需跨端派单/销账，优先调用 `steward_fleet`（`overview` / `read_doc` / `dispatch_coding` / `complete_todo`）；未询问项目运维状态时，不要顺手调用 `overview` 把无关的编码工单报错硬插进私人或情感话题的回复里。",
       "- 当日常对话或 Gemini 讨论碰撞出反常识洞察或踩坑教训，或主理人审看每周选题时，可调用 `steward_fleet(action='think_tank', subAction='capture_spark'|'weekly_brief'|'select_spark'|'propose_draft'|'publish_confirmed')` 打通公域智库选题与签发流。",
+      "- 凡主理人要求新建、导入、微调或切换 Sugent 形象（Avatar），直接调用 `steward_fleet(action='avatar_studio', subAction='generate'|'import'|'activate'|'customize'|'list', title=..., prompt=..., docPath=<可选 inbox/或 media/参考图>)` 一步完成 3×3 姿态生成、自动抠图对齐与全局换装，并用 `present` 交付返回的 `workspacePortraitPath`，严禁先调 `generate_image` 再在 bash 用 `sips`/`PIL` 手工转 JPEG/PNG。",
       `- 主理人标准时区：${this.ownerTimeZone}；设置定时消息/提醒请用 rule_create（相对延迟支持 schedule="in 3m"），写入或查询带定时唤醒的待办请用 steward_fleet(action="upsert_todo"|"list_todos", dueAt="in 3m" | "YYYY-MM-DD HH:MM")。`,
       "- 表达自然度铁律：面向主理人的最终回复一律使用清晰自然的人话，禁止裸露内部代码字段名、数据结构名、底层通信细节、原始指令编号（如 `ecmd-*`）或裸退出码，除非主理人明确要求排查技术细节。",
     ].join("\n"));
