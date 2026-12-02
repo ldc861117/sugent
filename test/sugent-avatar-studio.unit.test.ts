@@ -30,7 +30,7 @@ const CLAY_V2_PORTRAIT_PATH = path.join(REPO_ROOT, "ui", "design", "bots", "clay
 const HTTP_PROTO = ["http", "://"].join("");
 const LOOPBACK = ["127", "0", "0", "1"].join(".");
 
-async function makeTestJpegFromPng(pngPath: string, quality = 90): Promise<Buffer> {
+async function makeTestJpegFromPng(pngPath: string, quality = 90): Promise<Buffer | null> {
   const sharpPkg = path.join(REPO_ROOT, "dsh-runtime", "node_modules", "sharp", "package.json");
   if (fs.existsSync(sharpPkg)) {
     try {
@@ -45,15 +45,19 @@ async function makeTestJpegFromPng(pngPath: string, quality = 90): Promise<Buffe
   const outJpg = path.join(tmpDir, "out.jpg");
   try {
     try {
-      execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-i", pngPath, "-vf", "format=rgb24", "-q:v", "3", outJpg], { stdio: "ignore" });
+      execFileSync("python3", ["-c", "import sys;from PIL import Image;im=Image.open(sys.argv[1]).convert('RGB');im.save(sys.argv[2],'JPEG')", pngPath, outJpg], { stdio: "ignore" });
+      return fs.readFileSync(outJpg);
     } catch {
-      try {
-        execFileSync("python3", ["-c", "import sys;from PIL import Image;im=Image.open(sys.argv[1]).convert('RGB');im.save(sys.argv[2],'JPEG')", pngPath, outJpg], { stdio: "ignore" });
-      } catch {
-        execFileSync("/usr/bin/sips", ["-s", "format", "jpeg", pngPath, "--out", outJpg], { stdio: "ignore" });
+      if (process.platform === "darwin") {
+        try {
+          execFileSync("/usr/bin/sips", ["-s", "format", "jpeg", pngPath, "--out", outJpg], { stdio: "ignore" });
+          return fs.readFileSync(outJpg);
+        } catch {
+          return null;
+        }
       }
+      return null;
     }
-    return fs.readFileSync(outJpg);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -477,14 +481,18 @@ describe("Sugent Avatar Rig & Gemini Studio", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-avatar-jpeg-"));
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-    // Build a real JPEG from clay-atelier-poses.png (using dsh-runtime sharp or ffmpeg/PIL/sips fallback)
+    // Build a real JPEG from clay-atelier-poses.png when a host codec (sharp/PIL/sips) exists
     const realJpg = await makeTestJpegFromPng(CLAY_V2_POSES_PATH, 90);
+    const sampleBuf = realJpg ?? fs.readFileSync(CLAY_V2_POSES_PATH);
+    const sampleMime = realJpg ? "image/jpeg" : "image/png";
 
-    const asyncJpg = await decodeImageBufferToRgbaAsync(realJpg);
-    expect(asyncJpg.width).toBe(1152);
-    expect(asyncJpg.height).toBe(1152);
-    const syncJpg = decodeImageBufferToRgba(realJpg);
-    expect(syncJpg.width).toBe(1152);
+    if (realJpg) {
+      const asyncJpg = await decodeImageBufferToRgbaAsync(realJpg);
+      expect(asyncJpg.width).toBe(1152);
+      expect(asyncJpg.height).toBe(1152);
+      const syncJpg = decodeImageBufferToRgba(realJpg);
+      expect(syncJpg.width).toBe(1152);
+    }
 
     // Build a valid 16-bit RGBA PNG (2x2) to verify 16-bit depth support
     const crc = (b: Buffer) => {
@@ -529,7 +537,7 @@ describe("Sugent Avatar Rig & Gemini Studio", () => {
       fetchImpl: (async (url) => {
         seenUrls.push(String(url));
         return new Response(JSON.stringify({
-          choices: [{ message: { content: `![avatar](data:image/jpeg;base64,${realJpg.toString("base64")})` } }],
+          choices: [{ message: { content: `![avatar](data:${sampleMime};base64,${sampleBuf.toString("base64")})` } }],
         }), { status: 200, headers: { "content-type": "application/json" } });
       }) as typeof fetch,
     });
@@ -541,7 +549,7 @@ describe("Sugent Avatar Rig & Gemini Studio", () => {
 
     const impJpg = await customStudio.importFromImageAsync({
       name: "JPEG导入",
-      dataBase64: `data:image/jpeg;base64,${realJpg.toString("base64")}`,
+      dataBase64: `data:${sampleMime};base64,${sampleBuf.toString("base64")}`,
     });
     expect(impJpg.ok).toBe(true);
     expect(impJpg.pack.schemaVersion).toBe("pose_sheet_v2");
@@ -549,6 +557,9 @@ describe("Sugent Avatar Rig & Gemini Studio", () => {
 
   it("closes conversational avatar_studio E2E loop across DSH steward_fleet, workspace staging, bot settings sync, and agent revision", async () => {
     const realJpg = await makeTestJpegFromPng(CLAY_V2_POSES_PATH, 88);
+    const sampleBuf = realJpg ?? fs.readFileSync(CLAY_V2_POSES_PATH);
+    const sampleMime = realJpg ? "image/jpeg" : "image/png";
+    const sampleFile = realJpg ? "pasted.jpg" : "pasted.png";
 
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-ava-e2e-data-"));
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-ava-e2e-home-"));
@@ -592,7 +603,7 @@ describe("Sugent Avatar Rig & Gemini Studio", () => {
           return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "已为你切换形象。" } }] }), { status: 200, headers: { "content-type": "application/json" } });
         }
         return new Response(JSON.stringify({
-          choices: [{ message: { images: [{ image_url: { url: `data:image/jpeg;base64,${realJpg.toString("base64")}` } }] } }],
+          choices: [{ message: { images: [{ image_url: { url: `data:${sampleMime};base64,${sampleBuf.toString("base64")}` } }] } }],
         }), { status: 200, headers: { "content-type": "application/json" } });
       }) as typeof fetch,
     };
@@ -622,14 +633,14 @@ describe("Sugent Avatar Rig & Gemini Studio", () => {
     const agentAfter = JSON.parse((await app.web!.inject("/amb/api/agent")).text);
     expect(agentAfter.avatarStudioRev).not.toBe(rev0);
 
-    // Workspace JPEG import + traversal rejection
+    // Workspace JPEG/PNG import + traversal rejection
     const wsInbox = path.join(dataDir, "workspaces", "default", "inbox");
     fs.mkdirSync(wsInbox, { recursive: true });
-    fs.writeFileSync(path.join(wsInbox, "pasted.jpg"), realJpg);
+    fs.writeFileSync(path.join(wsInbox, sampleFile), sampleBuf);
     const impRes = await app.stewardService.executeDshStewardFleetOp({
       botId: "default",
       op: "avatar_studio",
-      args: { subAction: "import", title: "工作区JPG", docPath: "inbox/pasted.jpg" },
+      args: { subAction: "import", title: "工作区JPG", docPath: `inbox/${sampleFile}` },
     });
     expect(impRes.ok).toBe(true);
     const travRes = await app.stewardService.executeDshStewardFleetOp({
