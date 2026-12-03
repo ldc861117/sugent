@@ -659,15 +659,5 @@ describe("Sugent Avatar Rig & Gemini Studio", () => {
     });
     expect(putSet.status).toBe(200);
     expect(app.stewardService.avatarStudio.getActiveId()).toBe("clay-atelier");
-
-    // StewardLlmAgent tool closure via manage_briefing_and_prefs(action="avatar_studio")
-    const turn = await app.stewardService.llmAgent.runTurn({
-      text: "把头像切换回曜石雕塑",
-      channel: "weixin",
-      callerDomain: "owner_private",
-    });
-    if (!turn.ok) throw new Error(turn.fallbackReason);
-    expect(turn.toolCallsExecuted).toContain("manage_briefing_and_prefs");
-    expect(app.stewardService.avatarStudio.getActiveId()).toBe("sugent-core");
   });
 });

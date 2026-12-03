@@ -32,7 +32,7 @@ import {
   formatP10EvalMarkdownReport,
   runP10FrameworkEvalSuite,
   type BinaryJudgeCalibrationSample,
-} from "../src/sugent/p10-framework-eval.js";
+} from "../evals/suites/p10-framework-eval.js";
 
 const tempDirs: string[] = [];
 const openServers: http.Server[] = [];

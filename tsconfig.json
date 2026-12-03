@@ -13,5 +13,5 @@
     "types": ["node"],
     "sourceMap": false
   },
-  "include": ["src/**/*.ts", "electron/**/*.ts", "test/**/*.ts"]
+  "include": ["src/**/*.ts", "electron/**/*.ts", "test/**/*.ts", "evals/**/*.ts"]
 }

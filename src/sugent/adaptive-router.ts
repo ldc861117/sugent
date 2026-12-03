@@ -92,6 +92,27 @@ export interface AdaptiveRoutingDashboardSnapshot {
   leaderboard: ReturnType<RoutingExperienceStore["getLeaderboardByArchetype"]>;
 }
 
+export interface StewardLlmEndpoint {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+export interface StewardRouteMeta {
+  decisionId: string;
+  archetype: TaskArchetype;
+  selectedModel: string;
+  targetId: string;
+  providerId: string;
+  strategy: RoutingStrategyPreset;
+  mode: RoutingOperatingMode;
+  reasonSummary: string;
+  fallbackFrom?: string;
+  escalatedFrom?: string;
+  skippedCoolingModels: string[];
+  canRetryStronger: boolean;
+}
+
 const TIER_ORDER: Record<ModelTier, number> = {
   fast: 0,
   balanced: 1,

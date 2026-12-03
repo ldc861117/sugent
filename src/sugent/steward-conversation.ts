@@ -12,9 +12,7 @@ import type {
 } from "./stewardship-ledger.js";
 import type { BotBudgetStatus } from "./local-budget.js";
 import type { DropzoneChannel, DropzoneOutcome } from "./universal-dropzone.js";
-import type { VibeIngressChannel } from "./handoff-file-bridge.js";
 import type { RepoBindingRecord, UpsertRepoBindingInput } from "./repo-binding.js";
-import { SocialImVibeAdapter, type VibePipelineRecord } from "./vibe-coding-pipeline.js";
 import type { CapabilityAwarenessSnapshot } from "./capability-awareness.js";
 import type { AuthorizedFileMatch, ReadAuthorizedFileResult } from "./authorized-file-reader.js";
 import type { OpsStewardPendingSnapshot } from "./ops-bridge-client.js";
@@ -138,7 +136,7 @@ export interface StewardWorkbenchLike {
     requiresConsciousConfirm?: boolean;
     alternativeProposal?: string;
   } | null;
-  vibeCoding?: { bindings: RepoBindingRecord[]; pipelines: VibePipelineRecord[] };
+  vibeCoding?: { bindings: RepoBindingRecord[]; pipelines: unknown[] };
   capabilities?: CapabilityAwarenessSnapshot;
   opsFleet?: OpsStewardPendingSnapshot;
   groupDigests?: Array<{
@@ -200,8 +198,6 @@ export interface StewardConversationHostPort<TWorkbench extends StewardWorkbench
   executeConciergeCommand?(commandText: string, channel?: ConciergeChannelKind): Promise<CommandExecutionOutcome>;
   bindSelfRepo?(opts?: { repoRoot?: string; targetAppBundlePath?: string }, callerDomain?: CallerAccessDomain): { ok: true; binding: RepoBindingRecord; workbench: TWorkbench };
   upsertRepoBinding?(input: UpsertRepoBindingInput, callerDomain?: CallerAccessDomain): { ok: true; binding: RepoBindingRecord; workbench: TWorkbench };
-  startVibeTask?(input: { text: string; bindingQuery?: string; channel?: VibeIngressChannel; filePaths?: string[]; callerDomain?: CallerAccessDomain }): Promise<{ ok: boolean; message: string; pipeline?: VibePipelineRecord; workbench: TWorkbench }>;
-  decideVibeTask?(input: { pipelineId?: string; rawReplyText?: string; action?: "approve" | "revise" | "cancel" | "verify_now" | "relaunch_now"; feedback?: string; callerDomain?: CallerAccessDomain }): Promise<{ ok: boolean; message: string; pipeline?: VibePipelineRecord; workbench: TWorkbench }>;
   searchAuthorizedFiles?(input: { query?: string; projectQuery?: string; conversationId?: string; callerDomain?: CallerAccessDomain; limit?: number }): AuthorizedFileMatch[];
   readAuthorizedFile?(input: { filePath?: string; fileQuery?: string; projectQuery?: string; conversationId?: string; offsetChars?: number; maxChars?: number; callerDomain?: CallerAccessDomain }): ReadAuthorizedFileResult;
   handleAirTokenShortcut?(text: string, callerDomain?: CallerAccessDomain): Promise<{ handled: boolean; reply?: string }>;
@@ -596,26 +592,12 @@ export class StewardConversationEngine<TWorkbench extends StewardWorkbenchLike =
     return null;
   }
 
-  private toVibeChannel(ch?: DropzoneChannel): VibeIngressChannel {
-    return ch === "weixin" || ch === "feishu" ? ch : "sugent_app";
-  }
-
   private async handleVibeCoding(
-    input: StewardConversationTurnInput,
+    _input: StewardConversationTurnInput,
     text: string,
     wb: TWorkbench,
     domain: CallerAccessDomain,
   ): Promise<StewardConversationResult<TWorkbench> | null> {
-    const pendingVibe = wb.vibeCoding?.pipelines.find(
-      (p) => p.stage === "awaiting_plan_approval" || p.stage === "awaiting_restart_approval",
-    );
-    if (pendingVibe && this.host.decideVibeTask) {
-      const parsed = SocialImVibeAdapter.parseOwnerReply(text);
-      if (parsed.action) {
-        const res = await this.host.decideVibeTask({ pipelineId: pendingVibe.pipelineId, rawReplyText: text, callerDomain: domain });
-        return { ok: true, intent: "vibe_decide", reply: res.message, workbench: res.workbench };
-      }
-    }
     if (/(?:绑定.*(?:sugent|自己|自身).*仓库|绑定自身源码)/i.test(text) && this.host.bindSelfRepo) {
       try {
         const res = this.host.bindSelfRepo({}, domain);
@@ -634,15 +616,6 @@ export class StewardConversationEngine<TWorkbench extends StewardWorkbenchLike =
       } catch (err) {
         return { ok: true, intent: "vibe_bind", reply: err instanceof Error ? err.message : String(err), workbench: wb };
       }
-    }
-    if (/(?:定制开发|帮我开发|改代码|加功能|修\s*bug|派发开发|让\s*antigravity\s*(?:开发|改|写|修))/i.test(text) && this.host.startVibeTask) {
-      const res = await this.host.startVibeTask({
-        text,
-        channel: this.toVibeChannel(input.channel),
-        ...(input.filePaths?.length ? { filePaths: input.filePaths } : {}),
-        callerDomain: domain,
-      });
-      return { ok: true, intent: "vibe_start", reply: res.message, workbench: res.workbench };
     }
     const fileMatch = text.match(/([A-Za-z0-9_.-]+\.(?:md|txt|json|log))/i);
     if (fileMatch?.[1] && /(?:读|看|查|拿|打开|全文|内容)/.test(text) && this.host.readAuthorizedFile) {

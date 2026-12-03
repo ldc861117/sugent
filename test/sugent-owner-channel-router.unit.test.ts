@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { StewardLlmAgent } from "../src/sugent/steward-llm-agent.js";
 import type { StewardWorkbenchLike } from "../src/sugent/steward-conversation.js";
 import { OwnerChannelStewardRouter } from "../src/sugent/owner-channel-steward-router.js";
 
@@ -116,81 +115,44 @@ describe("OwnerChannelStewardRouter & StewardLlmAgent Local Task Delegation", ()
     expect(out.reply).toContain("旗舰推理模型");
   });
 
-  it("executes delegate_local_execution tool in StewardLlmAgent to offload shell/file/GUI tasks", async () => {
-    const delegated: Array<{ title: string; instruction: string; requireDesktopGui?: boolean }> = [];
-    let round = 0;
-    const agent = new StewardLlmAgent({
-      getEndpoint: () => ({ baseUrl: mockGatewayUrl, apiKey: "mock-token", model: "claude-sonnet-4-6" }),
-      fetchImpl: async () => {
-        round += 1;
-        if (round === 1) {
-          return new Response(
-            JSON.stringify({
-              model: "claude-sonnet-4-6",
-              choices: [
-                {
-                  message: {
-                    role: "assistant",
-                    content: null,
-                    tool_calls: [
-                      {
-                        id: "tc-del-1",
-                        type: "function",
-                        function: {
-                          name: "delegate_local_execution",
-                          arguments: JSON.stringify({
-                            title: "导出 ERP 异常报表",
-                            instruction: "打开本地 ERP 导出近 7 天异常单 CSV",
-                            requireDesktopGui: true,
-                          }),
-                        },
-                      },
-                    ],
-                  },
-                },
-              ],
-            }),
-            { status: 200 },
-          );
-        }
-        return new Response(
-          JSON.stringify({
-            model: "claude-sonnet-4-6",
-            choices: [{ message: { role: "assistant", content: "已在后台拉起本地执行任务 #tsk-101。" } }],
-          }),
-          { status: 200 },
-        );
-      },
-      toolsPort: {
-        getWorkbench: stubWb,
-        queryLedger: () => ({ goals: [], commitments: [], guardrails: [], relationships: [], ledgerSummary: "" }),
-        findArchiveResources: () => [],
-        upsertArchiveResource: () => [],
-        mutateCommitment: () => ({ ok: true, commitment: {} as never, workbench: stubWb() }),
-        mutateGoal: () => ({ ok: true, workbench: stubWb() }),
-        mutateTrust: () => ({ ok: true, workbench: stubWb() }),
-        submitDropzone: async () => ({ ok: true, outcome: {} as never, workbench: stubWb() }),
-        scanCadence: () => ({ emitNow: [], foldToMorningDigest: [], workbench: stubWb() }),
-        setQuietHours: () => ({ quietHoursActive: false, workbench: stubWb() }),
-        setProjectTier: () => ({ workbench: stubWb() }),
-        markSessionViewed: () => ({ workbench: stubWb() }),
-        comprehendSession: async () => ({} as never),
-        dispatchAntigravity: async () => ({} as never),
-        delegateLocalTask: async (input: { title: string; instruction: string; requireDesktopGui?: boolean }) => {
-          delegated.push(input);
-          return { ok: true, taskId: "tsk-101", status: "queued" };
+  it("passes routine owner DMs through to unified DSH agent when passThroughToUnifiedAgent is true while intercepting deterministic owner turns", async () => {
+    let forwardedBrief = 0;
+    const router = new OwnerChannelStewardRouter({
+      passThroughToUnifiedAgent: true,
+      steward: {
+        hasLiveLlmEndpoint: () => true,
+        tryHandleDeterministicOwnerTurn: async ({ text }) =>
+          text.trim() === "/done" ? { handled: true, intent: "deterministic", reply: "已收工。" } : { handled: false },
+        prepareOwnerInteractiveTurn: () => {
+          forwardedBrief += 1;
         },
-      } as never,
+        converse: async () => ({
+          ok: true,
+          intent: "steward_briefing",
+          reply: "简报已送达",
+        }),
+        retryLastTurnStronger: async () => ({ ok: true, intent: "retry_stronger", reply: "ok" }),
+      },
     });
 
-    const out = await agent.runTurn({ text: "帮我打开 ERP 导出本周异常单", channel: "weixin" });
-    expect(out.ok).toBe(true);
-    if (out.ok) {
-      expect(out.toolCallsExecuted).toContain("delegate_local_execution");
-      expect(out.reply).toContain("tsk-101");
-    }
-    expect(delegated).toHaveLength(1);
-    expect(delegated[0]?.requireDesktopGui).toBe(true);
+    const det = await router.tryHandleInbound({
+      channel: "weixin",
+      peerId: "owner_wx_1",
+      isGroup: false,
+      isOwnerPeer: true,
+      text: "/done",
+    });
+    expect(det.handled).toBe(true);
+
+    const pass = await router.tryHandleInbound({
+      channel: "weixin",
+      peerId: "owner_wx_1",
+      isGroup: false,
+      isOwnerPeer: true,
+      text: "帮我打开 ERP 导出本周异常单，并看下这张截图",
+    });
+    expect(pass.handled).toBe(false);
+    expect(forwardedBrief).toBe(1);
   });
 
   it("prevents orphaned leading assistant history on cold /retry-stronger and serializes concurrent owner DMs", async () => {

@@ -11,8 +11,8 @@ import {
   loadCrossDomainJudgeCalibrationDataset,
   replayGoldenMemoryTraces,
   runCalibratedMemoryJudges,
-} from "../src/sugent/memory-calibrated-judges.js";
-import { runMemoryCapabilityBenchmark } from "../src/sugent/memory-capability-eval.js";
+} from "../evals/suites/memory-calibrated-judges.js";
+import { runMemoryCapabilityBenchmark } from "../evals/suites/memory-capability-eval.js";
 import { runAtlasSleepConsolidation } from "../src/sugent/memory-gardener.js";
 import { SugentSIMStore } from "../src/sugent/self-improvement-memory.js";
 import { StereoscopicAtlas } from "../src/sugent/stereoscopic-atlas.js";

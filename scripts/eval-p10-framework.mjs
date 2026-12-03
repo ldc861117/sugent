@@ -8,7 +8,7 @@
 import {
   formatP10EvalMarkdownReport,
   runP10FrameworkEvalSuite,
-} from "../dist/src/sugent/p10-framework-eval.js";
+} from "../evals/suites/p10-framework-eval.js";
 
 const emitJson = process.argv.includes("--json");
 

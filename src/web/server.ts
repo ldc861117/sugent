@@ -1284,13 +1284,13 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         return send(res, 200, app.stewardService.upsertRepoBinding(b, domain));
       }
       if (sub === "vibe/start" && m === "POST") {
-        return send(res, 200, await app.stewardService.startVibeTask(await readJson(req)));
+        return send(res, 410, { ok: false, errorCode: "ARCHIVED_USE_ANTIGRAVITY_DIRECTOR" });
       }
       if (sub === "vibe/decide" && m === "POST") {
-        return send(res, 200, await app.stewardService.decideVibeTask(await readJson(req)));
+        return send(res, 410, { ok: false, errorCode: "ARCHIVED_USE_ANTIGRAVITY_DIRECTOR" });
       }
       if (sub === "vibe/advance" && m === "POST") {
-        return send(res, 200, await app.stewardService.advanceVibePipeline(await readJson(req)));
+        return send(res, 410, { ok: false, errorCode: "ARCHIVED_USE_ANTIGRAVITY_DIRECTOR" });
       }
       if (sub === "capabilities" && m === "GET") {
         return send(res, 200, app.stewardService.getCapabilitySnapshot());
@@ -1384,18 +1384,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         return send(res, 200, await app.stewardService.factoryResetHotSlot());
       }
       if (sub === "vibe/artifact" && m === "GET") {
-        const pid = String(url.searchParams.get("pipelineId") ?? "");
-        const file = String(url.searchParams.get("file") ?? "");
-        const safeFile = app.stewardService.resolveVibeArtifact(pid, file);
-        if (!safeFile) throw new HttpError(404, "artifact not found");
-        const buf = fs.readFileSync(safeFile);
-        const mime = MIME[path.extname(safeFile).toLowerCase()] ?? "application/octet-stream";
-        if (url.searchParams.get("format") === "json") {
-          return send(res, 200, { fileName: path.basename(safeFile), mime, dataBase64: buf.toString("base64") });
-        }
-        res.writeHead(200, { "content-type": mime, "cache-control": "no-store" });
-        res.end(buf);
-        return;
+        throw new HttpError(410, "archived: use antigravity director");
       }
       if (sub === "avatars" && m === "GET") {
         return send(res, 200, app.stewardService.avatarStudio.listState());

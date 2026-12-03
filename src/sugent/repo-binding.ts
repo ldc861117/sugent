@@ -3,7 +3,6 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { canonicalizeProjectKey } from "./antigravity-bridge.js";
-import type { AntigravityDispatcher, DispatchOutcome } from "./antigravity-dispatcher.js";
 import { assertSafeDeliveryCommandVector } from "./delivery.js";
 import { discoverLocalSourceRepo } from "./self-evolution.js";
 import {
@@ -330,65 +329,4 @@ export function ensureVibeWorkerSkill(workspaceRoot: string): string {
   fs.writeFileSync(skillFile, content, "utf8");
   ensureGitExcludeEntry(workspaceRoot, ".agents/skills/sugent-vibe-worker/");
   return skillFile;
-}
-
-export interface CodingDispatchRequest {
-  workspacePath: string;
-  prompt: string;
-  title: string;
-  conversationId?: string;
-  model?: string;
-  hopCount?: number;
-}
-
-export interface CodingHarnessPort {
-  readonly backend: CodingBackendKind;
-  dispatchPhasePrompt(input: CodingDispatchRequest): Promise<DispatchOutcome>;
-}
-
-export class AntigravityCodingHarness implements CodingHarnessPort {
-  readonly backend: CodingBackendKind = "antigravity";
-
-  constructor(private readonly dispatcher: AntigravityDispatcher) {}
-
-  async dispatchPhasePrompt(input: CodingDispatchRequest): Promise<DispatchOutcome> {
-    if (input.conversationId?.trim()) {
-      const resumed = await this.dispatcher.resumeSession({
-        conversationId: input.conversationId.trim(),
-        content: input.prompt,
-        title: input.title,
-        hopCount: input.hopCount,
-      });
-      if (resumed.ok || resumed.errorCode === "HOP_CIRCUIT_BROKEN") {
-        return resumed;
-      }
-    }
-    return this.dispatcher.startNewSession({
-      prompt: input.prompt,
-      workspacePath: input.workspacePath,
-      title: input.title,
-      ...(input.model ? { model: input.model } : {}),
-      hopCount: input.hopCount,
-    });
-  }
-}
-
-export class CodingHarnessRegistry {
-  private readonly adapters = new Map<CodingBackendKind, CodingHarnessPort>();
-
-  constructor(initial: CodingHarnessPort[] = []) {
-    for (const adapter of initial) this.register(adapter);
-  }
-
-  register(adapter: CodingHarnessPort): void {
-    this.adapters.set(adapter.backend, adapter);
-  }
-
-  get(backend: CodingBackendKind): CodingHarnessPort | undefined {
-    return this.adapters.get(backend);
-  }
-
-  listBackends(): CodingBackendKind[] {
-    return Array.from(this.adapters.keys());
-  }
 }

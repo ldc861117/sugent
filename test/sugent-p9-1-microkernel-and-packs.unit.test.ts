@@ -7,7 +7,6 @@ import {
   DomainPackValidationError,
   EpistemicDigestionLoop,
   PolicyTighteningError,
-  STEWARD_LLM_TOOLS,
   StereoscopicAtlas,
   SugentKnowledgeGraph,
   SugentStewardHostService,
@@ -879,12 +878,10 @@ describe("Wave P9.1 — Unified Microkernel, 10->4 Atlas Convergence & Declarati
       expect(twoCharCjkRecall.totalMatched).toBe(2);
       expect(twoCharCjkRecall.items.map((i) => i.snippet).join("\n")).toContain("1.6kg");
 
-      // D. StewardLlmAgent recall_chat_history tool schema includes "gemini_app" in channel enum
-      const recallTool = STEWARD_LLM_TOOLS.find((t) => t.function.name === "recall_chat_history");
-      const channelEnum = (
-        recallTool?.function.parameters.properties as { channel?: { enum?: string[] } } | undefined
-      )?.channel?.enum;
-      expect(channelEnum).toContain("gemini_app");
+      // D. DSH steward_fleet plugin recall_chat_history enum includes "gemini_app"
+      const fleetPluginSrc = fs.readFileSync(path.resolve(process.cwd(), "dsh-runtime/plugins/amb-steward-fleet.mjs"), "utf8");
+      expect(fleetPluginSrc).toContain("'gemini_app'");
+      expect(fleetPluginSrc).toContain("'wechat_envoy'");
 
       // E. Recording new turns writes strictly to atlas.db without recreating steward-web-turns.jsonl
       host.chatRecall.recordDirectStewardTurn({

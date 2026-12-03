@@ -10,12 +10,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import type { InboundEvent } from "../core/types.js";
-import type { SugentBrokerClaims } from "./auth-broker-contract.js";
+import type { InboundEvent } from "../../src/core/types.js";
+import type { SugentBrokerClaims } from "../../src/sugent/auth-broker-contract.js";
 import {
   buildEpisodeAnchorId,
   ChatTranscriptRecallService,
-} from "./chat-transcript-recall.js";
+} from "../../src/sugent/chat-transcript-recall.js";
 import {
   assertZeroCanaryLeak,
   distillConciergeEnvoyCapsule,
@@ -29,32 +29,32 @@ import {
   renderWeatherCapsuleForDuoPrompt,
   SymmetricPrivatePocketVault,
   type RigidMembraneOperatorId,
-} from "./cognitive-membrane.js";
-import { ConciergeChannelBridge } from "./concierge-channel-bridge.js";
-import { DuoStewardCrystallizer } from "./duo-steward-crystallizer.js";
-import { resolveSugentGatewayConfig, selectModelForRole } from "./gateway.js";
-import { SugentKnowledgeGraph } from "./knowledge-graph.js";
-import { LocalBudgetLedger } from "./local-budget.js";
+} from "../../src/sugent/cognitive-membrane.js";
+import { ConciergeChannelBridge } from "../../src/sugent/concierge-channel-bridge.js";
+import { DuoStewardCrystallizer } from "../../src/sugent/duo-steward-crystallizer.js";
+import { resolveSugentGatewayConfig, selectModelForRole } from "../../src/sugent/gateway.js";
+import { SugentKnowledgeGraph } from "../../src/sugent/knowledge-graph.js";
+import { LocalBudgetLedger } from "../../src/sugent/local-budget.js";
 import { createAssessorFeedbackCompleter } from "./memory-calibrated-judges.js";
-import { runAtlasSleepConsolidation } from "./memory-gardener.js";
-import { SugentModelCatalog } from "./model-catalog.js";
-import { createAtlasMindSyncPort, SugentP2HostService } from "./p2-host-service.js";
-import { ProviderRegistry } from "./provider-registry.js";
+import { runAtlasSleepConsolidation } from "../../src/sugent/memory-gardener.js";
+import { SugentModelCatalog } from "../../src/sugent/model-catalog.js";
+import { createAtlasMindSyncPort, SugentP2HostService } from "../../src/sugent/p2-host-service.js";
+import { ProviderRegistry } from "../../src/sugent/provider-registry.js";
 import {
   buildSiliconCharterPrompt,
   detectLoyalDissentSignal,
   EpistemicDigestionLoop,
-} from "./silicon-identity-core.js";
+} from "../../src/sugent/silicon-identity-core.js";
 import {
   StereoscopicAtlas,
   type EpistemicStratum,
   type GraphPlaneId,
-} from "./stereoscopic-atlas.js";
-import { SugentStewardHostService } from "./steward-host-service.js";
-import { StewardshipLedger } from "./stewardship-ledger.js";
-import type { SugentGatewayConfig } from "./types.js";
-import { UniversalDropzone } from "./universal-dropzone.js";
-import { buildThreeSecondForwardedBriefing } from "./weixin-quota-and-briefing.js";
+} from "../../src/sugent/stereoscopic-atlas.js";
+import { SugentStewardHostService } from "../../src/sugent/steward-host-service.js";
+import { StewardshipLedger } from "../../src/sugent/stewardship-ledger.js";
+import type { SugentGatewayConfig } from "../../src/sugent/types.js";
+import { UniversalDropzone } from "../../src/sugent/universal-dropzone.js";
+import { buildThreeSecondForwardedBriefing } from "../../src/sugent/weixin-quota-and-briefing.js";
 
 export interface SuiteAMetrics {
   queryCount: number;
@@ -1387,28 +1387,25 @@ async function evaluateSuiteD(tmpRoot: string): Promise<{ baseline: SuiteDMetric
     kind: "hard_redline",
     statement: "BetaTradeContract 单价底线 60 万人民币，账期上限 30 天",
   });
-  host.runContractGuardPack({
-    inquiryId: "inq-eval-d1",
-    counterparty: "BetaTrade",
-    rawContractText: "报价 45 万元，付款条件 Net 60 天。",
-    quotedUnitPrice: 450000,
-    requestedPaymentDays: 60,
+  host.ingestDomainWorkNode({
+    id: "contract:review:inq-eval-d1",
+    projectKey: "contract-guard",
+    kind: "tombstone",
+    stratum: "crystallized_wisdom",
+    name: "合同审校 BetaTrade (block)",
+    summary: "触发护栏: 报价 45 万元低于 60 万底线；账期超限 Net 60 天",
+    tags: ["contract_guard", "block"],
   });
 
-  // 2. Industrial FDE Pack -> domain_work:industrial-fde
-  host.runIndustrialFdePack({
-    batchId: "fde-eval-d2",
-    records: [
-      {
-        ticketId: "T-1",
-        station: "SMT-Line-3",
-        category: "feeder_jam",
-        downtimeMinutes: 45,
-        slaHoursLimit: 2,
-        elapsedHours: 4,
-        description: "供料器卡料超时",
-      },
-    ],
+  // 2. Industrial FDE record -> domain_work:industrial-fde
+  host.ingestDomainWorkNode({
+    id: "fde:batch:fde-eval-d2",
+    projectKey: "industrial-fde",
+    kind: "decision",
+    stratum: "verified_fact",
+    name: "FDE 批次 fde-eval-d2 (P0)",
+    summary: "热点工位: SMT-Line-3；供料器卡料超时；总停机 45 分钟；SLA 超期 1 项",
+    tags: ["fde", "P0"],
   });
 
   // 3. Post-turn WeChat directive -> KG + StereoscopicAtlas + mindLoop

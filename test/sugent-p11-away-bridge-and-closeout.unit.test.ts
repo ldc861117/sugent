@@ -7,7 +7,6 @@ import { loadConfig } from "../src/config.js";
 import {
   LocalBudgetLedger,
   STEWARD_CAPABILITY_DESCRIPTORS,
-  STEWARD_LLM_TOOLS,
   SugentKnowledgeGraph,
   SugentStewardHostService,
   confirmRepoStatusMarkdownFile,
@@ -31,7 +30,8 @@ describe("Wave P11: Away Walkie-Talkie Bridge, Needs you Closeout Sign-off & Ste
   };
 
   it("1. removes manage_vibe_coding overlap and emits concise [Sugent 甲方背景与边界简报]", () => {
-    expect(STEWARD_LLM_TOOLS.some((t) => t.function.name === "manage_vibe_coding")).toBe(false);
+    expect(fs.existsSync(path.resolve(process.cwd(), "src/sugent/steward-llm-agent.ts"))).toBe(false);
+    expect(fs.readFileSync(path.resolve(process.cwd(), "dsh-runtime/plugins/amb-steward-fleet.mjs"), "utf8").includes("manage_vibe_coding")).toBe(false);
     expect(STEWARD_CAPABILITY_DESCRIPTORS.some((d) => d.toolName === "manage_vibe_coding")).toBe(false);
     const brief = planAntigravityDelegation({
       title: "修复登录回调超时",

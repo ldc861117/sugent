@@ -11,7 +11,6 @@ import {
   LocalBudgetLedger,
   SecurityEnvelopeError,
   StereoscopicAtlas,
-  StewardLlmAgent,
   StewardshipLedger,
   SugentKnowledgeGraph,
   SugentStewardHostService,
@@ -392,7 +391,7 @@ describe("Wave P9.0a: 4 P0 Security Fixes", () => {
     expect(undoRes.status).toBe("canceled_in_cooling_window");
     expect(peerSends).toHaveLength(0);
 
-    // Verify StewardLlmAgent double-confirm survives process restart AND L0_record_only blocks outbound
+    // Verify DSH concierge_messages double-confirm survives process restart AND L0_record_only blocks outbound
     disp2.registerEarpieceCard({
       cardId: "card_amt_2",
       channel: "weixin",
@@ -405,59 +404,14 @@ describe("Wave P9.0a: 4 P0 Security Fixes", () => {
       draftB: { body: "备选回复", confirmHash: "bbbb2222" },
     });
 
-    let ownerTrustTier: "L2_suspend_approval" | "L0_record_only" = "L2_suspend_approval";
-    const makeMockToolsPort = () => ({
-      getWorkbench: () =>
-        ({
-          ledger: {
-            goals: [],
-            commitments: [],
-            guardrails: [],
-            resources: [],
-            relationships: [
-              {
-                id: "owner-trust",
-                partition: "personal_life",
-                subjectType: "owner_trust",
-                name: "主理人",
-                trustTier: ownerTrustTier,
-                verifiedObservations: 0,
-                preferences: [],
-                taboos: [],
-                updatedAt: "2026-11-29T10:00:00Z",
-              },
-            ],
-          },
-          cadence: {
-            state: {
-              dateKey: "2026-11-29",
-              nonUrgentSentCount: 0,
-              dailySoftQuota: 0,
-              quietHoursActive: false,
-              sentDedupeKeys: [],
-              morningDigestQueue: [],
-            },
-          },
-          antigravity: { projects: [], sessions: [], totalSessions: 0, totalSubagentsFolded: 0 },
-          concierge: {
-            coolingWindowMs: 10_000,
-            ...disp2.getWorkbenchSnapshot(),
-          },
-        }) as never,
-      queryLedger: () => ({ goals: [], commitments: [], guardrails: [], relationships: [], resources: [] }),
-      findArchiveResources: () => [],
-      upsertArchiveResource: () => [],
-      mutateCommitment: () => ({ ok: true }) as never,
-      mutateGoal: () => ({ ok: true }) as never,
-      mutateTrust: () => ({ ok: true }) as never,
-      submitDropzone: async () => ({ route: "archive" }) as never,
-      scanCadence: () => ({ emitNow: [], workbench: {} }) as never,
-      setQuietHours: () => ({ quietHoursActive: false }) as never,
-      setProjectTier: () => ({ workbench: {} as never }),
-      markSessionViewed: () => ({ workbench: {} as never }),
-      comprehendSession: async () => ({ allowed: false }) as never,
-      dispatchAntigravity: async () => ({ ok: true }) as never,
-      executeConciergeCommand: (cmdText: string) => {
+    const hostDir = path.join(dir, "host-concierge");
+    const bridgeAdapter = {
+      getStatus: () => ({ ownerDisplayName: "主理人", mode: "concierge" }),
+      attachAtlas: () => {},
+      collectOwnerPrivateCanaryTokens: () => [],
+      ingestWeChatEnvoyEvent: async () => ({ routeTaken: "owner_chat_passthrough" as const }),
+      getWorkbench: () => ({ coolingWindowMs: 10_000, ...disp2.getWorkbenchSnapshot() }),
+      executeOwnerCommand: (cmdText: string) => {
         const parts = cmdText.trim().split(/\s+/);
         if (parts[0] === "/edit") {
           return disp2.handleOwnerCommand({
@@ -475,104 +429,75 @@ describe("Wave P9.0a: 4 P0 Security Fixes", () => {
         }
         throw new Error(`Unexpected cmd: ${cmdText}`);
       },
-    });
-
-    let stepIdx = 0;
-    const mockFetch1: typeof fetch = async () => {
-      stepIdx++;
-      if (stepIdx === 1) {
-        return new Response(
-          JSON.stringify({
-            choices: [
-              {
-                message: {
-                  role: "assistant",
-                  tool_calls: [
-                    {
-                      id: "tc_1",
-                      type: "function",
-                      function: {
-                        name: "manage_messages",
-                        arguments: JSON.stringify({
-                          action: "edit_and_send",
-                          peerQuery: "客户乙",
-                          customBody: "我们最终含税报价 28 万元整",
-                        }),
-                      },
-                    },
-                  ],
-                },
-              },
-            ],
-          }),
-          { status: 200 },
-        );
-      }
-      return new Response(
-        JSON.stringify({ choices: [{ message: { role: "assistant", content: "请二次确认报价" } }] }),
-        { status: 200 },
-      );
     };
 
-    const agent1 = new StewardLlmAgent({
-      getEndpoint: () => ({ baseUrl: "http://127.0.0.1:9999/v1", apiKey: "k", model: "m" }),
-      fetchImpl: mockFetch1,
-      toolsPort: makeMockToolsPort(),
-      gateStore: atlas2,
+    const svc1 = new SugentStewardHostService({
+      dataDir: hostDir,
+      homeDir: hostDir,
+      knowledgeGraph: new SugentKnowledgeGraph(path.join(dir, "kg-host-1")),
+      localBudgets: new LocalBudgetLedger(hostDir),
+      conciergeBridge: bridgeAdapter as never,
     });
-    await agent1.runTurn({ text: "给客户乙回复 28 万", callerDomain: "owner_private", channel: "weixin" });
-    expect(atlas2.getPendingGate("steward:double_confirm:owner")).toBeDefined();
-
-    // Restart StewardLlmAgent (fresh instance2) and verify L0_record_only blocks confirm, then L2 allows confirm!
-    let step2 = 0;
-    const mockFetch2: typeof fetch = async () => {
-      step2++;
-      if (step2 % 2 === 1) {
-        return new Response(
-          JSON.stringify({
-            choices: [
-              {
-                message: {
-                  role: "assistant",
-                  tool_calls: [
-                    {
-                      id: `tc_confirm_${step2}`,
-                      type: "function",
-                      function: {
-                        name: "manage_messages",
-                        arguments: JSON.stringify({ action: "confirm_pending" }),
-                      },
-                    },
-                  ],
-                },
-              },
-            ],
-          }),
-          { status: 200 },
-        );
-      }
-      return new Response(
-        JSON.stringify({ choices: [{ message: { role: "assistant", content: "已处理" } }] }),
-        { status: 200 },
-      );
-    };
-
-    const agent2 = new StewardLlmAgent({
-      getEndpoint: () => ({ baseUrl: "http://127.0.0.1:9999/v1", apiKey: "k", model: "m" }),
-      fetchImpl: mockFetch2,
-      toolsPort: makeMockToolsPort(),
-      gateStore: atlas2,
+    svc1.ledger.upsertRelationship({
+      id: "owner-trust",
+      partition: "personal_life",
+      subjectType: "owner_trust",
+      name: "主理人",
+      trustTier: "L2_suspend_approval",
     });
+    const draftRes = await svc1.executeDshStewardFleetOp({
+      op: "concierge_messages",
+      args: {
+        subAction: "send_custom",
+        peerQuery: "客户乙",
+        customText: "我们最终含税报价 28 万元整",
+      },
+    });
+    expect(draftRes.requiresDoubleConfirm).toBe(true);
+    expect(svc1.atlas.getPendingGate("steward:double_confirm:owner")).toBeDefined();
+    svc1.dispose();
 
-    ownerTrustTier = "L0_record_only";
-    await agent2.runTurn({ text: "确认发送", callerDomain: "owner_private", channel: "weixin" });
+    // Restart SugentStewardHostService (fresh svc2) and verify L0_record_only blocks confirm, then L2 allows confirm!
+    const svc2 = new SugentStewardHostService({
+      dataDir: hostDir,
+      homeDir: hostDir,
+      knowledgeGraph: new SugentKnowledgeGraph(path.join(dir, "kg-host-2")),
+      localBudgets: new LocalBudgetLedger(hostDir),
+      conciergeBridge: bridgeAdapter as never,
+    });
+    expect(svc2.atlas.getPendingGate("steward:double_confirm:owner")).toBeDefined();
+
+    svc2.ledger.upsertRelationship({
+      id: "owner-trust",
+      partition: "personal_life",
+      subjectType: "owner_trust",
+      name: "主理人",
+      trustTier: "L0_record_only",
+    });
+    const blockedConfirm = await svc2.executeDshStewardFleetOp({
+      op: "concierge_messages",
+      args: { subAction: "confirm_pending" },
+    });
+    expect(blockedConfirm.ok).toBe(false);
+    expect(blockedConfirm.errorCode).toBe("TRUST_TIER_RECORD_ONLY_LOCKED");
     // Still preserved because L0 blocked sending!
-    expect(atlas2.getPendingGate("steward:double_confirm:owner")).toBeDefined();
+    expect(svc2.atlas.getPendingGate("steward:double_confirm:owner")).toBeDefined();
 
-    ownerTrustTier = "L2_suspend_approval";
-    await agent2.runTurn({ text: "确认发送", callerDomain: "owner_private", channel: "weixin" });
-    expect(atlas2.getPendingGate("steward:double_confirm:owner")).toBeUndefined();
+    svc2.ledger.upsertRelationship({
+      id: "owner-trust",
+      partition: "personal_life",
+      subjectType: "owner_trust",
+      name: "主理人",
+      trustTier: "L2_suspend_approval",
+    });
+    const sentConfirm = await svc2.executeDshStewardFleetOp({
+      op: "concierge_messages",
+      args: { subAction: "confirm_pending" },
+    });
+    expect(sentConfirm.ok).toBe(true);
+    expect(svc2.atlas.getPendingGate("steward:double_confirm:owner")).toBeUndefined();
     expect(disp2.getWorkbenchSnapshot().pendingDispatches).toHaveLength(1);
+    svc2.dispose();
 
     // Also verify ConciergeChannelBridge blocks explicit_digital_assistant auto-SOP when owner_trust is L1
     const kg = new SugentKnowledgeGraph(path.join(dir, "kg"));
@@ -775,13 +700,16 @@ describe("Wave P9.0b: Cloud Direct Dispatch, WeChat 1/2/3 Remote Resume & PTY Qu
         ],
       });
 
-      // A1: Owner dispatches via StewardLlmAgent on WeChat while Mac is offline
-      const dispatchTurn = await svc.converse({
-        text: "我在外面合盖了，帮我在云端排查修复 sugent 缓存泄漏",
-        channel: "weixin",
-        callerDomain: "owner_private",
+      // A1: Owner dispatches via DSH steward_fleet on WeChat while Mac is offline
+      const dispatchRes = await svc.executeDshStewardFleetOp({
+        op: "dispatch_coding",
+        args: {
+          projectQuery: "sugent",
+          title: "云端修复缓存泄漏",
+          prompt: "我在外面合盖了，帮我在云端排查修复 sugent 缓存泄漏",
+        },
       });
-      expect(dispatchTurn.ok).toBe(true);
+      expect(dispatchRes.ok).toBe(true);
       expect(agyCalls).toHaveLength(1);
       expect(agyCalls[0]?.remoteAgent).toBe(true);
 

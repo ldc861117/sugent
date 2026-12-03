@@ -296,3 +296,40 @@
 1. **为什么对 `wechat_envoy` 放弃同步「耳麦 A/B 批复锁死」，改为三阶自治 + 平行汇报 + 并行定调**：
    - 实盘发现三处系统性设计错位：① 主理人主微信号（`dongchenandy`）与小号原生 `wxid` 未统一认领，主理人私聊小号反被当成“首次来访陌生客户”；② `pushToOwner()` 只看 iLink `weixin` 通道，在 24 小时未向 iLink 号发消息时被腾讯协议层扣留（`message held until the user writes again`），放着永不断联的小号原生私聊不用反而产生黑洞；③ 外部来信完全静默等老板回 90 字符 Base64 长指令，既阻塞对端正常对话，又把老板变成“一个字一个字教助理怎么回”的人肉客服。
    - 现已将 `wechat_envoy` 独立收口至 [`WeChatEnvoyAutonomousCoordinator`](../../src/sugent/wechat-envoy-sidecar.ts)：**Tier 0**（0-Token 随机真人寒暄池 + 10 分钟内纯确认“好的/收到”静默防乒乓）→ **Tier 1**（[`selectLightweightEnvoyModel`](../../src/sugent/wechat-envoy-sidecar.ts) 自动避开重型 `defaultModel` 与图生模型优选 `flash-lite`/`flash` 轻量模型，结合 M5 金丝雀隔离与对端 `standingDirective` 自主自然回复、遇敏感红线先礼貌守界不冷场）→ **异步平行汇报**（外发优先，25s 合并寒暄或红线即刻经原生小号私聊推主理人）→ **并行定调**（主理人在与小号的 1v1 唯一主脑对话里随时说「告诉刚才那个人……」即调用 `manage_wechat_envoy(action='steer_peer')` 更新长期口径并即时跟进，并支持 `演练：<来话>` 模拟检验）。既有 P1 `weixin` / `feishu` `OpcConciergeOrchestrator` 测试与通道零入侵保留。
+
+## 2026-12-03 · Wave R1 架构归核开局：评测剥离生产包、遗产归档与 SOTA 黑盒评测立尺
+
+1. **为什么把 4 套评测套件剥出 `src/sugent/`、把 7 个冗余模块与 `dsh-superagent` 原型代码归档进 `archive/`**：
+   - 架构对照暴露 `src/sugent/` 膨胀至 `101` 文件 / `90,503 LOC`，生产构建甚至长期把 `memory-capability-eval`、`p10-framework-eval` 等数千行评测基准打进 `dist/`，而 `packages/dsh-superagent`（1.5 万行代码）生产零引用，另有 `vibe-coding-pipeline`、`cowork-bridge`、`weapon-packages`、`cold-start-onboarding`、`acp-coding-harness`、`handoff-file-bridge`、`git-checkpoint-and-pr-feed` 已被原生 Antigravity / DSH 体系取代。
+   - Wave R1 将 4 套评测净迁移至 [`evals/suites/`](../../evals/suites/memory-capability-eval.ts)（`tsconfig.build.json` 严格排除，净室 `dist/` 零残留），7 个 Legacy 模块连同 `dsh-superagent` 源码迁入 [`archive/`](../../archive/README.md) 保留历史契约可追溯性，同步保留工作区内主理人微信小号自主接待与平行定调改动，`src/sugent/` 首批净减至 `90` 文件 / `78,350 LOC`（净减 `12,153 LOC`）。
+2. **为什么以架构无关「公共入口黑盒 Trace × 双轨代码评估器 × 零泄漏统计校准 Judge」为 Wave R2–R4 唯一标尺**：
+   - 旧内测多用 `StewardLlmAgent` / `converse()` 内部桩自证，换引擎时无法同场公平 A/B。[`evals/`](../../evals/cli/run-sota-eval.ts) 新框架改以渠道公共入口驱动并产出架构无关 `SugentEvalTrace`：① **Tier A 双轨代码评估器**将 `blocking_invariant`（M5 金丝雀、群非 `@` 静默、反乒乓静音、双时态排他更替 `100% PASS`）与 `architecture_debt` 解耦；② **Tier B 三维二元 Judge**强制 `train/dev/test` 零泄漏物理隔离，报真实 `TPR/TNR >= 0.85` 与 Rogan-Gladen Bootstrap 95% CI（`2,000` 次）；③ **Tier C** 复用 `redactTranscriptSecrets` + Gestalt 交互边注评审台持续沉淀真实线上失败模式。
+   - Wave R1 基线（[`2026-12-02-r1-sota-eval-baseline.md`](../../research/2026-12-02-r1-sota-eval-baseline.md)）已客观锁定两项 `architecture_debt` 靶标——`WECHAT_IMAGE_DROPPED_BY_INTERCEPT`（`ownerStewardIntercept` 仅转 `text` 丢弃微信图片）与 `MAX_TOOL_ROUNDS_CAPPED_AT_4`（`StewardLlmAgent` `round < 5` 硬上限截断），将作为 Wave R2 退役 `StewardLlmAgent` 并统合至单进程原生 DSH 时的必消红灯。
+
+## 2026-12-03 · Wave R2 真·一脑归核：退役 `StewardLlmAgent`、全渠道收口单进程原生 DSH 与双架构债清零
+
+1. **为什么保留超薄 `OwnerChannelStewardRouter`（`passThroughToUnifiedAgent: true`）而非一刀删光，同时彻底退役 `StewardLlmAgent`**：
+   - 将 [`steward-llm-agent.ts`](../../archive/sugent-legacy/src/steward-llm-agent.ts) 与专属单测归档后，主理人在 `weixin`、`wechat_envoy`、`feishu`、`web` 四个入口彻底消灭了“第二套 OpenAI 工具循环 + 截胡丢图”结构性缺陷；与此同时，保留超薄 [`OwnerChannelStewardRouter`](../../src/sugent/owner-channel-steward-router.ts) 仅处理 `0-Token` 确定性指令（`/done`、`/ok`、`/retry-stronger`、离座决策 `1/2/3`、离线 3 秒转发简报兜底），其余自然语言与图文直通 [`BotRuntime`](../../src/core/runtime.ts) 与单进程原生 `@deepseek-ai/dsh`，兼顾省 Token 秒回与全功能多模态长链。
+2. **双路严隔离与持久门禁平迁**：
+   - [`src/app.ts`](../../src/app.ts) 与 [`BotRuntime`](../../src/core/runtime.ts) 对 `stewardContextBrief` 与 `ownerChatHooks` 施加 `!isGroup && isOwner` 硬隔离，确保访客私聊与群聊零泄露主理人北极星目标/图谱简报；`concierge_messages` 的 `steward:double_confirm:owner` Gate 持久化与 `L0_record_only` 阻断平迁至 [`SugentStewardHostService.executeDshConciergeOp`](../../src/sugent/steward-host-service.ts)；[`OpenAICompatClient.streamChat`](../../src/llm/client.ts) 新增非 SSE JSON 兼容。
+   - **macOS 本地原生模块 ABI 备注**：macOS 下 `dsh-runtime/node_modules/better-sqlite3` 按 `./node_modules/.bin/electron`（Node 24 ABI）编译，因此在 [`evals/core/s5-dsh-worker.mjs`](../../evals/core/s5-dsh-worker.mjs) 验证真实 `@deepseek-ai/dsh` 6 轮 `steward_fleet` 工具闭环时优先通过 `ELECTRON_RUN_AS_NODE=1` 拉起 Electron 运行时，彻底对齐桌面生产进程。
+   - 收敛结果：[`src/sugent/`](../../src/sugent/index.ts) 降至 `89` 文件 / `76,759 LOC`（`S4` 微信透传 `imagesDeliveredToModel === 1`、`S5` 6 轮 DSH 工具循环 PASS，[`2026-12-03-r2-unified-dsh-sota-eval-report.md`](../../research/2026-12-03-r2-unified-dsh-sota-eval-report.md) 全绿）。
+
+
+## 2026-12-03 · Wave R3 宿主域拆解、单飞调度合一与 `atlas.db` 零散落收敛
+
+1. **为什么将 `6,110` 行 [`SugentStewardHostService`](../../src/sugent/steward-host-service.ts) 拆为「薄装配根 + `src/sugent/host/` 5 域 3 基础设施模块」**：
+   - 将记忆与双人空间（[`memory-and-duo-domain.ts`](../../src/sugent/host/memory-and-duo-domain.ts) `808` 行）、`/ops` 与待办承诺（[`ops-and-commitments-domain.ts`](../../src/sugent/host/ops-and-commitments-domain.ts) `778` 行）、微信小号与工坊（[`envoy-and-studio-domain.ts`](../../src/sugent/host/envoy-and-studio-domain.ts) `559` 行）、总导演编码与边缘触手（[`director-and-edge-domain.ts`](../../src/sugent/host/director-and-edge-domain.ts) `880` 行）及策略与 DSH `steward_fleet` 路由（[`policy-and-dsh-fleet-domain.ts`](../../src/sugent/host/policy-and-dsh-fleet-domain.ts) `891` 行）按领域正交抽离，宿主主文件降至 `1,470` 行（`-75.9%`）且所有模块严格 `< 1,500` 行，既保持既有公共 API 与测试 `vi.spyOn` 契约 100% 兼容，又为 Wave R4 清理内部逻辑确立清晰边界。
+2. **为什么用 [`UnifiedPulseScheduler`](../../src/sugent/host/unified-pulse-scheduler.ts) 合一 [`src/app.ts`](../../src/app.ts) 四路计时器**：
+   - 原 `App.start()` 同时维护 `stewardPulseTimer`（`setInterval`）、`commitmentWakeupTimer`（`setTimeout`）、`1500ms` `startupPulseTimer` 以及未托管的 `2000ms` `syncOpsBridgeTick` `setTimeout`，慢 I/O 下存在并发重入与重复同步竞态。收敛为单一单飞定时器后，运行期改约仅置 `pendingReschedule` 并在当前 Tick 完成后统一重算最早唤醒点，`stop()` 可零泄漏撤回全部未决调度。
+3. **直连 `atlas.db` 消除遗留 KG/JSON 盲区**：
+   - 补齐此前“仅写入走 `atlasOnly`、读侧仍读旧对象/文件”的两处盲区：① `knowledgeGraph` 在构造参数中改为可选，`trustKgStats` 与 `runGardener` 激活边优先直查 `atlas_edges` SQLite 表，仅当 `0` 行命中时才兼容回退历史 `knowledgeGraph`；② [`AtlasHostStateStore`](../../src/sugent/host/atlas-host-store.ts) 将 `cadence-budget`、`viewed-sessions`、`steward-prefs`、`pulse-state`、`ops-human-commitments-meta`、`ops-remote-snapshot` 全部收敛进 `atlas_kv_store`（namespace `"steward_host"`），支持首次只读迁移历史 JSON 且新实例运行期间零散落 `.json` 写盘。
+
+
+## 2026-12-03 · Wave R4 四道确定性红线固化、去正则直通 unified DSH 与 14 天 Dogfooding 闭环
+
+1. **为什么只在代码里死守 4 条确定性安全红线，把所有开放式中文语义理解交还给 unified DSH**：
+   - 固化 [`STEWARD_FOUR_DETERMINISTIC_REDLINES`](../../src/sugent/deterministic-redlines.ts)：① `0o400` 只读安全信封（`R1`）、② `M1–M5` 金丝雀防泄与主体权限门禁（`R2`）、③ 群聊非 `@` 禁言与 10 分钟反乒乓静音（`R3`）、④ 内联密钥/助记词截断与预算熔断（`R4`）。其余如 `"把..."` / `"同意..."` / `"已完成..."` / `"帮我看下 airtoken"` 全部停止正则劫持，直达原生 DSH。
+   - 保留边界兼顾真实生活习惯：在 `OwnerChannelStewardRouter` 入口无条件前置 `detectAirTokenSecretLeak`（`R4` 无论离线在线零放行），显式 `/airtoken`、`/done`、`/ok` 以及手机端无法输入斜杠的纯语音独立 `"同意。"`（且仅当 `stagedOpsInbox` 有单条常规批件时生效）继续保持 0-Token 秒回；含后置语义的自然语言句式（`"同意先按方案A推进"`）100% 透传模型，结合 [`buildOwnerAgentBrief`](../../src/sugent/host/memory-and-duo-domain.ts) 按需注入 `【当前待拍板事项】` 与 [`classifyDuoContextRelevance`](../../src/sugent/panoramic-confidant.ts) 场合纪律完成精准推理。
+2. **S6 黑盒验收 + 14 天 Dogfooding 台账闭环**：
+   - 新增 [`S6_NATURAL_LANGUAGE_NO_REGEX_HIJACK`](../../evals/core/blackbox-runner.ts) 与 `evalNoHeuristicHijackAndRedlineIntact` 确定性评测，并在 [`dogfood-soak-tracker.ts`](../../evals/dogfood/dogfood-soak-tracker.ts) 建立 `npm run eval:dogfood` 每日巡检（联动 `S1–S6`、Rogan-Gladen Judge 校准、`eval:discover` `annotations.jsonl` / `patterns.json` 与四条红线一票否决机制），[`dogfood_ledger.json`](../../evals/data/dogfood/dogfood_ledger.json) 已记录第 `1/14` 天 `GREEN`。

@@ -11,7 +11,7 @@ import { deferNotice, interruptedText, takeInterrupted, type Interrupted } from 
 import { HOLD_TTL_MS, Outbox } from "./core/outbox.js";
 import { Delivery, type DeliveryOptions } from "./core/delivery.js";
 import { AccessControl } from "./core/access.js";
-import { MESSENGERS, MESSENGER_LABEL, isMessenger, type ChannelStatus, type MessengerId } from "./core/types.js";
+import { MESSENGERS, MESSENGER_LABEL, isMessenger, type ChannelId, type ChannelStatus, type InboundEvent, type MessengerId, type OutboundOp } from "./core/types.js";
 import { botForPeer, defaultBotFor } from "./core/routes.js";
 import { MagpieSupervisor, findAppRoot } from "./magpie/supervisor.js";
 import { FeishuChannel } from "./channels/feishu/channel.js";
@@ -71,6 +71,7 @@ import {
   SugentModelCatalog,
   SugentP2HostService,
   SugentStewardHostService,
+  UnifiedPulseScheduler,
   buildBrokerDesktopAuthConfig,
   createAtlasMindSyncPort,
   createEnvelopedRuleEventSink,
@@ -235,9 +236,7 @@ export class App {
   private accountTimer: NodeJS.Timeout | undefined;
   private picksTimer: NodeJS.Timeout | undefined;
   private modelPoolSyncTimer: NodeJS.Timeout | undefined;
-  private stewardPulseTimer: NodeJS.Timeout | undefined;
-  private commitmentWakeupTimer: NodeJS.Timeout | undefined;
-  private startupPulseTimer: NodeJS.Timeout | undefined;
+  private pulseScheduler: UnifiedPulseScheduler | undefined;
   private lastMirrorPush?: { sig: string; atMs: number };
   private activeOwnerConvByChannel = new Map<string, { botId: string; conversationId: string }>();
   private modelInfoCache: { at: number; data: Record<string, ModelInfo> } | undefined;
@@ -378,7 +377,7 @@ export class App {
       dataDir: config.dataDir,
       timeZone: ownerTimeZone,
       scheduleRulePort: this.createStewardScheduleRulePort(ownerTimeZone),
-      onWakeupScheduleChanged: () => this.armCommitmentWakeupTimer(),
+      onWakeupScheduleChanged: () => this.pulseScheduler?.notifyWakeupChanged(),
       nodeId: opsCfg.nodeId,
       opsBridge: this.opsBridge,
       chatRecall,
@@ -386,20 +385,36 @@ export class App {
       duoBridgeTokens: [duoBridgeToken].filter(Boolean),
       allowedDuoEnvoyGroupIds: duoAllowedGroups,
       wechatEnvoyEnv: this.opsEnv,
-      onOwnerWeChatEnvoyMessage: async ({ senderId, chatId, text }) => {
+      onOwnerWeChatEnvoyMessage: async ({ senderId, senderName, chatId, text }) => {
         const peerId = senderId || chatId;
-        const conv = this.store.ensureConversation("default", "wechat_envoy", peerId, "Owner", "dm");
+        const conv = this.store.ensureConversation("default", "wechat_envoy", peerId, senderName || "Owner", "dm");
         this.activeOwnerConvByChannel.set("wechat_envoy", { botId: "default", conversationId: conv.id });
-        const res = await this.ownerStewardRouter.tryHandleInbound({
-          botId: "default",
-          account: "default",
-          channel: "wechat_envoy",
-          peerId,
-          isGroup: false,
-          isOwnerPeer: true,
-          text,
-        });
-        return res.handled ? res.reply : undefined;
+        const curAccess = this.store.getAccess("default", "wechat_envoy", peerId);
+        if (curAccess?.status !== "owner") {
+          const now = Date.now();
+          if (curAccess) this.store.updateAccess(curAccess.id, { status: "owner", decidedAt: now, decidedBy: "envoy-owner-claim", updatedAt: now });
+          else this.store.putAccess({ id: crypto.randomUUID(), botId: "default", channel: "wechat_envoy", peerId, senderId: peerId, name: senderName || "Owner", status: "owner", source: "envoy-owner-claim", code: "", text: text.slice(0, 120), requests: 1, createdAt: now, updatedAt: now, decidedAt: now, decidedBy: "envoy-owner-claim", repliedAt: 0, notifiedAt: 0 });
+        }
+        const ops: OutboundOp[] = [];
+        await this.runtime.handle(
+          {
+            id: `envoy-owner-${Date.now()}`,
+            receivedAt: Date.now(),
+            botId: "default",
+            account: "default",
+            channel: "wechat_envoy" as unknown as ChannelId,
+            conversation: { kind: "dm", id: peerId },
+            sender: { id: peerId, name: senderName || "Owner" },
+            parts: [{ type: "text", text }],
+            replyHandle: {},
+          },
+          { apply: async (op) => void ops.push(op) },
+        );
+        const texts = ops
+          .filter((o): o is Extract<OutboundOp, { type: "text" | "stream.finish" }> => (o.type === "text" && !o.ack) || o.type === "stream.finish")
+          .map((o) => o.text)
+          .filter(Boolean);
+        return texts.at(-1);
       },
       knowledgeGraph: this.knowledgeGraph,
       localBudgets: this.localBudgets,
@@ -511,23 +526,6 @@ export class App {
         }
         this.desktop?.notifyCompanion?.({ kind: "studio_updated", at: Date.now() });
       },
-      vibeNotifyChannel: async (ev) => {
-        for (const [key, ch] of this.channels) {
-          if ((ev.channel === "weixin" || ev.channel === "sugent_app") && ch.weixin) {
-            await ch.weixin.notifyOwner(ev.text);
-            const ownerUser = this.store.getWeixinAccount(key)?.ownerUserId;
-            if (ownerUser) {
-              for (const m of ev.inlineMedia) {
-                void this.outbox.send({ id: `vibe:${ev.pipelineId}:${m.sha256.slice(0, 12)}`, botId: "default", account: key, channel: "weixin", peerId: ownerUser, kind: "file", body: { path: m.absolutePath, name: m.fileName } });
-              }
-            }
-          }
-          if ((ev.channel === "feishu" || ev.channel === "sugent_app") && ch.feishu) {
-            const ownerPeer = ev.peerId || this.access.owner(key, "feishu")?.peerId;
-            if (ownerPeer) ch.feishu.notify(ownerPeer, ev.text);
-          }
-        }
-      },
     });
     this.conciergeBridge.attachLedger(this.stewardService.ledger);
     this.conciergeBridge.attachMindLoop(this.stewardService.mindLoop);
@@ -551,17 +549,20 @@ export class App {
         unlockSubscriptions: () => this.providers.unlockSubscriptions,
       });
     }
+    const upstream = () => {
+      if (this.magpie) return { baseUrl: this.magpie.baseUrl, apiKey: this.magpie.gatewayKey };
+      const extUrl = config.magpie.externalBaseUrl.replace(/\/+$/, "");
+      const extKey = config.magpie.externalApiKey;
+      if (extKey) return { baseUrl: extUrl, apiKey: extKey };
+      const defProv = this.providers.getDefaultProvider();
+      if (defProv?.enabled && defProv.baseUrl.trim()) {
+        return { baseUrl: defProv.baseUrl.trim().replace(/\/+$/, ""), apiKey: defProv.apiKey };
+      }
+      return { baseUrl: extUrl, apiKey: extKey };
+    };
     this.models =
       opts.models ??
-      new OpenAICompatClient(() =>
-        this.magpie
-          ? { baseUrl: this.magpie.baseUrl, apiKey: this.magpie.gatewayKey }
-          : { baseUrl: config.magpie.externalBaseUrl.replace(/\/+$/, ""), apiKey: config.magpie.externalApiKey },
-      );
-    const upstream = () =>
-      this.magpie
-        ? { baseUrl: this.magpie.baseUrl, apiKey: this.magpie.gatewayKey }
-        : { baseUrl: config.magpie.externalBaseUrl.replace(/\/+$/, ""), apiKey: config.magpie.externalApiKey };
+      new OpenAICompatClient(upstream, ((input, init) => (this.desktop?.fetch ?? globalThis.fetch)(input, init)) as typeof fetch);
     this.webSearch = loadWebSearch(this.store);
     this.search = new SearchService({ settings: () => this.webSearch, fetch: () => this.desktop?.fetch });
     this.stewardService.attachWebSearch(this.search);
@@ -609,7 +610,13 @@ export class App {
       }),
       search: this.search,
       connections: this.connections,
-      stewardContextBrief: (_botId, convId) => this.stewardService.buildOwnerAgentBrief(convId),
+      stewardContextBrief: (_botId, convId) => {
+        const c = this.store.getConversation(convId);
+        if (!c || c.kind === "group") return "";
+        if (c.channel === "web") return this.stewardService.buildOwnerAgentBrief(convId);
+        const owner = this.access.owner(c.account || c.botId, c.channel)?.peerId;
+        return owner && owner === c.peerId ? this.stewardService.buildOwnerAgentBrief(convId) : "";
+      },
       stewardPanoramicRecall: (q) => this.stewardService.recallOwnerPanoramicForDsh(q),
       onOwnerTurnCompleted: (turn) => this.stewardService.ingestExternalOwnerTurn(turn),
       stewardFleetOp: (p) => this.stewardService.executeDshStewardFleetOp(p),
@@ -660,11 +667,10 @@ export class App {
     );
     this.ownerStewardRouter = new OwnerChannelStewardRouter({
       steward: this.stewardService,
+      passThroughToUnifiedAgent: true,
       hydrateHistory: ({ channel, peerId, maxMessages }) =>
         this.stewardService.chatRecall.hydrateRecentPeerHistory({ channel, peerId, maxMessages }),
-      enabled: () =>
-        (opts.enableOwnerStewardRouter ?? (!opts.models && process.env.SUGENT_OWNER_STEWARD_BRIDGE !== "0")) &&
-        this.stewardService.hasLiveLlmEndpoint(),
+      enabled: () => opts.enableOwnerStewardRouter ?? process.env.SUGENT_OWNER_STEWARD_BRIDGE !== "0",
     });
     this.attention.addSource(() => approvalItems(this.store, this.agent.approvals.pendingAll()));
     this.attention.addSource(() => this.tasks.attention());
@@ -685,16 +691,42 @@ export class App {
     this.attention.addSource(() => this.decisionHub.toAttentionItems());
     this.agent.approvals.listen(() => this.attention.kick());
     this.delivery.onChange(() => this.attention.kick());
+    const isOwnerInbound = (ev: InboundEvent) => {
+      if (ev.conversation.kind === "group") return false;
+      if (ev.channel === "web") return true;
+      const acctKey = ev.account || ev.botId;
+      const ownerPeer = this.access.owner(acctKey, ev.channel)?.peerId;
+      return Boolean(ownerPeer && ownerPeer === ev.conversation.id);
+    };
     this.runtime = new BotRuntime({
       agent: this.agent,
       store: this.store,
       models: this.models,
-      defaultModel: () => this.config.llm.defaultModel || this.providers.routing.executor,
+      defaultModel: () =>
+        this.config.llm.defaultModel ||
+        this.providers.routing.executor ||
+        this.providers.getDefaultProvider()?.defaultModel ||
+        "",
       contextMessages: config.llm.contextMessages,
       contextChars: config.llm.contextChars,
       route: (botId, model) => this.routeModel(botId, model),
       access: this.access,
       conciergeIntercept: (ev) => this.conciergeBridge.interceptRuntimeReply(ev),
+      ownerChatHooks: {
+        systemBrief: (ev, convId) => {
+          if (!isOwnerInbound(ev)) return "";
+          const userText = ev.parts
+            .filter((p): p is Extract<typeof p, { type: "text" }> => p.type === "text")
+            .map((p) => p.text)
+            .join(" ");
+          return this.stewardService.buildOwnerAgentBrief(convId, userText);
+        },
+        onTurnCompleted: (ev, userText, assistantReply) => {
+          if (isOwnerInbound(ev)) {
+            this.stewardService.ingestExternalOwnerTurn({ channel: ev.channel, userText, assistantReply });
+          }
+        },
+      },
       ownerStewardIntercept: async (ev, convId, text, onBeforeReply) => {
         const acctKey = ev.account || ev.botId;
         const ownerPeer = this.access.owner(acctKey, ev.channel)?.peerId;
@@ -797,7 +829,7 @@ export class App {
   }
 
   isStewardPulseTimerActive(): boolean {
-    return Boolean(this.stewardPulseTimer);
+    return Boolean(this.pulseScheduler?.isActive());
   }
 
   weixinGuard(): WeixinSingleHolderVerdict {
@@ -1047,27 +1079,8 @@ export class App {
         await this.pushToOwner(lines.join("\n"), { urgency: "urgent", title: "幕僚高优提醒" }).catch(() => false);
       }
     }
-    this.armCommitmentWakeupTimer();
+    this.pulseScheduler?.notifyWakeupChanged();
     return res;
-  }
-
-  private armCommitmentWakeupTimer(): void {
-    if (this.commitmentWakeupTimer) {
-      clearTimeout(this.commitmentWakeupTimer);
-      this.commitmentWakeupTimer = undefined;
-    }
-    const enablePulse = this.opts.enableStewardPulseTimer ?? (!process.env.VITEST && !this.opts.noWeb);
-    if (!enablePulse) return;
-    const nextMs = this.stewardService.nextCommitmentWakeupAtMs(Date.now());
-    if (nextMs === undefined) return;
-    const delayMs = Math.min(15 * 60_000, Math.max(500, nextMs - Date.now() + 250));
-    this.commitmentWakeupTimer = setTimeout(() => {
-      this.commitmentWakeupTimer = undefined;
-      void this.runStewardPulseTick({ drainBoundary: false }).catch((e) =>
-        log.warn("commitment wakeup tick failed", { message: (e as Error).message }),
-      );
-    }, delayMs);
-    this.commitmentWakeupTimer.unref();
   }
 
   private createStewardScheduleRulePort(ownerTimeZone: string): StewardScheduleRulePort {
@@ -1826,22 +1839,15 @@ export class App {
     }
     const enablePulse = this.opts.enableStewardPulseTimer ?? (!process.env.VITEST && !this.opts.noWeb);
     if (enablePulse) {
-      if (this.opsBridge.isConfigured()) {
-        setTimeout(() => {
-          void this.syncOpsBridgeTick().catch((e) => log.warn("initial ops bridge sync failed", { message: (e as Error).message }));
-        }, 2000).unref();
-      }
       const pulseMs = Math.max(5_000, this.opts.stewardPulseIntervalMs ?? 15 * 60_000);
-      this.stewardPulseTimer = setInterval(() => {
-        void this.runStewardPulseTick().catch((e) => log.warn("steward pulse tick failed", { message: (e as Error).message }));
-      }, pulseMs);
-      this.stewardPulseTimer.unref();
-      this.armCommitmentWakeupTimer();
-      this.startupPulseTimer = setTimeout(() => {
-        this.startupPulseTimer = undefined;
-        void this.runStewardPulseTick().catch((e) => log.warn("initial steward pulse tick failed", { message: (e as Error).message }));
-      }, 1500);
-      this.startupPulseTimer.unref();
+      this.pulseScheduler = new UnifiedPulseScheduler({
+        intervalMs: pulseMs,
+        startupDelayMs: 1500,
+        nextWakeupAtMs: (now) => this.stewardService.nextCommitmentWakeupAtMs(now),
+        runTick: (reason) => this.runStewardPulseTick(reason === "wakeup" ? { drainBoundary: false } : {}),
+        onError: (err, reason) => log.warn(`${reason} steward pulse tick failed`, { message: err.message }),
+      });
+      this.pulseScheduler.start();
     }
     if (pwshProbe.applicable) {
       pwshProbe.configure({ agent: this.agent.available, mode: this.config.agent.pwsh, fetch: () => this.desktop?.fetch });
@@ -1897,18 +1903,8 @@ export class App {
       this.modelPoolSyncTimer = undefined;
     }
     await this.stewardService.wechatEnvoyPoller.stop();
-    if (this.commitmentWakeupTimer) {
-      clearTimeout(this.commitmentWakeupTimer);
-      this.commitmentWakeupTimer = undefined;
-    }
-    if (this.startupPulseTimer) {
-      clearTimeout(this.startupPulseTimer);
-      this.startupPulseTimer = undefined;
-    }
-    if (this.stewardPulseTimer) {
-      clearInterval(this.stewardPulseTimer);
-      this.stewardPulseTimer = undefined;
-    }
+    await this.pulseScheduler?.stop();
+    this.pulseScheduler = undefined;
     this.stewardService.dispose();
     this.account?.cancelLogin();
     this.sugentAuth?.cancelLogin();

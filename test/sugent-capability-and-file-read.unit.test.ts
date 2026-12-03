@@ -105,7 +105,7 @@ describe("CapabilityAwarenessEngine & AuthorizedFileReader", () => {
     expect(reader.readFile({ filePath: path.join(privateDir, "notes.md"), callerDomain: "owner_private" })).toMatchObject({ ok: true });
   });
 
-  it("wires dynamic capability playbook and read_authorized_file tool inside StewardLlmAgent", async () => {
+  it("wires dynamic capability playbook and read_authorized_file through unified DSH steward_fleet", async () => {
     const dataDir = makeTmp("sugent-llm-f-data-");
     const homeDir = makeTmp("sugent-llm-f-home-");
     const repoDir = path.join(homeDir, "repos", "airtoken");
@@ -115,31 +115,31 @@ describe("CapabilityAwarenessEngine & AuthorizedFileReader", () => {
     fs.mkdirSync(cfgProjDir, { recursive: true });
     fs.writeFileSync(path.join(cfgProjDir, "airtoken.json"), JSON.stringify({ projectResources: { resources: [{ gitFolder: { folderUri: `file://${repoDir}` } }] } }));
 
-    let llmRound = 0;
-    let seenSysPrompt = "";
-    let seenToolResult = "";
     const service = new SugentStewardHostService({
       dataDir,
       homeDir,
       knowledgeGraph: new SugentKnowledgeGraph(path.join(dataDir, "kg")),
       localBudgets: new LocalBudgetLedger(dataDir),
-      getGatewayConfig: () => ({ mode: "external", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k", unlockSubscriptions: false, privacyMasking: false, routing: { assessor: "m", executor: "m", computerUse: "m", steward: "m" } }),
-      llmFetch: (async (_url, init) => {
-        llmRound += 1;
-        const body = JSON.parse(String(init?.body ?? "{}")) as { messages: Array<{ role: string; content?: string }> };
-        if (llmRound === 1) {
-          seenSysPrompt = String(body.messages[0]?.content ?? "");
-          return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "tc_1", type: "function", function: { name: "read_authorized_file", arguments: JSON.stringify({ action: "read", query: "2026-11-21_daily_review.md" }) } }] } }] }), { status: 200 });
-        }
-        seenToolResult = String(body.messages.at(-1)?.content ?? "");
-        return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "已读取完整日报，总盈亏 +42.8%。" } }] }), { status: 200 });
-      }) as typeof fetch,
     });
 
-    const out = await service.converse({ text: "把 2026-11-21_daily_review.md 里的盈亏数字读给我看", callerDomain: "owner_private" });
-    expect(out.intent).toBe("llm_agent");
-    expect(seenSysPrompt).toContain("read_authorized_file");
-    expect(seenToolResult).toContain("FULL_BODY_VERIFIED");
-    expect(out.reply).toContain("+42.8%");
+    try {
+      const brief = service.buildOwnerAgentBrief("owner_private");
+      expect(brief).toContain("read_authorized_file");
+      expect(service.getCapabilitySnapshot().readableProjectCount).toBeGreaterThanOrEqual(1);
+
+      const fileRes = await service.executeDshStewardFleetOp({
+        op: "read_authorized_file",
+        args: { subAction: "read", fileQuery: "2026-11-21_daily_review.md" },
+      });
+      expect(fileRes.ok).toBe(true);
+      expect(String(fileRes.content ?? "")).toContain("FULL_BODY_VERIFIED");
+      expect(String(fileRes.content ?? "")).toContain("+42.8%");
+
+      const out = await service.converse({ text: "把 2026-11-21_daily_review.md 里的盈亏数字读给我看", callerDomain: "owner_private" });
+      expect(out.ok).toBe(true);
+      expect(out.reply).toContain("+42.8%");
+    } finally {
+      service.dispose();
+    }
   });
 });

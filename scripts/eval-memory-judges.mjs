@@ -6,7 +6,7 @@
 import {
   replayGoldenMemoryTraces,
   runCalibratedMemoryJudges,
-} from "../dist/src/sugent/memory-calibrated-judges.js";
+} from "../evals/suites/memory-calibrated-judges.js";
 
 const args = process.argv.slice(2);
 const preferLiveLlm = args.includes("--live");

@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  STEWARD_LLM_TOOLS,
   SugentKnowledgeGraph,
   SugentStewardHostService,
   executeEnvelopedWebSearchBrief,
@@ -104,51 +103,9 @@ describe("Wave P9.2 — Enveloped search_web_brief, Single-Slot BDI Initiative, 
     expect(okRes.summaryMarkdown).toContain("[REDACTED_KEY]");
     expect(okRes.summaryMarkdown).not.toContain("proj-abcdef1234567890abcd");
 
-    // 5. Registered in STEWARD_LLM_TOOLS and callable via StewardLlmAgent tool-calling loop
-    expect(STEWARD_LLM_TOOLS.some((t) => t.function.name === "search_web_brief")).toBe(true);
-
-    let step = 0;
-    const llmFetch: typeof fetch = async () => {
-      step += 1;
-      if (step === 1) {
-        return new Response(
-          JSON.stringify({
-            choices: [
-              {
-                message: {
-                  role: "assistant",
-                  content: "",
-                  tool_calls: [
-                    {
-                      id: "call_wsb_1",
-                      type: "function",
-                      function: {
-                        name: "search_web_brief",
-                        arguments: JSON.stringify({ query: "MCP Streamable HTTP", maxResults: 2 }),
-                      },
-                    },
-                  ],
-                },
-              },
-            ],
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      return new Response(
-        JSON.stringify({
-          choices: [
-            {
-              message: {
-                role: "assistant",
-                content: "已通过安全信封核实 MCP Streamable HTTP 规范要点（参考 modelcontextprotocol.io）。",
-              },
-            },
-          ],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    };
+    // 5. Exposed in unified DSH steward_fleet plugin and callable via executeDshStewardFleetOp
+    const pluginSrc = fs.readFileSync(path.join(process.cwd(), "dsh-runtime/plugins/amb-steward-fleet.mjs"), "utf8");
+    expect(pluginSrc).toContain("'search_web_brief'");
 
     const host = new SugentStewardHostService({
       dataDir,
@@ -156,30 +113,14 @@ describe("Wave P9.2 — Enveloped search_web_brief, Single-Slot BDI Initiative, 
       knowledgeGraph: new SugentKnowledgeGraph(":memory:"),
       localBudgets: new LocalBudgetLedger(dataDir),
       webSearch: mockSearchPort,
-      llmFetch,
-      getGatewayConfig: () => ({
-        mode: "external",
-        baseUrl: "https://mock-llm.local/v1",
-        apiKey: "tok-mock",
-        unlockSubscriptions: false,
-        privacyMasking: false,
-        routing: {
-          assessor: "mock/fast",
-          executor: "mock/pro",
-          computerUse: "mock/cua",
-          steward: "mock/steward",
-        },
-      }),
     });
     try {
-      const turnOut = await host.converse({
-        text: "帮我查一下最新的 MCP Streamable HTTP 规范要点",
-        callerDomain: "owner_private",
-        channel: "weixin",
+      const fleetOut = await host.executeDshStewardFleetOp({
+        op: "search_web_brief",
+        args: { query: "MCP Streamable HTTP", limit: 2 },
       });
-      expect(turnOut.ok).toBe(true);
-      expect(turnOut.toolCallsExecuted).toContain("search_web_brief");
-      expect(turnOut.reply).toContain("Streamable HTTP");
+      expect(fleetOut.ok).toBe(true);
+      expect(String(fleetOut.summaryMarkdown ?? "")).toContain("Streamable HTTP");
     } finally {
       host.dispose();
     }
