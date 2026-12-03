@@ -3,20 +3,20 @@ status_version: 1
 project: sugent
 review_state: pending_review
 updated_by: agent@local-mac
-updated_at: "2026-12-03T19:49:00+08:00"
+updated_at: "2026-12-03T20:41:23+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
 
 ## 阶段目标
 
-收口单脑归核并推进Wave R3拆解
+完成Wave R3收口并准备R4磨刀
 
 ## 最近完成
 
-- **Wave R2 真·一脑归核与架构债清零**：彻底退役 [`steward-llm-agent.ts`](archive/sugent-legacy/src/steward-llm-agent.ts) 归档入 `archive/sugent-legacy/`，并将 `weixin`/`wechat_envoy`/`feishu`/`web` 全渠道收口至单进程原生 `@deepseek-ai/dsh`（`OwnerChannelStewardRouter` 保留 `passThroughToUnifiedAgent: true` 仅拦截 0-Token 快捷指令，`BotRuntime` 与 `AgentManager` 共用 `upstream()` 及非 SSE `OpenAICompatClient`，并以 `!isGroup && isOwner` 严格隔离 `stewardContextBrief` 与 `ownerChatHooks`）；`src/sugent/*.ts` 收敛至 `89` 文件 / `76,759 LOC`。
-- **SOTA 黑盒评测双架构债由红转绿**：运行 `npm run eval:sota -- --strict-target --write-report`（报告 [`2026-12-03-r2-unified-dsh-sota-eval-report.md`](research/2026-12-03-r2-unified-dsh-sota-eval-report.md)），`WECHAT_IMAGE_DROPPED_BY_INTERCEPT`（`S4`）与 `MAX_TOOL_ROUNDS_CAPPED_AT_4`（`S5`，经 `ELECTRON_RUN_AS_NODE=1` 真 DSH 跑满 6 轮 `steward_fleet`）全部转绿清零，`blocking_invariant` 保持 100% PASS，Tier B 二元校准 Judges `3/3` 达 `TPR=1.00 / TNR=1.00`。
-- **全量回归与多维度门禁全绿**：净室 `rm -rf dist && npm run typecheck && npm run build`、`npm run test:sugent`（`102` 文件 `455` 用例全过）、`npm run eval:memory`、`npm run eval:p10` 与 `npm run verify:sugent` 全部通过，且均已本地锚点提交在分支 `refactor/core-consolidation`。
+- **Wave R3 上帝类拆解与单飞调度收口**：将 [`steward-host-service.ts`](src/sugent/steward-host-service.ts) 从 `6,110` 行薄化为 `1,470` 行装配根（`-75.9%`），沉淀 `src/sugent/host/` 8 个职责域文件（`131`–`891` 行，全量 `<1,500` 行）；[`UnifiedPulseScheduler`](src/sugent/host/unified-pulse-scheduler.ts) 将 [`src/app.ts`](src/app.ts) 4 路重叠脉冲定时器合一为单飞调度循环。
+- **存储直连 `atlas.db` 与散落 JSON 清零**：`knowledgeGraph` 正式改为可选，[`AtlasHostStateStore`](src/sugent/host/atlas-host-store.ts) 直查 `atlas_edges`（`trustKgStats` / 园丁激活边）并将 6 份宿主状态持久化收敛至 `atlas_kv_store`（`steward_host` 命名空间），保留历史 JSON 首迁只读回退且运行零散落 `.json` 写盘。
+- **全量回归与多维度评测全绿**：[`sugent-r3-consolidation.unit.test.ts`](test/sugent-r3-consolidation.unit.test.ts)（4/4）、`npm run test:sugent`（`103/103` 文件、`459/459` 用例）、`eval:sota --strict-target`、`eval:memory`、`eval:p10` 与 `verify:sugent` 全部 PASS，且前序 `refactor/core-consolidation`（R1+R2）已推送远端。
 
 ## 在途
 
@@ -24,8 +24,8 @@ confirmed_at: ""
 
 ## 下一步
 
-1. [AI] 准备 Wave R3 拆解方案：按功能域拆解 `steward-host-service.ts`、合并冗余调度器并重构存储直连 `atlas.db`
-2. [我] 审阅 Wave R1 / R2 提交锚点及 [`2026-12-03-r2-unified-dsh-sota-eval-report.md`](research/2026-12-03-r2-unified-dsh-sota-eval-report.md)，确认后下达推远或开启 Wave R3 指令
+1. [我] 审阅分支 `refactor/r3-host-and-scheduler-consolidation` 提交锚点，确认后推送远端并发起 PR 合入
+2. [AI] 待主理人确认后启动 Wave R4：收敛脆弱启发式正则并进入 14 天实盘吃狗粮
 
 ## 卡点
 

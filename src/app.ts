@@ -71,6 +71,7 @@ import {
   SugentModelCatalog,
   SugentP2HostService,
   SugentStewardHostService,
+  UnifiedPulseScheduler,
   buildBrokerDesktopAuthConfig,
   createAtlasMindSyncPort,
   createEnvelopedRuleEventSink,
@@ -235,9 +236,7 @@ export class App {
   private accountTimer: NodeJS.Timeout | undefined;
   private picksTimer: NodeJS.Timeout | undefined;
   private modelPoolSyncTimer: NodeJS.Timeout | undefined;
-  private stewardPulseTimer: NodeJS.Timeout | undefined;
-  private commitmentWakeupTimer: NodeJS.Timeout | undefined;
-  private startupPulseTimer: NodeJS.Timeout | undefined;
+  private pulseScheduler: UnifiedPulseScheduler | undefined;
   private lastMirrorPush?: { sig: string; atMs: number };
   private activeOwnerConvByChannel = new Map<string, { botId: string; conversationId: string }>();
   private modelInfoCache: { at: number; data: Record<string, ModelInfo> } | undefined;
@@ -378,7 +377,7 @@ export class App {
       dataDir: config.dataDir,
       timeZone: ownerTimeZone,
       scheduleRulePort: this.createStewardScheduleRulePort(ownerTimeZone),
-      onWakeupScheduleChanged: () => this.armCommitmentWakeupTimer(),
+      onWakeupScheduleChanged: () => this.pulseScheduler?.notifyWakeupChanged(),
       nodeId: opsCfg.nodeId,
       opsBridge: this.opsBridge,
       chatRecall,
@@ -823,7 +822,7 @@ export class App {
   }
 
   isStewardPulseTimerActive(): boolean {
-    return Boolean(this.stewardPulseTimer);
+    return Boolean(this.pulseScheduler?.isActive());
   }
 
   weixinGuard(): WeixinSingleHolderVerdict {
@@ -1073,27 +1072,8 @@ export class App {
         await this.pushToOwner(lines.join("\n"), { urgency: "urgent", title: "幕僚高优提醒" }).catch(() => false);
       }
     }
-    this.armCommitmentWakeupTimer();
+    this.pulseScheduler?.notifyWakeupChanged();
     return res;
-  }
-
-  private armCommitmentWakeupTimer(): void {
-    if (this.commitmentWakeupTimer) {
-      clearTimeout(this.commitmentWakeupTimer);
-      this.commitmentWakeupTimer = undefined;
-    }
-    const enablePulse = this.opts.enableStewardPulseTimer ?? (!process.env.VITEST && !this.opts.noWeb);
-    if (!enablePulse) return;
-    const nextMs = this.stewardService.nextCommitmentWakeupAtMs(Date.now());
-    if (nextMs === undefined) return;
-    const delayMs = Math.min(15 * 60_000, Math.max(500, nextMs - Date.now() + 250));
-    this.commitmentWakeupTimer = setTimeout(() => {
-      this.commitmentWakeupTimer = undefined;
-      void this.runStewardPulseTick({ drainBoundary: false }).catch((e) =>
-        log.warn("commitment wakeup tick failed", { message: (e as Error).message }),
-      );
-    }, delayMs);
-    this.commitmentWakeupTimer.unref();
   }
 
   private createStewardScheduleRulePort(ownerTimeZone: string): StewardScheduleRulePort {
@@ -1852,22 +1832,15 @@ export class App {
     }
     const enablePulse = this.opts.enableStewardPulseTimer ?? (!process.env.VITEST && !this.opts.noWeb);
     if (enablePulse) {
-      if (this.opsBridge.isConfigured()) {
-        setTimeout(() => {
-          void this.syncOpsBridgeTick().catch((e) => log.warn("initial ops bridge sync failed", { message: (e as Error).message }));
-        }, 2000).unref();
-      }
       const pulseMs = Math.max(5_000, this.opts.stewardPulseIntervalMs ?? 15 * 60_000);
-      this.stewardPulseTimer = setInterval(() => {
-        void this.runStewardPulseTick().catch((e) => log.warn("steward pulse tick failed", { message: (e as Error).message }));
-      }, pulseMs);
-      this.stewardPulseTimer.unref();
-      this.armCommitmentWakeupTimer();
-      this.startupPulseTimer = setTimeout(() => {
-        this.startupPulseTimer = undefined;
-        void this.runStewardPulseTick().catch((e) => log.warn("initial steward pulse tick failed", { message: (e as Error).message }));
-      }, 1500);
-      this.startupPulseTimer.unref();
+      this.pulseScheduler = new UnifiedPulseScheduler({
+        intervalMs: pulseMs,
+        startupDelayMs: 1500,
+        nextWakeupAtMs: (now) => this.stewardService.nextCommitmentWakeupAtMs(now),
+        runTick: (reason) => this.runStewardPulseTick(reason === "wakeup" ? { drainBoundary: false } : {}),
+        onError: (err, reason) => log.warn(`${reason} steward pulse tick failed`, { message: err.message }),
+      });
+      this.pulseScheduler.start();
     }
     if (pwshProbe.applicable) {
       pwshProbe.configure({ agent: this.agent.available, mode: this.config.agent.pwsh, fetch: () => this.desktop?.fetch });
@@ -1923,18 +1896,8 @@ export class App {
       this.modelPoolSyncTimer = undefined;
     }
     await this.stewardService.wechatEnvoyPoller.stop();
-    if (this.commitmentWakeupTimer) {
-      clearTimeout(this.commitmentWakeupTimer);
-      this.commitmentWakeupTimer = undefined;
-    }
-    if (this.startupPulseTimer) {
-      clearTimeout(this.startupPulseTimer);
-      this.startupPulseTimer = undefined;
-    }
-    if (this.stewardPulseTimer) {
-      clearInterval(this.stewardPulseTimer);
-      this.stewardPulseTimer = undefined;
-    }
+    await this.pulseScheduler?.stop();
+    this.pulseScheduler = undefined;
     this.stewardService.dispose();
     this.account?.cancelLogin();
     this.sugentAuth?.cancelLogin();

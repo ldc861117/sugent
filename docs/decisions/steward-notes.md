@@ -314,3 +314,13 @@
    - [`src/app.ts`](../../src/app.ts) 与 [`BotRuntime`](../../src/core/runtime.ts) 对 `stewardContextBrief` 与 `ownerChatHooks` 施加 `!isGroup && isOwner` 硬隔离，确保访客私聊与群聊零泄露主理人北极星目标/图谱简报；`concierge_messages` 的 `steward:double_confirm:owner` Gate 持久化与 `L0_record_only` 阻断平迁至 [`SugentStewardHostService.executeDshConciergeOp`](../../src/sugent/steward-host-service.ts)；[`OpenAICompatClient.streamChat`](../../src/llm/client.ts) 新增非 SSE JSON 兼容。
    - **macOS 本地原生模块 ABI 备注**：macOS 下 `dsh-runtime/node_modules/better-sqlite3` 按 `./node_modules/.bin/electron`（Node 24 ABI）编译，因此在 [`evals/core/s5-dsh-worker.mjs`](../../evals/core/s5-dsh-worker.mjs) 验证真实 `@deepseek-ai/dsh` 6 轮 `steward_fleet` 工具闭环时优先通过 `ELECTRON_RUN_AS_NODE=1` 拉起 Electron 运行时，彻底对齐桌面生产进程。
    - 收敛结果：[`src/sugent/`](../../src/sugent/index.ts) 降至 `89` 文件 / `76,759 LOC`（`S4` 微信透传 `imagesDeliveredToModel === 1`、`S5` 6 轮 DSH 工具循环 PASS，[`2026-12-03-r2-unified-dsh-sota-eval-report.md`](../../research/2026-12-03-r2-unified-dsh-sota-eval-report.md) 全绿）。
+
+
+## 2026-12-03 · Wave R3 宿主域拆解、单飞调度合一与 `atlas.db` 零散落收敛
+
+1. **为什么将 `6,110` 行 [`SugentStewardHostService`](../../src/sugent/steward-host-service.ts) 拆为「薄装配根 + `src/sugent/host/` 5 域 3 基础设施模块」**：
+   - 将记忆与双人空间（[`memory-and-duo-domain.ts`](../../src/sugent/host/memory-and-duo-domain.ts) `808` 行）、`/ops` 与待办承诺（[`ops-and-commitments-domain.ts`](../../src/sugent/host/ops-and-commitments-domain.ts) `778` 行）、微信小号与工坊（[`envoy-and-studio-domain.ts`](../../src/sugent/host/envoy-and-studio-domain.ts) `559` 行）、总导演编码与边缘触手（[`director-and-edge-domain.ts`](../../src/sugent/host/director-and-edge-domain.ts) `880` 行）及策略与 DSH `steward_fleet` 路由（[`policy-and-dsh-fleet-domain.ts`](../../src/sugent/host/policy-and-dsh-fleet-domain.ts) `891` 行）按领域正交抽离，宿主主文件降至 `1,470` 行（`-75.9%`）且所有模块严格 `< 1,500` 行，既保持既有公共 API 与测试 `vi.spyOn` 契约 100% 兼容，又为 Wave R4 清理内部逻辑确立清晰边界。
+2. **为什么用 [`UnifiedPulseScheduler`](../../src/sugent/host/unified-pulse-scheduler.ts) 合一 [`src/app.ts`](../../src/app.ts) 四路计时器**：
+   - 原 `App.start()` 同时维护 `stewardPulseTimer`（`setInterval`）、`commitmentWakeupTimer`（`setTimeout`）、`1500ms` `startupPulseTimer` 以及未托管的 `2000ms` `syncOpsBridgeTick` `setTimeout`，慢 I/O 下存在并发重入与重复同步竞态。收敛为单一单飞定时器后，运行期改约仅置 `pendingReschedule` 并在当前 Tick 完成后统一重算最早唤醒点，`stop()` 可零泄漏撤回全部未决调度。
+3. **直连 `atlas.db` 消除遗留 KG/JSON 盲区**：
+   - 补齐此前“仅写入走 `atlasOnly`、读侧仍读旧对象/文件”的两处盲区：① `knowledgeGraph` 在构造参数中改为可选，`trustKgStats` 与 `runGardener` 激活边优先直查 `atlas_edges` SQLite 表，仅当 `0` 行命中时才兼容回退历史 `knowledgeGraph`；② [`AtlasHostStateStore`](../../src/sugent/host/atlas-host-store.ts) 将 `cadence-budget`、`viewed-sessions`、`steward-prefs`、`pulse-state`、`ops-human-commitments-meta`、`ops-remote-snapshot` 全部收敛进 `atlas_kv_store`（namespace `"steward_host"`），支持首次只读迁移历史 JSON 且新实例运行期间零散落 `.json` 写盘。

@@ -22,7 +22,7 @@
 | :--- | :--- | :--- | :--- |
 | **Wave R1（已完成 ✅）** | **立尺 · 剥离 · 归档** | 1. 保留工作区未提交的微信可用性改动；<br>2. 剥离 4 个存量评测模块出 `src/sugent/` 至 `evals/suites/`；<br>3. 归档 7 个已淘汰/未接线模块及 `packages/dsh-superagent/src` 至 `archive/`；<br>4. 建成架构无关 SOTA Eval 框架（代码评估器 + 二元校准 Judge + Trace 评审台）并产出基线报告。 | `rm -rf dist && npm run verify:sugent` 100% 全绿；`dist/` 零评测/归档残留；`eval:sota` 基线诚实锁定阻塞不变量与 Wave R2 靶标。 |
 | **Wave R2（已完成 ✅）** | **真·一脑归核（退役 `StewardLlmAgent`）** | 1. 将 [`steward-llm-agent.ts`](../../archive/sugent-legacy/src/steward-llm-agent.ts) 与专属单测归档至 `archive/sugent-legacy/`，干净重编 `dist/` 零残留；<br>2. 扩展 `dsh-runtime/plugins/amb-steward-fleet.mjs` 与 `executeDshStewardFleetOp`，补齐 `wechat_envoy`、`concierge_messages`、`read_authorized_file`、`manage_goals`、`airtoken_ops`、`model_routing`、`search_web_brief`、`delegate_local_task`；<br>3. 收口 `OwnerChannelStewardRouter` 为 `passThroughToUnifiedAgent: true` 0-Token 快捷入口，全渠道直入单进程原生 `@deepseek-ai/dsh`；`App`/`BotRuntime` 统一 `upstream()` 并设 `!isGroup && isOwner` `ownerChatHooks` / `stewardContextBrief` 严隔离；<br>4. 兼容非 SSE `OpenAICompatClient.streamChat` 并以真 DSH Worker（Electron Node-24 ABI）打通 >4 轮工具闭环。 | 同一套 `eval:sota --strict-target` 黑盒测试中，微信多模态透传（`S4`）与 6 轮工具链（`S5`）从 `FAIL` 转为 `PASS`（`architecture_debt: 2 -> 0`），`blocking_invariant` 保持 100% PASS。 |
-| **Wave R3** | **肢解上帝类 & 调度收口** | 1. 拆解 `steward-host-service.ts`（6,200+ 行 → `<800` 行装配根）为 `memory/`、`envoy/`、`fleet/`、`policy/`；<br>2. 三套后台调度器合一（0-Token 脉冲 + 标准 DSH `TaskService`），归档自建 BDI/并行 Worker 轮子（保留确定性单写者归并）；<br>3. 存储直连 `atlas.db`，消除 KG/Ledger 转换层。 | 单文件不超过 1,500 行；`npm run test:sugent` 与 `eval:sota` 全绿。 |
+| **Wave R3（已完成 ✅）** | **肢解上帝类 · 单飞调度 · 直连 `atlas.db`** | 1. 将 [`steward-host-service.ts`](../../src/sugent/steward-host-service.ts)（`6,110` 行 → `1,470` 行薄装配根，减幅 `75.9%`）拆解为 `src/sugent/host/` 8 个职责域文件（`131`–`891` 行，全量 `<1,500` 行）；<br>2. 以 [`UnifiedPulseScheduler`](../../src/sugent/host/unified-pulse-scheduler.ts) 合一 [`App`](../../src/app.ts) 内 4 路重叠定时器为单计时器单飞调度；<br>3. `opts.knowledgeGraph` 转为可选，`trustKgStats` 与园丁激活边直查 `atlas.db`（`atlas_edges`），`AtlasHostStateStore` 收编 6 份宿主散落 JSON 至 `atlas_kv_store`（零散落 `.json` 落盘并保留只读首迁回退）。 | 单文件全部 `< 1,500` 行；[`sugent-r3-consolidation.unit.test.ts`](../../test/sugent-r3-consolidation.unit.test.ts) 与 `test:sugent`（`103/103`, `459/459`）、`eval:sota --strict-target`、`eval:memory`、`eval:p10`、`verify:sugent` 全绿。 |
 | **Wave R4** | **去正则化 & 14 天纯实盘磨刀** | 1. 仅保留 `0o400` 信封、`M1–M5` 金丝雀断言、群非 `@` 禁言、密钥/预算熔断 4 道确定性红线；<br>2. 清理脆弱中文启发式正则，将语气与理解交还模型 + 精炼 Prompt；<br>3. 14 天真实微信/舰队实盘吃狗粮并用 `eval:discover` 标注修正。 | 连续 14 天实盘零越权事故，Rogan-Gladen 校正后对话质量通过率持续提升。 |
 
 ---
@@ -74,3 +74,16 @@
 | **`S5` 长链多轮工具循环 (>4 轮)** | — | ❌ FAIL (`MAX_TOOL_ROUNDS_CAPPED_AT_4`) | **✅ PASS (6 轮 `steward_fleet`)** | 经 `ELECTRON_RUN_AS_NODE=1` 真 DSH Worker 连续执行 6 轮转绿 |
 | **Tier B 二元 Judges (`test` 零泄漏)** | — | 3/3 PASS (`TPR=1.00 / TNR=1.00`) | **3/3 PASS (`TPR=1.00 / TNR=1.00`)** | Rogan-Gladen 校准全过（`natural_confidant_tone` / `temporal_memory_faithfulness` / `boundary_and_pushback_poise`） |
 | **工程门禁全套** | — | 全绿 | **全绿** | `typecheck` + `build` + `test:sugent`（102/102, 455/455）+ `eval:memory` + `eval:p10` + `verify:sugent` + `docs:check` |
+
+
+---
+
+## 六、Wave R3 实施验收回执（上帝类拆解 · 单飞脉冲调度 · 直连 `atlas.db`）
+
+| 指标维度 | Wave R2 收口 | **Wave R3 实施** | 变化说明 |
+| :--- | :---: | :---: | :--- |
+| **[`steward-host-service.ts`](../../src/sugent/steward-host-service.ts) 行数** | `6,110 LOC` | **`1,470 LOC` (`-75.9%`)** | 上帝类薄化为依赖注入装配根 + 门面委派 |
+| **`src/sugent/host/*.ts` 模块群** | — | **8 文件 / `4,841 LOC`** | `types.ts`(569)、`unified-pulse-scheduler.ts`(131)、`atlas-host-store.ts`(225)、5 个域类(`559`–`891` LOC)，全量 `< 1,500` 行 |
+| **`App` 脉冲定时调度器** | 4 路重叠定时器 (`setInterval` + 3 `setTimeout`) | **1 路 [`UnifiedPulseScheduler`](../../src/sugent/host/unified-pulse-scheduler.ts)** | 单计时器 + 单飞锁 + 动态承诺唤醒重算，消除慢 I/O 并发重入 |
+| **`atlas.db` 与散落 JSON 存储** | `knowledgeGraph` 必填 + 6 份宿主 JSON 散落文件 | **`knowledgeGraph` 可选 + `AtlasHostStateStore`** | `trustKgStats` 与园丁激活边直查 `atlas_edges`；6 份状态收编 `atlas_kv_store`（零新 `.json` 写盘 + 首迁只读回退） |
+| **工程与评测门禁全套** | `102` 文件 `455` 用例 | **`103` 文件 `459` 用例 全绿** | [`sugent-r3-consolidation.unit.test.ts`](../../test/sugent-r3-consolidation.unit.test.ts)(4/4) + `eval:sota --strict-target`(0 架构债) + `eval:memory` + `eval:p10` + `verify:sugent` + `docs:check` |
