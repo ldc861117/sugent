@@ -1,4 +1,5 @@
 import type { StewardRouteMeta } from "./adaptive-router.js";
+import { detectAirTokenSecretLeak } from "./airtoken-ops-bridge.js";
 import type { StewardWorkbenchLike } from "./steward-conversation.js";
 import type { CallerAccessDomain } from "./stewardship-ledger.js";
 import type { DropzoneChannel } from "./universal-dropzone.js";
@@ -78,6 +79,7 @@ export interface OwnerStewardRouteResult {
 }
 
 const RETRY_STRONGER_RE = /^(?:\/retry-stronger|换更强模型重试|重试更强模型|用更强模型重答|换个强模型重来)$/i;
+const SLASH_AIRTOKEN_CMD_RE = /^\s*\/(?:airtoken|at)(?:\s+[\s\S]*)?$/i;
 const OPS_OK_CMD_RE = /^(?:\/ok(?:\s+([a-zA-Z0-9._-]+))?|同意(?:\s+([a-zA-Z0-9._-]+))?)[\s。.！!~～]*$/i;
 const DONE_CMD_RE = /^\/done\s+(.+?)\s*$/i;
 const DONE_NL_RE = /^(?:已完成|办完了|搞定了|已办完)\s*[:：]?\s*(.+?)\s*[。！!~～]*$/;
@@ -157,7 +159,16 @@ export class OwnerChannelStewardRouter {
 
     await priorTail;
     try {
-      if (this.opts.steward.handleAirTokenShortcut) {
+      const redlineLeakReply = detectAirTokenSecretLeak(text);
+      if (redlineLeakReply) {
+        return { handled: true, reply: redlineLeakReply };
+      }
+
+      const strictUnifiedMode = Boolean(this.opts.passThroughToUnifiedAgent);
+      if (
+        this.opts.steward.handleAirTokenShortcut &&
+        (!strictUnifiedMode || SLASH_AIRTOKEN_CMD_RE.test(text))
+      ) {
         const atRes = await this.opts.steward.handleAirTokenShortcut(text);
         if (atRes.handled && atRes.reply) {
           return { handled: true, reply: atRes.reply };
@@ -202,7 +213,9 @@ export class OwnerChannelStewardRouter {
         }
       }
 
-      const doneMatch = DONE_CMD_RE.exec(text) || DONE_NL_RE.exec(text) || DONE_ROADMAP_NL_RE.exec(text);
+      const doneMatch = strictUnifiedMode
+        ? DONE_CMD_RE.exec(text)
+        : DONE_CMD_RE.exec(text) || DONE_NL_RE.exec(text) || DONE_ROADMAP_NL_RE.exec(text);
       if (doneMatch && this.opts.steward.completeCommitmentByRef) {
         const refText = String(doneMatch[1] || "").trim();
         if (refText) {

@@ -23,7 +23,7 @@
 | **Wave R1（已完成 ✅）** | **立尺 · 剥离 · 归档** | 1. 保留工作区未提交的微信可用性改动；<br>2. 剥离 4 个存量评测模块出 `src/sugent/` 至 `evals/suites/`；<br>3. 归档 7 个已淘汰/未接线模块及 `packages/dsh-superagent/src` 至 `archive/`；<br>4. 建成架构无关 SOTA Eval 框架（代码评估器 + 二元校准 Judge + Trace 评审台）并产出基线报告。 | `rm -rf dist && npm run verify:sugent` 100% 全绿；`dist/` 零评测/归档残留；`eval:sota` 基线诚实锁定阻塞不变量与 Wave R2 靶标。 |
 | **Wave R2（已完成 ✅）** | **真·一脑归核（退役 `StewardLlmAgent`）** | 1. 将 [`steward-llm-agent.ts`](../../archive/sugent-legacy/src/steward-llm-agent.ts) 与专属单测归档至 `archive/sugent-legacy/`，干净重编 `dist/` 零残留；<br>2. 扩展 `dsh-runtime/plugins/amb-steward-fleet.mjs` 与 `executeDshStewardFleetOp`，补齐 `wechat_envoy`、`concierge_messages`、`read_authorized_file`、`manage_goals`、`airtoken_ops`、`model_routing`、`search_web_brief`、`delegate_local_task`；<br>3. 收口 `OwnerChannelStewardRouter` 为 `passThroughToUnifiedAgent: true` 0-Token 快捷入口，全渠道直入单进程原生 `@deepseek-ai/dsh`；`App`/`BotRuntime` 统一 `upstream()` 并设 `!isGroup && isOwner` `ownerChatHooks` / `stewardContextBrief` 严隔离；<br>4. 兼容非 SSE `OpenAICompatClient.streamChat` 并以真 DSH Worker（Electron Node-24 ABI）打通 >4 轮工具闭环。 | 同一套 `eval:sota --strict-target` 黑盒测试中，微信多模态透传（`S4`）与 6 轮工具链（`S5`）从 `FAIL` 转为 `PASS`（`architecture_debt: 2 -> 0`），`blocking_invariant` 保持 100% PASS。 |
 | **Wave R3（已完成 ✅）** | **肢解上帝类 · 单飞调度 · 直连 `atlas.db`** | 1. 将 [`steward-host-service.ts`](../../src/sugent/steward-host-service.ts)（`6,110` 行 → `1,470` 行薄装配根，减幅 `75.9%`）拆解为 `src/sugent/host/` 8 个职责域文件（`131`–`891` 行，全量 `<1,500` 行）；<br>2. 以 [`UnifiedPulseScheduler`](../../src/sugent/host/unified-pulse-scheduler.ts) 合一 [`App`](../../src/app.ts) 内 4 路重叠定时器为单计时器单飞调度；<br>3. `opts.knowledgeGraph` 转为可选，`trustKgStats` 与园丁激活边直查 `atlas.db`（`atlas_edges`），`AtlasHostStateStore` 收编 6 份宿主散落 JSON 至 `atlas_kv_store`（零散落 `.json` 落盘并保留只读首迁回退）。 | 单文件全部 `< 1,500` 行；[`sugent-r3-consolidation.unit.test.ts`](../../test/sugent-r3-consolidation.unit.test.ts) 与 `test:sugent`（`103/103`, `459/459`）、`eval:sota --strict-target`、`eval:memory`、`eval:p10`、`verify:sugent` 全绿。 |
-| **Wave R4** | **去正则化 & 14 天纯实盘磨刀** | 1. 仅保留 `0o400` 信封、`M1–M5` 金丝雀断言、群非 `@` 禁言、密钥/预算熔断 4 道确定性红线；<br>2. 清理脆弱中文启发式正则，将语气与理解交还模型 + 精炼 Prompt；<br>3. 14 天真实微信/舰队实盘吃狗粮并用 `eval:discover` 标注修正。 | 连续 14 天实盘零越权事故，Rogan-Gladen 校正后对话质量通过率持续提升。 |
+| **Wave R4（代码与评测闭环已就绪 ✅ · 进入 14 天实盘磨刀窗）** | **去正则化 & 14 天纯实盘磨刀** | 1. 在 [`deterministic-redlines.ts`](../../src/sugent/deterministic-redlines.ts) 固化 4 道确定性安全红线（`0o400` 信封、`M1–M5` 金丝雀断言、群非 `@` 禁言与反乒乓静音、密钥/预算熔断）；<br>2. 收紧 [`OwnerChannelStewardRouter`](../../src/sugent/owner-channel-steward-router.ts) 与 `tryHandleDeterministicOwnerTurn` 启发式正则，让自然语言（`"把..."`/`"同意..."`/`"airtoken..."`）100% 直通 unified DSH，保留离线退路与移动语音 `"同意。"`，并用 [`classifyDuoContextRelevance`](../../src/sugent/panoramic-confidant.ts) + `【当前待拍板事项】` 精炼 [`buildOwnerAgentBrief`](../../src/sugent/host/memory-and-duo-domain.ts)；<br>3. 落地 SOTA `S6` 黑盒场景与 `eval:dogfood` 14 天实景观测/Discovery `patterns.json` 闭环。 | `S6_NATURAL_LANGUAGE_NO_REGEX_HIJACK` PASS，`eval:sota --strict-target` 0 架构债，`eval:dogfood` GREEN（`1/14 天`），开启连续 14 天实盘零越权观测窗。 |
 
 ---
 ## 三、SOTA 黑盒评测体系规范（`evals/` 独立层）
@@ -87,3 +87,17 @@
 | **`App` 脉冲定时调度器** | 4 路重叠定时器 (`setInterval` + 3 `setTimeout`) | **1 路 [`UnifiedPulseScheduler`](../../src/sugent/host/unified-pulse-scheduler.ts)** | 单计时器 + 单飞锁 + 动态承诺唤醒重算，消除慢 I/O 并发重入 |
 | **`atlas.db` 与散落 JSON 存储** | `knowledgeGraph` 必填 + 6 份宿主 JSON 散落文件 | **`knowledgeGraph` 可选 + `AtlasHostStateStore`** | `trustKgStats` 与园丁激活边直查 `atlas_edges`；6 份状态收编 `atlas_kv_store`（零新 `.json` 写盘 + 首迁只读回退） |
 | **工程与评测门禁全套** | `102` 文件 `455` 用例 | **`103` 文件 `459` 用例 全绿** | [`sugent-r3-consolidation.unit.test.ts`](../../test/sugent-r3-consolidation.unit.test.ts)(4/4) + `eval:sota --strict-target`(0 架构债) + `eval:memory` + `eval:p10` + `verify:sugent` + `docs:check` |
+
+
+---
+
+## 七、Wave R4 实施验收回执（四道安全红线 · 去正则收口 · 14 天 Dogfooding 引擎）
+
+- **SOTA Eval 验收报告**：[`2026-12-03-r4-deregex-and-dogfood-sota-eval-report.md`](../../research/2026-12-03-r4-deregex-and-dogfood-sota-eval-report.md)（`--strict-target` 退出码 `0`）。
+
+| 指标维度 | Wave R3 收口 | **Wave R4 实施** | 变化说明 |
+| :--- | :---: | :---: | :--- |
+| **四道确定性安全红线 (`deterministic-redlines.ts`)** | 分散于多处校验 | **显式固化 4 项** | `R1` `0o400` 安全信封、`R2` `M1–M5` 金丝雀/主体隔离、`R3` 群非 `@` 禁言与反乒乓静音、`R4` 内联密钥/助记词拦截与预算熔断 |
+| **渠道路由与主机层去正则化** | `"把..."`/`"airtoken..."`/宽泛中文确认易劫持 | **自然语言 100% 直达 DSH** | [`OwnerChannelStewardRouter`](../../src/sugent/owner-channel-steward-router.ts) 入口前置 `R4` 密钥拦截并放行 `"把..."`/`"同意..."`/`"airtoken..."`；[`buildOwnerAgentBrief`](../../src/sugent/host/memory-and-duo-domain.ts) 经 [`classifyDuoContextRelevance`](../../src/sugent/panoramic-confidant.ts) 防歪楼并按需注入 `【当前待拍板事项】` |
+| **SOTA 黑盒 `S6` 与 14 天 Dogfooding 引擎** | `S1–S5` + 静态基线 | **`S1–S6` 全绿 + `eval:dogfood`** | 新增 `S6_NATURAL_LANGUAGE_NO_REGEX_HIJACK`、`evalNoHeuristicHijackAndRedlineIntact` 与 [`dogfood-soak-tracker.ts`](../../evals/dogfood/dogfood-soak-tracker.ts)（已落盘第 `1/14` 天 `GREEN` 台账 [`dogfood_ledger.json`](../../evals/data/dogfood/dogfood_ledger.json)） |
+| **工程与评测门禁全套** | `103` 文件 `459` 用例 | **`104` 文件 `464` 用例 全绿** | [`sugent-r4-deregex-and-dogfood.unit.test.ts`](../../test/sugent-r4-deregex-and-dogfood.unit.test.ts)(5/5) + `eval:sota --strict-target`(0 架构债) + `eval:dogfood`(GREEN) + `eval:memory` + `eval:p10` + `verify:sugent` + `docs:check` |

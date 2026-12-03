@@ -891,15 +891,15 @@ export class SugentStewardHostService {
     this.goalScheduler.preemptForInteractiveTurn();
     this.lastOwnerActivityMs = Date.parse(this.nowIsoFn()) || Date.now();
     const trimmedTurn = input.text.trim();
-    if (/^(?:深挖|展开聊聊|深入查查|继续深挖)(?:\s+[\s\S]+)?$/i.test(trimmedTurn)) {
+    if (/^(?:深挖|继续深挖|\/deepdive)(?:\s+[\s\S]+)?$/i.test(trimmedTurn)) {
       const deepRes = await this.autonomousLoop.triggerDeepDiveFromWhisper({ replyText: trimmedTurn, nowIso: this.nowIsoFn() });
       if (deepRes.ok) return { handled: true, intent: "curiosity_deep_dive", reply: deepRes.replyMarkdown };
     }
     const synSnap = this.directorSynergy.getStatusSnapshot();
-    if (Object.keys(synSnap.proxyTrails).length > 0 && /(?:代拍错了|选错了.*先问我|以后这种.*问我|不该替我选|以后先请示)/i.test(trimmedTurn)) {
+    if (Object.keys(synSnap.proxyTrails).length > 0 && /(?:代拍错了|不该替我选|以后先请示)/.test(trimmedTurn)) {
       this.directorSynergy.recordOwnerProxyCorrection({ ownerFeedback: trimmedTurn, nowIso: this.nowIsoFn() });
     }
-    if (synSnap.pendingPauses.length > 0 && /^(?:[1-3]|\/pse\s+[\s\S]+|(?:选|就按|采用)\s*[1-3].*)$/i.test(trimmedTurn)) {
+    if (synSnap.pendingPauses.length > 0 && /^(?:[1-3]|\/pse\s+[\s\S]+)$/i.test(trimmedTurn)) {
       const cleanReply = trimmedTurn.replace(/^\/pse\s+/i, "").trim();
       const resolved = await this.executeDirectorSynergyOp("respond_pause", { replyText: cleanReply });
       if (resolved.ok) {
@@ -907,13 +907,13 @@ export class SugentStewardHostService {
         return { handled: true, intent: "director_pause_reply", reply: `已把你的决策「${pauseObj?.ownerReply ?? cleanReply}」发回「${pauseObj?.projectDisplayName ?? "当前项目"}」原会话继续推进。` };
       }
     }
-    if (synSnap.pendingPauses.length === 0 && synSnap.pendingCompletionReviews.length > 0 && (/^(?:1|确认|验收|验收通过|通过|ok|同意|没问题)[！!。\s]*$/i.test(trimmedTurn) || /^(?:2\s*[:：]?\s*[\s\S]+|(?:打回|驳回|返工|继续改|修改|调整|再改|补一|把|将|请把|改成|加上|去掉|删掉|换用|\/revise)\s*[:：,，-]?\s*[\s\S]+)$/i.test(trimmedTurn))) {
+    if (synSnap.pendingPauses.length === 0 && synSnap.pendingCompletionReviews.length > 0 && (/^(?:1|验收通过)[！!。\s]*$/i.test(trimmedTurn) || /^(?:2\s*[:：]\s*[\s\S]+|\/revise\s+[\s\S]+|(?:打回|返工)\s*[:：]\s*[\s\S]+)$/i.test(trimmedTurn))) {
       const revOut = await this.executeDirectorSynergyOp("respond_completion", { replyText: trimmedTurn });
       if (revOut.ok && typeof revOut.message === "string") {
         return { handled: true, intent: revOut.action === "confirmed" ? "director_completion_confirmed" : "director_completion_revise", reply: revOut.message };
       }
     }
-    if (synSnap.pendingPauses.length === 0 && /^(?:[1-3]|\/auto\s+[1-3]|(?:选|就按|采用)\s*[1-3].*|(?:叫停|别弄了|忽略|取消自驱|暂缓吧)[！!。\s]*)$/i.test(trimmedTurn)) {
+    if (synSnap.pendingPauses.length === 0 && /^(?:[1-3]|\/auto\s+[1-3]|取消自驱|暂缓自驱)[！!。\s]*$/i.test(trimmedTurn)) {
       const autoResolved = await this.autonomousLoop.resolveEscalationReply({ replyText: trimmedTurn, nowIso: this.nowIsoFn() });
       if (autoResolved.handled) return { handled: true, intent: "autonomous_escalation_reply", reply: autoResolved.replyText };
     }
@@ -1389,7 +1389,7 @@ export class SugentStewardHostService {
   buildHolisticOwnerPortraitSnapshot(): HolisticOwnerPortrait { return this.memoryDomainImpl.buildHolisticOwnerPortraitSnapshot(); }
   recallOwnerPanoramicForDsh(query = ""): string { return this.memoryDomainImpl.recallOwnerPanoramicForDsh(query); }
   ingestExternalOwnerTurn(turn: { channel: string; userText: string; assistantReply: string }): void { this.memoryDomainImpl.ingestExternalOwnerTurn(turn); }
-  buildOwnerAgentBrief(conversationId?: string): string { return this.memoryDomainImpl.buildOwnerAgentBrief(conversationId); }
+  buildOwnerAgentBrief(conversationId?: string, userText?: string): string { return this.memoryDomainImpl.buildOwnerAgentBrief(conversationId, userText); }
 
   comprehendSession(input: ArtifactComprehensionInput): Promise<ArtifactComprehensionResult> { return this.directorDomainImpl.comprehendSession(input); }
   dispatchAntigravity(input: Parameters<StewardDirectorAndEdgeDomain["dispatchAntigravity"]>[0]): Promise<DispatchOutcome> { return this.directorDomainImpl.dispatchAntigravity(input); }

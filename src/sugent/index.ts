@@ -87,6 +87,7 @@ export * from "./dialog-threads.js";
 export * from "./decision-hub.js";
 export * from "./host/atlas-host-store.js";
 export * from "./host/unified-pulse-scheduler.js";
+export * from "./deterministic-redlines.js";
 export { canonicalJsonStringify, type ExecutionCompartment } from "./scoped-capability-ifc.js";
 export type { SourceAdapter } from "./sources.js";
 export type { SourceAdapter as EnvironmentSourceAdapter } from "./environment-source-manifest.js";

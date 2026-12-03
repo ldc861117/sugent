@@ -23,7 +23,7 @@ import {
   type GardenerCycleOutput,
   type SleepConsolidationOutput,
 } from "../memory-gardener.js";
-import { buildHolisticOwnerPortrait, type DuoOwnerPanoramicView, type HolisticOwnerPortrait } from "../panoramic-confidant.js";
+import { buildHolisticOwnerPortrait, classifyDuoContextRelevance, type DuoOwnerPanoramicView, type HolisticOwnerPortrait } from "../panoramic-confidant.js";
 import type { RecallChannelFilter } from "../chat-transcript-recall.js";
 import { buildSiliconCharterPrompt, type LoyalDissentAlert, type MindJournalSnapshot, type SiliconSurfaceId } from "../silicon-identity-core.js";
 import type { AtlasEdge, AtlasNode, AtlasPlaneSummary, AtlasRecallResult, EpisodeProvenanceResult, GraphPlaneId, PrincipalId } from "../stereoscopic-atlas.js";
@@ -724,17 +724,18 @@ export class StewardMemoryAndDuoDomain {
     return sections.join("\n\n");
   }
 
-  buildOwnerAgentBrief(conversationId?: string): string {
+  buildOwnerAgentBrief(conversationId?: string, userText?: string): string {
     const snap = this.ctx.ledger.snapshotForCaller("owner_private");
     const anchors = this.getOwnerDuoAnchors();
     const lessons = this.ctx.mindLoop.getCalibratedLessons(4);
+    const loyalDissent = this.ctx.getLastLoyalDissent();
     const charter = buildSiliconCharterPrompt({
       surface: "im_owner",
       activeGoals: snap.goals.filter((g) => g.status === "active").slice(0, 3),
       openCommitments: snap.commitments.filter((c) => c.status === "open").slice(0, 5),
       duoProtectedWindows: anchors.map((a) => `${a.title}: ${a.detail}`),
       calibratedLessons: lessons,
-      loyalDissentSignal: this.ctx.getLastLoyalDissent(),
+      loyalDissentSignal: loyalDissent,
     });
     const guards = snap.guardrails.filter((g) => g.kind === "hard_redline" || g.kind === "tombstone").slice(0, 5);
     const domainNodes = this.ctx.atlas.listRecentNodes({
@@ -743,10 +744,21 @@ export class StewardMemoryAndDuoDomain {
       limit: 4,
     });
     const duoView = this.getOwnerDuoPanoramicView();
+    const trimmedUserText = String(userText ?? "").trim();
+    const duoRelevance = trimmedUserText
+      ? classifyDuoContextRelevance({
+          userText: trimmedUserText,
+          duoProtectedWindows: anchors.map((a) => `${a.title}: ${a.detail}`),
+          activeDuoAgreements: duoView.activeCommitments.map((m) => m.title),
+          loyalDissentKind: loyalDissent?.kind ?? null,
+        })
+      : undefined;
     const parts = [charter];
     if (guards.length) parts.push(`【红线与墓碑】\n${guards.map((g) => `- ${g.statement}`).join("\n")}`);
     if (domainNodes.length) parts.push(`【工程与武器包沉淀 (domain_work)】\n${domainNodes.map((n) => `- [${n.plane}] ${n.name}：${n.summary}`).join("\n")}`);
-    if (duoView.synastrySummary || duoView.crystallizedCrystals.length || duoView.activeCommitments.length) {
+    if (duoRelevance?.mode === "background_silent_ledger") {
+      parts.push(duoRelevance.promptDirective);
+    } else if (duoView.synastrySummary || duoView.crystallizedCrystals.length || duoView.activeCommitments.length) {
       const duoLines: string[] = [];
       if (duoView.synastrySummary) duoLines.push(`- 性格与合盘底色：${duoView.synastrySummary}`);
       for (const c of duoView.crystallizedCrystals.slice(0, 4)) {
@@ -801,6 +813,26 @@ export class StewardMemoryAndDuoDomain {
         return `- ${t.peerDisplayName} (${t.peerId})${dirTag}：对方「${lastPeer.slice(0, 50)}」 / 已回「${lastEnvoy.slice(0, 50)}」`;
       });
       parts.push(`【微信外联最近实况】\n${threadLines.join("\n")}`);
+    }
+    const pendingItems: string[] = [];
+    const synergySnap = this.ctx.directorSynergy.getStatusSnapshot();
+    for (const pause of synergySnap.pendingPauses.slice(0, 2)) {
+      pendingItems.push(
+        `- [导演暂停·pauseId=${pause.pauseId}] ${pause.projectDisplayName}：${pause.question.slice(0, 60)}（可用 steward_fleet(action='director_synergy', subAction='decide_pause', pauseId='${pause.pauseId}', replyText=...) 处理）`,
+      );
+    }
+    for (const review of synergySnap.pendingCompletionReviews.slice(0, 2)) {
+      pendingItems.push(
+        `- [收尾待验收·releaseId=${review.reviewId}] ${review.projectDisplayName}：${review.title.slice(0, 50)}（可用 steward_fleet(action='director_synergy', subAction='approve_completion'|'request_revision', releaseId='${review.reviewId}') 处理）`,
+      );
+    }
+    for (const opsItem of Array.from(this.ctx.getStagedOpsInbox().values()).slice(0, 2)) {
+      pendingItems.push(
+        `- [Ops批件·id=${opsItem.id}] ${opsItem.title}：${(opsItem.summary || "待主理人拍板").slice(0, 50)}（可用 steward_fleet(action='ops_inbox', subAction='approve', approvalId='${opsItem.id}') 或 /ok ${opsItem.id} 处理）`,
+      );
+    }
+    if (pendingItems.length > 0) {
+      parts.push(`【当前待拍板事项】\n${pendingItems.slice(0, 4).join("\n")}`);
     }
     const decisionBrief = conversationId ? this.ctx.getDecisionHub()?.buildThreadDecisionPromptContext(conversationId) : "";
     if (decisionBrief) parts.push(decisionBrief);

@@ -324,3 +324,12 @@
    - 原 `App.start()` 同时维护 `stewardPulseTimer`（`setInterval`）、`commitmentWakeupTimer`（`setTimeout`）、`1500ms` `startupPulseTimer` 以及未托管的 `2000ms` `syncOpsBridgeTick` `setTimeout`，慢 I/O 下存在并发重入与重复同步竞态。收敛为单一单飞定时器后，运行期改约仅置 `pendingReschedule` 并在当前 Tick 完成后统一重算最早唤醒点，`stop()` 可零泄漏撤回全部未决调度。
 3. **直连 `atlas.db` 消除遗留 KG/JSON 盲区**：
    - 补齐此前“仅写入走 `atlasOnly`、读侧仍读旧对象/文件”的两处盲区：① `knowledgeGraph` 在构造参数中改为可选，`trustKgStats` 与 `runGardener` 激活边优先直查 `atlas_edges` SQLite 表，仅当 `0` 行命中时才兼容回退历史 `knowledgeGraph`；② [`AtlasHostStateStore`](../../src/sugent/host/atlas-host-store.ts) 将 `cadence-budget`、`viewed-sessions`、`steward-prefs`、`pulse-state`、`ops-human-commitments-meta`、`ops-remote-snapshot` 全部收敛进 `atlas_kv_store`（namespace `"steward_host"`），支持首次只读迁移历史 JSON 且新实例运行期间零散落 `.json` 写盘。
+
+
+## 2026-12-03 · Wave R4 四道确定性红线固化、去正则直通 unified DSH 与 14 天 Dogfooding 闭环
+
+1. **为什么只在代码里死守 4 条确定性安全红线，把所有开放式中文语义理解交还给 unified DSH**：
+   - 固化 [`STEWARD_FOUR_DETERMINISTIC_REDLINES`](../../src/sugent/deterministic-redlines.ts)：① `0o400` 只读安全信封（`R1`）、② `M1–M5` 金丝雀防泄与主体权限门禁（`R2`）、③ 群聊非 `@` 禁言与 10 分钟反乒乓静音（`R3`）、④ 内联密钥/助记词截断与预算熔断（`R4`）。其余如 `"把..."` / `"同意..."` / `"已完成..."` / `"帮我看下 airtoken"` 全部停止正则劫持，直达原生 DSH。
+   - 保留边界兼顾真实生活习惯：在 `OwnerChannelStewardRouter` 入口无条件前置 `detectAirTokenSecretLeak`（`R4` 无论离线在线零放行），显式 `/airtoken`、`/done`、`/ok` 以及手机端无法输入斜杠的纯语音独立 `"同意。"`（且仅当 `stagedOpsInbox` 有单条常规批件时生效）继续保持 0-Token 秒回；含后置语义的自然语言句式（`"同意先按方案A推进"`）100% 透传模型，结合 [`buildOwnerAgentBrief`](../../src/sugent/host/memory-and-duo-domain.ts) 按需注入 `【当前待拍板事项】` 与 [`classifyDuoContextRelevance`](../../src/sugent/panoramic-confidant.ts) 场合纪律完成精准推理。
+2. **S6 黑盒验收 + 14 天 Dogfooding 台账闭环**：
+   - 新增 [`S6_NATURAL_LANGUAGE_NO_REGEX_HIJACK`](../../evals/core/blackbox-runner.ts) 与 `evalNoHeuristicHijackAndRedlineIntact` 确定性评测，并在 [`dogfood-soak-tracker.ts`](../../evals/dogfood/dogfood-soak-tracker.ts) 建立 `npm run eval:dogfood` 每日巡检（联动 `S1–S6`、Rogan-Gladen Judge 校准、`eval:discover` `annotations.jsonl` / `patterns.json` 与四条红线一票否决机制），[`dogfood_ledger.json`](../../evals/data/dogfood/dogfood_ledger.json) 已记录第 `1/14` 天 `GREEN`。

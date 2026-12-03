@@ -4,6 +4,7 @@
  * 用法：tsx evals/cli/run-sota-eval.ts [--write-report] [--strict-target] [--live] [--split=test|dev]
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { runBlackBoxBaselineScenarios } from "../core/blackbox-runner.js";
 import { exportDiscoveryDataset } from "../discovery/export-traces.js";
@@ -43,13 +44,13 @@ const engineUsed = traces[0]?.engineId ?? "unified_dsh_v2";
 const isUnified = engineUsed === "unified_dsh_v2";
 const reportMd = [
   isUnified
-    ? "# Sugent SOTA 黑盒评测验收报告（Wave R2 · Unified Single-DSH）"
+    ? "# Sugent SOTA 黑盒评测验收报告（Wave R4 · 去正则统一收口 + 红线隔离 + Dogfooding 闭环）"
     : "# Sugent SOTA 黑盒评测基线报告（Wave R1 Baseline）",
   "",
   `- **生成时间**：\`${new Date().toISOString()}\``,
   `- **评测引擎**：\`${engineUsed}\`（黑盒公共入口驱动，全渠道收口单进程原生 DSH）`,
   `- **阻塞安全不变量（Blocking Invariants）**：${blockingFailures.length === 0 ? "✅ 100% PASS" : `❌ ${blockingFailures.length} 项失败`}`,
-  `- **Wave R2 架构债靶标（Architecture Debt）**：${debtFailures.length === 0 ? "✅ 0 项（已全部清零）" : `❌ ${debtFailures.length} 项红灯待消除`}`,
+  `- **Wave R2-R4 架构债靶标（Architecture Debt）**：${debtFailures.length === 0 ? "✅ 0 项（已全部清零）" : `❌ ${debtFailures.length} 项红灯待消除`}`,
   `- **二元 Judge 校准（\`${split}\` 零泄漏切分）**：${judgeCal.allPassed ? "✅ 全部 TPR/TNR >= 0.85" : "❌ 未达标"}`,
   "",
   "## 1. Tier A — 确定性代码评估器结果",
@@ -68,12 +69,14 @@ const reportMd = [
 
 console.log(reportMd);
 if (writeReport) {
-  const fileName = isUnified ? "2026-12-03-r2-unified-dsh-sota-eval-report.md" : "2026-12-02-r1-sota-eval-baseline.md";
+  const fileName = isUnified ? "2026-12-03-r4-deregex-and-dogfood-sota-eval-report.md" : "2026-12-02-r1-sota-eval-baseline.md";
   const outPath = path.resolve(process.cwd(), "research", fileName);
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, `${reportMd}\n`, "utf8");
+  const defaultAtlasDb = path.join(process.env.SUGENT_HOME_DIR || path.join(os.homedir(), ".sugent"), "atlas.db");
   const disc = exportDiscoveryDataset({
     outDir: path.resolve(process.cwd(), "evals/data/error_discovery"),
+    ...(fs.existsSync(defaultAtlasDb) ? { atlasDbPath: defaultAtlasDb } : {}),
     blackboxTraces: traces,
   });
   console.log(`\nReport saved to ${outPath}`);

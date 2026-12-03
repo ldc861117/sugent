@@ -3,29 +3,29 @@ status_version: 1
 project: sugent
 review_state: pending_review
 updated_by: agent@local-mac
-updated_at: "2026-12-03T20:41:23+08:00"
+updated_at: "2026-12-03T21:12:00+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
 
 ## 阶段目标
 
-完成Wave R3收口并准备R4磨刀
+完成 R1-R4 归核收口并开启 14 天实盘磨刀
 
 ## 最近完成
 
-- **Wave R3 上帝类拆解与单飞调度收口**：将 [`steward-host-service.ts`](src/sugent/steward-host-service.ts) 从 `6,110` 行薄化为 `1,470` 行装配根（`-75.9%`），沉淀 `src/sugent/host/` 8 个职责域文件（`131`–`891` 行，全量 `<1,500` 行）；[`UnifiedPulseScheduler`](src/sugent/host/unified-pulse-scheduler.ts) 将 [`src/app.ts`](src/app.ts) 4 路重叠脉冲定时器合一为单飞调度循环。
-- **存储直连 `atlas.db` 与散落 JSON 清零**：`knowledgeGraph` 正式改为可选，[`AtlasHostStateStore`](src/sugent/host/atlas-host-store.ts) 直查 `atlas_edges`（`trustKgStats` / 园丁激活边）并将 6 份宿主状态持久化收敛至 `atlas_kv_store`（`steward_host` 命名空间），保留历史 JSON 首迁只读回退且运行零散落 `.json` 写盘。
-- **全量回归与多维度评测全绿**：[`sugent-r3-consolidation.unit.test.ts`](test/sugent-r3-consolidation.unit.test.ts)（4/4）、`npm run test:sugent`（`103/103` 文件、`459/459` 用例）、`eval:sota --strict-target`、`eval:memory`、`eval:p10` 与 `verify:sugent` 全部 PASS，且前序 `refactor/core-consolidation`（R1+R2）已推送远端。
+- **Wave R4 四道确定性安全红线与去正则化直通**：在 [`deterministic-redlines.ts`](src/sugent/deterministic-redlines.ts) 固化 `0o400` 信封、`M1-M5` 金丝雀/主体隔离、群非 `@`/反乒乓静音、密钥/预算熔断 4 道硬红线；收紧 [`OwnerChannelStewardRouter`](src/sugent/owner-channel-steward-router.ts) 与 `tryHandleDeterministicOwnerTurn` 脆弱中文正则，让 `"把..."`/`"同意..."`/`"airtoken..."` 等自然语言直通 unified DSH，并用 [`classifyDuoContextRelevance`](src/sugent/panoramic-confidant.ts) + `【当前待拍板事项】` 精炼 [`buildOwnerAgentBrief`](src/sugent/host/memory-and-duo-domain.ts)。
+- **S6 黑盒验证与 14 天 Dogfooding 引擎**：新增 `S6_NATURAL_LANGUAGE_NO_REGEX_HIJACK`、`npm run eval:dogfood`（[`dogfood-soak-tracker.ts`](evals/dogfood/dogfood-soak-tracker.ts) + `evals/data/dogfood/dogfood_ledger.json`）与 [`2026-12-03-r4-deregex-and-dogfood-sota-eval-report.md`](research/2026-12-03-r4-deregex-and-dogfood-sota-eval-report.md)。
+- **全量门禁与评测全绿**：`npm run test:sugent`（`104/104` 文件、`464/464` 用例）、`eval:sota -- --strict-target --write-report`（S1–S6 PASS、0 架构债）、`eval:dogfood`（GREEN `1/14 天`）、`eval:memory`、`eval:p10` 与 `verify:sugent` 全绿。
 
 ## 在途
 
-- 无
+- [观察窗·14天] 真实微信主小号与云边舰队日常实盘吃狗粮，结合 `npm run eval:dogfood` 与 `npm run eval:discover` 连续观测 14 天零越权与对话质感回归。
 
 ## 下一步
 
-1. [我] 审阅分支 `refactor/r3-host-and-scheduler-consolidation` 提交锚点，确认后推送远端并发起 PR 合入
-2. [AI] 待主理人确认后启动 Wave R4：收敛脆弱启发式正则并进入 14 天实盘吃狗粮
+1. [我] 审阅分支 `refactor/r3-host-and-scheduler-consolidation`（R3+R4）提交，确认后推送远端并合入 PR，开启 14 天真实日常实盘磨刀
+2. [AI] 在 14 天实盘观察窗内根据 Discovery `patterns.json` 异常样本持续微调 Prompt 与二元 Judge 校准
 
 ## 卡点
 

@@ -713,7 +713,14 @@ export class App {
       access: this.access,
       conciergeIntercept: (ev) => this.conciergeBridge.interceptRuntimeReply(ev),
       ownerChatHooks: {
-        systemBrief: (ev, convId) => (isOwnerInbound(ev) ? this.stewardService.buildOwnerAgentBrief(convId) : ""),
+        systemBrief: (ev, convId) => {
+          if (!isOwnerInbound(ev)) return "";
+          const userText = ev.parts
+            .filter((p): p is Extract<typeof p, { type: "text" }> => p.type === "text")
+            .map((p) => p.text)
+            .join(" ");
+          return this.stewardService.buildOwnerAgentBrief(convId, userText);
+        },
         onTurnCompleted: (ev, userText, assistantReply) => {
           if (isOwnerInbound(ev)) {
             this.stewardService.ingestExternalOwnerTurn({ channel: ev.channel, userText, assistantReply });
