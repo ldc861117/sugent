@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { App } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import type { SugentBrokerClaims } from "../src/sugent/auth-broker-contract.js";
-import { verifyDuoFederationContract } from "../src/sugent/duo-federation-contract.js";
+import { verifyDuoFederationContract } from "../evals/suites/duo-federation-contract.js";
 import { DuoStewardCrystallizer } from "../src/sugent/duo-steward-crystallizer.js";
 import { SugentKnowledgeGraph } from "../src/sugent/knowledge-graph.js";
 import { LocalBudgetLedger } from "../src/sugent/local-budget.js";
@@ -411,11 +411,14 @@ describe("Wave P5 Lane E (P5.5): Duo Auto-Candidate, M3 Protected Window, Full-L
     expect(host.mindLoop.getMindJournalSnapshot().counts.falsified).toBe(1);
 
     // 2. Plane-aware Dropzone advise & 3s WeChat forwarded briefing hit domain_work:contract-guard + self_core tombstone
-    host.runContractGuardPack({
-      inquiryId: "inq-huadong-01",
-      counterparty: "华东精密刘总",
-      rawContractText: "结算账期为 90 天净账期，含无上限连带赔偿条款",
-      requestedPaymentDays: 90,
+    host.ingestDomainWorkNode({
+      id: "contract:review:inq-huadong-01",
+      projectKey: "contract-guard",
+      kind: "tombstone",
+      stratum: "crystallized_wisdom",
+      name: "合同审校 华东精密刘总 (block)",
+      summary: "触发护栏: 结算账期 90 天超限，含无上限连带赔偿条款",
+      tags: ["contract_guard", "block"],
     });
 
     const dropAdvise = await host.submitDropzone({

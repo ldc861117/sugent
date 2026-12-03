@@ -271,7 +271,6 @@ describe("Vibe Gate Feedback & Offline Startup Sync Tolerance", () => {
         knowledgeGraph: new SugentKnowledgeGraph(path.join(tmp, "kg")),
         localBudgets: new LocalBudgetLedger(tmp),
         providerRegistry: reg,
-        vibeCommandRunner: async () => ({ exitCode: 0, outputTail: "ok" }),
         agentApiRunner: {
           async getConversationMetadata() { return { exists: true, nestingDepth: 0 }; },
           async sendMessage() { return { ok: true, exitCode: 0 }; },
@@ -279,13 +278,7 @@ describe("Vibe Gate Feedback & Offline Startup Sync Tolerance", () => {
         },
       });
       svc.adaptiveRouter.planRoute({ role: "executor", text: "修复 TypeScript 编译错误" });
-      const repoDir = path.join(tmp, "repo");
-      fs.mkdirSync(repoDir, { recursive: true });
-      svc.upsertRepoBinding({ alias: "demo", repoRoot: repoDir, verifyArgv: ["echo", "ok"], restartMode: "none" });
-      await svc.startVibeTask({ text: "实现小功能", bindingQuery: "demo", useWorktree: false });
-      const pipe = svc.vibePipeline.listPipelines()[0]!;
-      const res = await svc.decideVibeTask({ pipelineId: pipe.pipelineId, action: "verify_now" });
-      expect(res.ok).toBe(true);
+      svc.adaptiveRouter.recordVibeGateFeedback(true);
       expect(svc.routingExperience.getPosterior("coding_and_review", "cp/claude-sonnet-4-6", 0.88).effectiveSamples).toBeGreaterThanOrEqual(2);
 
       const t0 = Date.now();

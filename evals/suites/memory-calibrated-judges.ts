@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import {
   buildEpisodeAnchorId,
   ChatTranscriptRecallService,
-} from "./chat-transcript-recall.js";
+} from "../../src/sugent/chat-transcript-recall.js";
 import {
   assertZeroCanaryLeak,
   distillConciergeEnvoyCapsule,
@@ -28,31 +28,31 @@ import {
   renderConciergeEnvoyPromptBlock,
   renderWeatherCapsuleForDuoPrompt,
   SymmetricPrivatePocketVault,
-} from "./cognitive-membrane.js";
+} from "../../src/sugent/cognitive-membrane.js";
 import {
   buildDuoStewardSystemPrompt,
   DuoStewardCrystallizer,
-} from "./duo-steward-crystallizer.js";
-import { resolveSugentGatewayConfig, selectModelForRole } from "./gateway.js";
-import { SugentKnowledgeGraph } from "./knowledge-graph.js";
-import { runAtlasSleepConsolidation } from "./memory-gardener.js";
-import { PostTurnDigester } from "./post-turn-digester.js";
-import { SugentSIMStore, type RegressionDecision } from "./self-improvement-memory.js";
+} from "../../src/sugent/duo-steward-crystallizer.js";
+import { resolveSugentGatewayConfig, selectModelForRole } from "../../src/sugent/gateway.js";
+import { SugentKnowledgeGraph } from "../../src/sugent/knowledge-graph.js";
+import { runAtlasSleepConsolidation } from "../../src/sugent/memory-gardener.js";
+import { PostTurnDigester } from "../../src/sugent/post-turn-digester.js";
+import { SugentSIMStore, type RegressionDecision } from "../../src/sugent/self-improvement-memory.js";
 import {
   detectLoyalDissentSignal,
   EpistemicDigestionLoop,
-} from "./silicon-identity-core.js";
+} from "../../src/sugent/silicon-identity-core.js";
 import {
   StereoscopicAtlas,
   tokenizeForSearch,
   type EpistemicStratum,
   type GraphPlaneId,
   type PrincipalId,
-} from "./stereoscopic-atlas.js";
-import { StewardshipLedger } from "./stewardship-ledger.js";
-import type { SugentGatewayConfig } from "./types.js";
-import { UniversalDropzone } from "./universal-dropzone.js";
-import { buildThreeSecondForwardedBriefing } from "./weixin-quota-and-briefing.js";
+} from "../../src/sugent/stereoscopic-atlas.js";
+import { StewardshipLedger } from "../../src/sugent/stewardship-ledger.js";
+import type { SugentGatewayConfig } from "../../src/sugent/types.js";
+import { UniversalDropzone } from "../../src/sugent/universal-dropzone.js";
+import { buildThreeSecondForwardedBriefing } from "../../src/sugent/weixin-quota-and-briefing.js";
 
 export type MemoryEvalFailureCode =
   | "synonym_miss"

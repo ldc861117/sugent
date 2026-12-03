@@ -10,8 +10,8 @@ import {
   parseBinaryJudgeResponse,
   replayGoldenMemoryTraces,
   runCalibratedMemoryJudges,
-} from "../src/sugent/memory-calibrated-judges.js";
-import { runMemoryCapabilityBenchmark } from "../src/sugent/memory-capability-eval.js";
+} from "../evals/suites/memory-calibrated-judges.js";
+import { runMemoryCapabilityBenchmark } from "../evals/suites/memory-capability-eval.js";
 
 const MOCK_BYOK_URL = ["http:", "", "127.0.0.1:45199", "v1"].join("/");
 

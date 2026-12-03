@@ -152,15 +152,10 @@ import {
   type DropzoneChannel,
   type DropzoneOutcome,
 } from "./universal-dropzone.js";
-import { HandoffFileBridge, type InboundAttachmentInput, type VibeIngressChannel } from "./handoff-file-bridge.js";
-import { AcpCodingHarness, DualTrackCodingBudget } from "./acp-coding-harness.js";
-import { completeColdStartApprovalDemo, ingestColdStartDrop, probeColdStartReadiness, type ColdStartReadinessReport } from "./cold-start-onboarding.js";
-import { GitRefCheckpointManager } from "./git-checkpoint-and-pr-feed.js";
-import { AntigravityCodingHarness, CodingHarnessRegistry, RepoBindingRegistry, type RepoBindingRecord, type UpsertRepoBindingInput } from "./repo-binding.js";
+import { RepoBindingRegistry, type RepoBindingRecord, type UpsertRepoBindingInput } from "./repo-binding.js";
 import { SafeRelaunchCoordinator, writeBootHealthyStamp, type PostBootNotice } from "./safe-relauncher.js";
 import { LazyDesktopPermissionGate } from "./worktree-and-platform-guard.js";
 import { SugentSIMStore, type SimEditAttempt } from "./self-improvement-memory.js";
-import { VibeCodingPipelineOrchestrator, type CommandExecPort, type VibeNotificationEvent, type VibePipelineRecord } from "./vibe-coding-pipeline.js";
 import { SugentAvatarStudio, type AvatarStudioState } from "./avatar-studio.js";
 import type { AvatarEyeStyle, AvatarMotionPersonality } from "./avatar-rig.js";
 import type { PoseSheetLayoutMode } from "./avatar-pose-rig.js";
@@ -206,17 +201,6 @@ import {
   type IngestForwardedBriefingResult,
   type ThreeSecondForwardedBriefingResult,
 } from "./weixin-quota-and-briefing.js";
-import {
-  WeaponSoakTelemetryLedger,
-  listWeaponPackages,
-  runContractQuoteGuardPack,
-  runIndustrialFdeDiagnosticPack,
-  type CommercialProofSummary,
-  type IndustrialExceptionRecord,
-  type IndustrialFdeDiagnosticResult,
-  type RedlineDiffCard,
-  type WeaponPackageManifest,
-} from "./weapon-packages.js";
 import {
   EdgeTentacleHub,
   confirmRepoStatusMarkdownFile,
@@ -330,7 +314,6 @@ export interface SugentStewardHostServiceOptions {
   llmFetch?: typeof fetch;
   recordUsageUsd?: (usd: number) => void;
   nowIso?: () => string;
-  vibeNotifyChannel?: (ev: VibeNotificationEvent) => Promise<void> | void;
   requestRelaunchQuit?: () => void;
   hotUpdatePort?: {
     getStatus: () => Record<string, unknown>;
@@ -340,7 +323,6 @@ export interface SugentStewardHostServiceOptions {
     rollbackSlot: () => Promise<Record<string, unknown>>;
     factoryReset: () => Promise<Record<string, unknown>>;
   };
-  vibeCommandRunner?: CommandExecPort;
   delegateLocalTask?: (input: LocalTaskDelegationInput) => Promise<LocalTaskDelegationResult>;
   opsBridge?: OpsBridgeClient;
   chatRecall?: ChatTranscriptRecallService;
@@ -470,7 +452,7 @@ export interface StewardWorkbenchSnapshot {
   recentDrops: RecentDropRecord[];
   vibeCoding: {
     bindings: RepoBindingRecord[];
-    pipelines: VibePipelineRecord[];
+    pipelines: unknown[];
     lastBootNotice?: PostBootNotice;
   };
   capabilities: CapabilityAwarenessSnapshot;
@@ -675,13 +657,8 @@ export class SugentStewardHostService {
   readonly mcpServer: SugentStewardMcpServer;
   readonly llmAgent: StewardLlmAgent<StewardWorkbenchSnapshot>;
   readonly repoBindings: RepoBindingRegistry;
-  readonly fileBridge: HandoffFileBridge;
   readonly relauncher: SafeRelaunchCoordinator;
-  readonly codingHarnesses: CodingHarnessRegistry;
-  readonly dualTrackCodingBudget: DualTrackCodingBudget;
-  readonly gitCheckpoints: GitRefCheckpointManager;
   readonly desktopPermissions: LazyDesktopPermissionGate;
-  readonly vibePipeline: VibeCodingPipelineOrchestrator;
   readonly capabilityAwareness: CapabilityAwarenessEngine;
   readonly authorizedFiles: AuthorizedFileReader;
   readonly avatarStudio: SugentAvatarStudio;
@@ -692,7 +669,6 @@ export class SugentStewardHostService {
   readonly powerGuard: PowerSaveBlockerController;
   readonly offlineVault: E2eeOfflineDigestVault;
   readonly weixinQuotaGuard: WeixinAdaptiveQuotaGuard;
-  readonly weaponSoakLedger: WeaponSoakTelemetryLedger;
   readonly edgeHub: EdgeTentacleHub;
   readonly chatRecall: ChatTranscriptRecallService;
   readonly wechatEnvoyClient: WeChatEnvoySidecarClient;
@@ -886,10 +862,7 @@ export class SugentStewardHostService {
     this.loadViewedWatermarks();
     this.loadPrefs();
     this.repoBindings = new RepoBindingRegistry({ dataDir: opts.dataDir, nowIso: this.nowIsoFn });
-    this.fileBridge = new HandoffFileBridge({ dataDir: opts.dataDir, ledger: this.ledger });
     this.relauncher = new SafeRelaunchCoordinator({ dataDir: opts.dataDir, requestGracefulQuit: opts.requestRelaunchQuit });
-    this.dualTrackCodingBudget = new DualTrackCodingBudget();
-    this.gitCheckpoints = new GitRefCheckpointManager();
     this.desktopPermissions = new LazyDesktopPermissionGate();
     this.desktopPermissions.onAppBoot();
     this.powerGuard = new PowerSaveBlockerController({
@@ -897,7 +870,6 @@ export class SugentStewardHostService {
     });
     this.offlineVault = new E2eeOfflineDigestVault({ dataDir: opts.dataDir });
     this.weixinQuotaGuard = new WeixinAdaptiveQuotaGuard();
-    this.weaponSoakLedger = new WeaponSoakTelemetryLedger(opts.dataDir);
     this.edgeHub = new EdgeTentacleHub({
       dataDir: opts.dataDir,
       edgeTokens: opts.edgeTokens,
@@ -961,27 +933,6 @@ export class SugentStewardHostService {
         await this.handleWeChatEnvoyInbound(ev);
       },
     });
-    this.codingHarnesses = new CodingHarnessRegistry([
-      new AntigravityCodingHarness(this.dispatcher),
-      new AcpCodingHarness({ backend: "claude_code" }),
-      new AcpCodingHarness({ backend: "codex" }),
-      new AcpCodingHarness({ backend: "opencode" }),
-      new AcpCodingHarness({ backend: "pi" }),
-    ]);
-    this.vibePipeline = new VibeCodingPipelineOrchestrator({
-      dataDir: opts.dataDir,
-      bindings: this.repoBindings,
-      fileBridge: this.fileBridge,
-      harnesses: this.codingHarnesses,
-      ledger: this.ledger,
-      suspendedStore: this.suspendedStore,
-      causalLedger: this.causalLedger,
-      relauncher: this.relauncher,
-      commandRunner: opts.vibeCommandRunner,
-      notifyChannel: opts.vibeNotifyChannel,
-      ...(opts.hotUpdatePort ? { requestCoreHotReload: (o) => opts.hotUpdatePort!.reloadCore(o) } : {}),
-      nowIso: this.nowIsoFn,
-    });
     this.capabilityAwareness = new CapabilityAwarenessEngine({
       dataDir: opts.dataDir,
       manifestPath: opts.manifestPath,
@@ -1016,8 +967,6 @@ export class SugentStewardHostService {
       markSessionViewed: (i) => this.markSessionViewed(i),
       bindSelfRepo: (o) => this.bindSelfRepo(o),
       upsertRepoBinding: (i) => this.upsertRepoBinding(i),
-      startVibeTask: (i) => this.startVibeTask(i),
-      decideVibeTask: (i) => this.decideVibeTask(i),
       searchAuthorizedFiles: (i) => this.searchAuthorizedFiles(i),
       readAuthorizedFile: (i) => this.readAuthorizedFile(i),
       handleAirTokenShortcut: (t, d) => (d === "owner_private" ? this.handleAirTokenShortcut(t) : Promise.resolve({ handled: false })),
@@ -1101,8 +1050,6 @@ export class SugentStewardHostService {
         dispatchAntigravity: (i) => this.dispatchAntigravity(i),
         bindSelfRepo: (o) => this.bindSelfRepo(o),
         upsertRepoBinding: (i) => this.upsertRepoBinding(i),
-        startVibeTask: (i) => this.startVibeTask(i),
-        decideVibeTask: (i) => this.decideVibeTask(i),
         searchAuthorizedFiles: (i) => this.searchAuthorizedFiles(i),
         readAuthorizedFile: (i) => this.readAuthorizedFile(i),
         getRoutingDashboard: () => this.getRoutingDashboard(),
@@ -1533,7 +1480,7 @@ export class SugentStewardHostService {
     return this.resolveLiveRoleEndpoint("steward");
   }
 
-  private ingestDomainWorkNode(input: {
+  ingestDomainWorkNode(input: {
     id: string;
     projectKey: string;
     kind: AtlasNode["kind"];
@@ -1754,11 +1701,7 @@ export class SugentStewardHostService {
       ) {
         this.directorSynergy.recordOwnerProxyCorrection({ ownerFeedback: trimmedTurn, nowIso: this.nowIsoFn() });
       }
-      const hasPendingVibe = this.vibePipeline
-        .listPipelines()
-        .some((p) => p.stage === "awaiting_plan_approval" || p.stage === "awaiting_restart_approval");
       if (
-        !hasPendingVibe &&
         synSnap.pendingPauses.length > 0 &&
         /^(?:[1-3]|\/pse\s+[\s\S]+|(?:选|就按|采用)\s*[1-3].*)$/i.test(trimmedTurn)
       ) {
@@ -1773,7 +1716,6 @@ export class SugentStewardHostService {
         }
       }
       if (
-        !hasPendingVibe &&
         synSnap.pendingPauses.length === 0 &&
         synSnap.pendingCompletionReviews.length > 0 &&
         (/^(?:1|确认|验收|验收通过|通过|ok|同意|没问题)[！!。\s]*$/i.test(trimmedTurn) ||
@@ -1792,7 +1734,6 @@ export class SugentStewardHostService {
         }
       }
       if (
-        !hasPendingVibe &&
         synSnap.pendingPauses.length === 0 &&
         /^(?:[1-3]|\/auto\s+[1-3]|(?:选|就按|采用)\s*[1-3].*|(?:叫停|别弄了|忽略|取消自驱|暂缓吧)[！!。\s]*)$/i.test(trimmedTurn)
       ) {
@@ -2122,7 +2063,7 @@ export class SugentStewardHostService {
       recentDrops: this.recentDrops.slice(0, 12),
       vibeCoding: {
         bindings: this.repoBindings.listBindings(),
-        pipelines: this.vibePipeline.listPipelines().slice(0, 12),
+        pipelines: [],
         ...(this.lastBootNotice ? { lastBootNotice: this.lastBootNotice } : {}),
       },
       capabilities: this.capabilityAwareness.snapshot(this.getAuthorizedProjectRoots(scan).length),
@@ -2519,125 +2460,12 @@ export class SugentStewardHostService {
     return { ok, workbench: this.getWorkbench(callerDomain) };
   }
 
-  async startVibeTask(input: {
-    text: string;
-    bindingQuery?: string;
-    channel?: VibeIngressChannel;
-    peerId?: string;
-    filePaths?: string[];
-    attachments?: InboundAttachmentInput[];
-    pullArchiveQuery?: string;
-    allowUnlistedPaths?: boolean;
-    useWorktree?: boolean;
-    callerDomain?: CallerAccessDomain;
-  }): Promise<{ ok: boolean; message: string; needsBindingClarification?: boolean; requiresPathApproval?: boolean; blockedPaths?: string[]; pipeline?: VibePipelineRecord; workbench: StewardWorkbenchSnapshot }> {
-    const mappedPaths: InboundAttachmentInput[] = (input.filePaths ?? []).map((p) => ({ sourcePath: p, name: path.basename(p), originTrust: "owner_direct" }));
-    const res = await this.vibePipeline.startTask({
-      ...input,
-      attachments: [...(input.attachments ?? []), ...mappedPaths],
-    });
-    return { ...res, workbench: this.getWorkbench(input.callerDomain ?? "owner_private") };
-  }
-
-  private recordVibeSimOutcome(pipeline: VibePipelineRecord): void {
-    const passed = pipeline.stage !== "failed" && pipeline.lastVerification?.passed !== false;
-    if (passed) return;
-    const nowIso = this.nowIsoFn();
-    const modelId = this.resolveLiveRoleEndpoint("executor")?.model || "unknown";
-    const failedCheck = pipeline.lastVerification?.checks.find((c) => !c.passed)?.name;
-    this.simStore.recordAttempt(
-      { problemId: `vibe:${pipeline.repoAlias || pipeline.projectKey}`, title: `Vibe 门禁失败: ${pipeline.repoAlias || pipeline.projectKey}` },
-      {
-        attemptId: `sim-vibe-${pipeline.pipelineId}-${Date.now().toString(36)}`,
-        roundId: pipeline.currentRoundId,
-        atIso: nowIso,
-        artifactKind: "skill_md",
-        artifactPathOrId: pipeline.pipelineId,
-        portabilityClass: "threshold_tunable",
-        rationale: `Vibe verification failed (${pipeline.stage})`,
-        hypothesis: "Fix verification gate failure in repository pipeline",
-        accepted: false,
-        revalidationStatus: "verified",
-        outcomeDelta: { predictedOutcomes: ["verify_pass"], fixed: [], missed: [failedCheck || pipeline.stage], ownerRejectedCount: 0, regressionDetected: true },
-        provenance: { modelRole: "executor", resolvedModelId: modelId },
-      },
-    );
-  }
-
-  async decideVibeTask(input: {
-    pipelineId?: string;
-    rawReplyText?: string;
-    action?: "approve" | "revise" | "cancel" | "verify_now" | "relaunch_now";
-    feedback?: string;
-    dryRunRelaunch?: boolean;
-    callerDomain?: CallerAccessDomain;
-  }): Promise<{ ok: boolean; message: string; pipeline?: VibePipelineRecord; workbench: StewardWorkbenchSnapshot }> {
-    const res = await this.vibePipeline.decide(input);
-    if (input.action === "verify_now" && res.pipeline) {
-      this.adaptiveRouter.recordVibeGateFeedback(res.pipeline.stage !== "failed" && res.pipeline.lastVerification?.passed !== false);
-      this.recordVibeSimOutcome(res.pipeline);
-      if (res.pipeline.stage === "completed" || res.pipeline.stage === "awaiting_restart_approval" || res.pipeline.stage === "failed") {
-        this.ingestDomainWorkNode({
-          id: `vibe:pipe:${res.pipeline.pipelineId}`,
-          projectKey: res.pipeline.repoAlias || res.pipeline.projectKey,
-          kind: res.pipeline.stage === "failed" ? "tombstone" : "decision",
-          stratum: res.pipeline.stage === "failed" ? "crystallized_wisdom" : "verified_fact",
-          name: `Vibe ${res.pipeline.repoAlias} (${res.pipeline.stage})`,
-          summary: res.pipeline.requirementText.slice(0, 140),
-          tags: ["vibe_coding", res.pipeline.stage],
-        });
-      }
-    }
-    return { ...res, workbench: this.getWorkbench(input.callerDomain ?? "owner_private") };
-  }
-
-  async advanceVibePipeline(input: {
-    pipelineId?: string;
-    conversationId?: string;
-    extraArtifactPaths?: string[];
-    changedFilesOverride?: string[];
-    callerDomain?: CallerAccessDomain;
-  }): Promise<{ ok: boolean; pipeline?: VibePipelineRecord; workbench: StewardWorkbenchSnapshot }> {
-    const target = input.pipelineId
-      ? this.vibePipeline.getPipeline(input.pipelineId)
-      : this.vibePipeline.listPipelines().find((p) => p.conversationId === input.conversationId);
-    if (!target) return { ok: false, workbench: this.getWorkbench(input.callerDomain ?? "owner_private") };
-    let updated: VibePipelineRecord | undefined;
-    if (target.stage === "planning") {
-      const comp = target.conversationId ? await this.comprehendSession({ conversationId: target.conversationId, projectKey: target.projectKey, title: target.repoAlias }) : undefined;
-      updated = await this.vibePipeline.onHarnessIdle(target.pipelineId, comp);
-    } else if (target.stage === "developing") {
-      updated = await this.vibePipeline.runVerificationAndPackage(target.pipelineId, { extraArtifactPaths: input.extraArtifactPaths, changedFilesOverride: input.changedFilesOverride });
-      if (updated && (updated.stage === "completed" || updated.stage === "awaiting_restart_approval" || updated.stage === "failed" || updated.lastVerification)) {
-        this.adaptiveRouter.recordVibeGateFeedback(updated.stage !== "failed" && updated.lastVerification?.passed !== false);
-        this.recordVibeSimOutcome(updated);
-        this.ingestDomainWorkNode({
-          id: `vibe:pipe:${updated.pipelineId}`,
-          projectKey: updated.repoAlias || updated.projectKey,
-          kind: updated.stage === "failed" ? "tombstone" : "decision",
-          stratum: updated.stage === "failed" ? "crystallized_wisdom" : "verified_fact",
-          name: `Vibe ${updated.repoAlias} (${updated.stage})`,
-          summary: updated.requirementText.slice(0, 140),
-          tags: ["vibe_coding", updated.stage],
-        });
-      }
-    } else {
-      updated = target;
-    }
-    return { ok: Boolean(updated), ...(updated ? { pipeline: updated } : {}), workbench: this.getWorkbench(input.callerDomain ?? "owner_private") };
-  }
-
-  resolveVibeArtifact(pipelineId: string, fileName: string): string | undefined {
-    return this.vibePipeline.resolveSafeArtifactPath(pipelineId, fileName);
-  }
-
   async markBootHealthy(pid: number, version: string): Promise<PostBootNotice | undefined> {
     const nowMs = Date.now();
     writeBootHealthyStamp(this.opts.dataDir, { pid, version, startedAtMs: nowMs, startedAtIso: new Date(nowMs).toISOString() });
     const notice = this.relauncher.reconcilePostBootTransaction(this.nowIsoFn());
     if (notice) {
       this.lastBootNotice = notice;
-      await this.vibePipeline.reconcileBootOutcome(notice);
     }
     return notice;
   }
@@ -3979,34 +3807,6 @@ export class SugentStewardHostService {
     };
   }
 
-  getColdStartStatus(): ColdStartReadinessReport {
-    return probeColdStartReadiness({
-      ledger: this.ledger,
-      hasLiveLlm: this.hasLiveLlmEndpoint(),
-    });
-  }
-
-  ingestColdStart(input: { folderPath?: string; forwardedText?: string; partition?: ContextPartition }) {
-    return ingestColdStartDrop({
-      ledger: this.ledger,
-      suspendedStore: this.suspendedStore,
-      ...(input.folderPath ? { folderPath: input.folderPath } : {}),
-      ...(input.forwardedText ? { forwardedText: input.forwardedText } : {}),
-      ...(input.partition ? { partition: input.partition } : {}),
-      nowIso: this.nowIsoFn(),
-    });
-  }
-
-  completeColdStartDemo(roundId: string, approved: boolean) {
-    return completeColdStartApprovalDemo({
-      suspendedStore: this.suspendedStore,
-      ledger: this.ledger,
-      roundId,
-      approved,
-      nowIso: this.nowIsoFn(),
-    });
-  }
-
   setPowerGuardMode(mode: PowerGuardMode, durationMs?: number): PowerGuardStatus {
     return this.powerGuard.enable(mode, durationMs !== undefined ? { durationMs } : undefined);
   }
@@ -4378,69 +4178,6 @@ export class SugentStewardHostService {
       });
     }
     return { ok: false, errorCode: `UNKNOWN_ENVOY_ACTION:${String(input.action)}` };
-  }
-
-  listBuiltinWeaponPackages(): WeaponPackageManifest[] {
-    return listWeaponPackages();
-  }
-
-  runIndustrialFdePack(input: {
-    batchId: string;
-    records: IndustrialExceptionRecord[];
-    coworkWorkspaceId?: string;
-    proposerId?: string;
-  }): IndustrialFdeDiagnosticResult {
-    const out = runIndustrialFdeDiagnosticPack({
-      workspaceDir: path.join(this.opts.dataDir, "sugent-weapons", "fde-batches"),
-      batchId: input.batchId,
-      records: input.records,
-      ...(input.coworkWorkspaceId ? { coworkWorkspaceId: input.coworkWorkspaceId } : {}),
-      ...(input.proposerId ? { proposerId: input.proposerId } : {}),
-      nowIso: this.nowIsoFn(),
-    });
-    this.ingestDomainWorkNode({
-      id: `fde:batch:${out.batchId}`,
-      projectKey: "industrial-fde",
-      kind: "decision",
-      stratum: "verified_fact",
-      name: `FDE 批次 ${out.batchId} (${out.severity})`,
-      summary: `热点工位: ${out.summary.hotspotStations.join("、") || "无"}；总停机 ${out.summary.totalDowntimeMinutes} 分钟；SLA 超期 ${out.summary.slaBreachCount} 项`,
-      tags: ["weapon_pack", "fde", out.severity],
-    });
-    return out;
-  }
-
-  runContractGuardPack(input: {
-    inquiryId: string;
-    counterparty: string;
-    rawContractText: string;
-    quotedUnitPrice?: number;
-    requestedPaymentDays?: number;
-  }): RedlineDiffCard {
-    const card = runContractQuoteGuardPack({
-      workspaceDir: path.join(this.opts.dataDir, "sugent-weapons", "contract-reviews"),
-      inquiryId: input.inquiryId,
-      counterparty: input.counterparty,
-      rawContractText: input.rawContractText,
-      ...(input.quotedUnitPrice !== undefined ? { quotedUnitPrice: input.quotedUnitPrice } : {}),
-      ...(input.requestedPaymentDays !== undefined ? { requestedPaymentDays: input.requestedPaymentDays } : {}),
-      ledger: this.ledger,
-      nowIso: this.nowIsoFn(),
-    });
-    this.ingestDomainWorkNode({
-      id: `contract:review:${card.inquiryId}`,
-      projectKey: "contract-guard",
-      kind: card.verdict === "block" ? "tombstone" : "decision",
-      stratum: "crystallized_wisdom",
-      name: `合同审校 ${card.counterparty} (${card.verdict})`,
-      summary: `触发护栏: ${card.triggeredGuardrails.join("；") || "无"}${card.paymentTermBreach ? `；账期超限 ${card.paymentTermBreach.requestedDays}天` : ""}`,
-      tags: ["weapon_pack", "contract_guard", card.verdict],
-    });
-    return card;
-  }
-
-  getWeaponSoakProof(targetSoakDays = 14): CommercialProofSummary {
-    return this.weaponSoakLedger.exportCommercialProofSummary(targetSoakDays);
   }
 
   async handleAirTokenShortcut(text: string): Promise<{ handled: boolean; reply?: string }> {

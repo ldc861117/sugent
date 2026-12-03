@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { App } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
-import { runMemoryCapabilityBenchmark } from "../src/sugent/index.js";
+import { runMemoryCapabilityBenchmark } from "../evals/suites/memory-capability-eval.js";
 
 const MOCK_API_BASE = ["http:", "", "127.0.0.1:43199", "v1"].join("/");
 const MOCK_WEIXIN_BASE = ["http:", "", "127.0.0.1:9"].join("/");
@@ -96,14 +96,19 @@ describe("Wave P4 Quantitative Capability Benchmark & Multi-Day Host Lifecycle",
       title: "Omega 采购历史底价与账期",
       metadata: { counterparty: "Omega 采购", floorPrice: 500000, maxPaymentDays: 30 },
     });
-    const contractCard = ctx.app.stewardService.runContractGuardPack({
-      inquiryId: "inq-day1-omega",
-      counterparty: "Omega 采购",
-      rawContractText: "对方要求采购单价 38 万元，净账期 Net 90 天，并包含无限连带责任。",
-      quotedUnitPrice: 380000,
-      requestedPaymentDays: 90,
+    const briefing = ctx.app.stewardService.briefForwardedWeixinChat({
+      rawForwardedText: "Omega 采购: 要求采购单价 38 万元，净账期 Net 90 天。",
     });
-    expect(contractCard.verdict).toBe("block");
+    expect(briefing.triggeredRedlines.length).toBeGreaterThan(0);
+    ctx.app.stewardService.ingestDomainWorkNode({
+      id: "contract:review:inq-day1-omega",
+      projectKey: "contract-guard",
+      kind: "tombstone",
+      stratum: "crystallized_wisdom",
+      name: "合同审校 Omega 采购 (block)",
+      summary: "触发护栏: Omega 采购单价 38 万元低于 50 万底价，净账期 Net 90 天超限",
+      tags: ["contract_guard", "block"],
+    });
 
     ctx.app.stewardService.mindLoop.recordJudgment({
       topicKey: "omega-net90-pitch",

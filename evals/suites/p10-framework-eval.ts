@@ -24,7 +24,7 @@ import {
   evaluateCompartmentFlow,
   sanitizeDevOpsLessonForDomainWork,
   type ExecutionCompartment,
-} from "./scoped-capability-ifc.js";
+} from "../../src/sugent/scoped-capability-ifc.js";
 import {
   CompartmentBoundaryError,
   EnvironmentSourceStore,
@@ -36,7 +36,7 @@ import {
   type ChangesPageResponse,
   type DerivedWriteBackPatch,
   type SourceManifest,
-} from "./environment-source-manifest.js";
+} from "../../src/sugent/environment-source-manifest.js";
 import {
   DeterministicFanInReconciler,
   GoalPersistentScheduler,
@@ -47,7 +47,7 @@ import {
   runIdempotentDerivedWriteBack,
   type DerivedWriteBackRecordInput,
   type StageDeltaBatchInput,
-} from "./parallel-goal-reconciler.js";
+} from "../../src/sugent/parallel-goal-reconciler.js";
 
 // ============================================================================
 // 1. Seeded PRNG & Deterministic Text / Taint Analysis Helpers

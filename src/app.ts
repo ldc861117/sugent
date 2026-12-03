@@ -511,23 +511,6 @@ export class App {
         }
         this.desktop?.notifyCompanion?.({ kind: "studio_updated", at: Date.now() });
       },
-      vibeNotifyChannel: async (ev) => {
-        for (const [key, ch] of this.channels) {
-          if ((ev.channel === "weixin" || ev.channel === "sugent_app") && ch.weixin) {
-            await ch.weixin.notifyOwner(ev.text);
-            const ownerUser = this.store.getWeixinAccount(key)?.ownerUserId;
-            if (ownerUser) {
-              for (const m of ev.inlineMedia) {
-                void this.outbox.send({ id: `vibe:${ev.pipelineId}:${m.sha256.slice(0, 12)}`, botId: "default", account: key, channel: "weixin", peerId: ownerUser, kind: "file", body: { path: m.absolutePath, name: m.fileName } });
-              }
-            }
-          }
-          if ((ev.channel === "feishu" || ev.channel === "sugent_app") && ch.feishu) {
-            const ownerPeer = ev.peerId || this.access.owner(key, "feishu")?.peerId;
-            if (ownerPeer) ch.feishu.notify(ownerPeer, ev.text);
-          }
-        }
-      },
     });
     this.conciergeBridge.attachLedger(this.stewardService.ledger);
     this.conciergeBridge.attachMindLoop(this.stewardService.mindLoop);

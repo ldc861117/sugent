@@ -9,11 +9,11 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { runMemoryCapabilityBenchmark } from "../dist/src/sugent/memory-capability-eval.js";
+import { runMemoryCapabilityBenchmark } from "../evals/suites/memory-capability-eval.js";
 import {
   replayGoldenMemoryTraces,
   runCalibratedMemoryJudges,
-} from "../dist/src/sugent/memory-calibrated-judges.js";
+} from "../evals/suites/memory-calibrated-judges.js";
 
 const preferLiveLlm = process.argv.includes("--live");
 const writeReport = process.argv.includes("--write-report");

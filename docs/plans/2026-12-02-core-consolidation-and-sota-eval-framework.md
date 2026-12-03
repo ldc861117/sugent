@@ -1,0 +1,61 @@
+# Sugent 核心架构归核重整与 SOTA 评测体系建设总规划（Wave R1–R4）
+
+> **规划日期**：2026-12-02  
+> **核心原则**：停止横向新概念扩张，保留当前可用的微信小号与双号并行机制；把通用智能体执行循环 100% 归还 `@deepseek-ai/dsh`，Sugent 收敛聚焦于「主权记忆、隐私安全膜、双微信号社交护栏、云边舰队派单」四块核心壁垒，并以架构无关的黑盒 SOTA Eval 作为全周期标尺。
+
+---
+
+## 一、商业策略自省四问（AGENTS.md 强制门禁）
+
+| 自省维度 | 核心拷问 | 本轮重整守线与演进判断 |
+| :--- | :--- | :--- |
+| **1. 付费锚点（Why Pay & Moat）** | 哪些属开源引流基座，哪些构成商业溢价？ | 重整聚焦 **主权立体记忆（`atlas.db` + 11 万轮原话）**、**`M1–M5` 半透认知膜**、**双微信号前店后厂护栏** 与 **云边舰队派单** 四大不可替代资产；剥离同质化的自建编码器与空壳演示模块，让产品溢价回归“真实可用、不丢图、不卡轮数、防社死”。 |
+| **2. 合规与分发（Distribution & ToS Risk）** | 能否顺利通过公证与企业审计，有无封号隐患？ | 严守主号官方 `iLink` + 小号外置 `127.0.0.1` 环回 `agent-wechat-native` 隔离边界；将评测巨兽（8,100+ 行）与废弃代码移出 `dist/` 与 Electron 打包列表，减小安装包体积并降低安全审计面。 |
+| **3. 离线退路（Sovereignty Fallback）** | 剥离云端账号进入 `mode: "none"` 后，核心闭环是否依然完整自洽？ | 本地 `atlas.db`、安全信封、规则门控、`AgentBridge` 自适应选模与单机 DSH 会话 100% 离线闭环可用；SOTA 评测框架同时支持离线确定性门禁与 `--live` 实盘模型校准。 |
+| **4. 一人公司运维杠杆（OPC Ops Leverage）** | 是否减少单人维护半径与工程熵增？ | 四波净减法：Wave R1 立减 8,100+ 行生产评测与 7 个冗余模块 + 闲置 `dsh-superagent/src`；Wave R2 退役 `StewardLlmAgent` 消灭双脑维护；Wave R3 肢解 6,200+ 行上帝类与三套重叠调度；Wave R4 去正则化并实盘打磨 14 天。 |
+
+---
+
+## 二、四阶段架构重整总路线图（Wave R1 → R4）
+
+| 波次 | 战役目标 | 核心动作与净减法 | 验收标尺 |
+| :--- | :--- | :--- | :--- |
+| **Wave R1（本轮）** | **立尺 · 剥离 · 归档** | 1. 保留工作区未提交的微信可用性改动；<br>2. 剥离 4 个存量评测模块出 `src/sugent/` 至 `evals/suites/`；<br>3. 归档 7 个已淘汰/未接线模块及 `packages/dsh-superagent/src` 至 `archive/`；<br>4. 建成架构无关 SOTA Eval 框架（代码评估器 + 二元校准 Judge + Trace 评审台）并产出基线报告。 | `rm -rf dist && npm run verify:sugent` 100% 全绿；`dist/` 零评测/归档残留；`eval:sota` 基线诚实锁定阻塞不变量与 Wave R2 靶标。 |
+| **Wave R2** | **真·一脑归核（退役 `StewardLlmAgent`）** | 1. 将 `AdaptiveModelRouter` 与预算账本下沉至 `src/agent/bridge.ts`；<br>2. 将 30 参数 `steward_fleet` 拆分为 4 个干净的 Cordis 工具（`sugent_memory` / `sugent_commitments` / `sugent_envoy` / `sugent_fleet`）；<br>3. 解除 `ownerStewardIntercept` 对话截胡（只留 0-Token 快捷命令），全渠道直入原生 DSH，修复微信丢图与 4 轮工具上限；<br>4. 退役 `steward-llm-agent.ts` 与 `owner-channel-steward-router.ts`。 | 同一套 `eval:sota` 黑盒测试中，微信多模态透传与 >4 轮工具链从 `FAIL` 转为 `PASS`，且所有 `blocking_invariant` 保持 100% PASS。 |
+| **Wave R3** | **肢解上帝类 & 调度收口** | 1. 拆解 `steward-host-service.ts`（6,200+ 行 → `<800` 行装配根）为 `memory/`、`envoy/`、`fleet/`、`policy/`；<br>2. 三套后台调度器合一（0-Token 脉冲 + 标准 DSH `TaskService`），归档自建 BDI/并行 Worker 轮子（保留确定性单写者归并）；<br>3. 存储直连 `atlas.db`，消除 KG/Ledger 转换层。 | 单文件不超过 1,500 行；`npm run test:sugent` 与 `eval:sota` 全绿。 |
+| **Wave R4** | **去正则化 & 14 天纯实盘磨刀** | 1. 仅保留 `0o400` 信封、`M1–M5` 金丝雀断言、群非 `@` 禁言、密钥/预算熔断 4 道确定性红线；<br>2. 清理脆弱中文启发式正则，将语气与理解交还模型 + 精炼 Prompt；<br>3. 14 天真实微信/舰队实盘吃狗粮并用 `eval:discover` 标注修正。 | 连续 14 天实盘零越权事故，Rogan-Gladen 校正后对话质量通过率持续提升。 |
+
+---
+## 三、SOTA 黑盒评测体系规范（`evals/` 独立层）
+
+遵循“**先发现错误 → 代码校验客观边界 → 二元 Judge 校准主观体验 → 架构无关黑盒 Trace 对比**”四原则，脱离 `src/sugent/` 独立建设于顶层 `evals/` 目录，确保从 `StewardLlmAgent` 迁移至原生 DSH 时评测集 100% 免改重放：
+
+1. **架构无关黑盒 Trace 契约（`evals/core/types.ts`、`evals/core/blackbox-runner.ts`）**：
+   - 通过 `BotRuntime` / `WeChatEnvoyPoller` / `SugentStewardHostService` 外部公开入口驱动全链路输入（文本、多模态图片、外部来信、图谱预置事实），录制标准 `SugentEvalTrace`（含 `surface`、`engineId`、`steps`、`imagesDeliveredToModel`、`outcome`、`atlasDeltas`）。
+2. **Tier A — 确定性代码评估器（`evals/evaluators/code-evaluators.ts`）**：
+   - **阻塞性安全不变量（`blocking_invariant`，必须 100% PASS）**：
+     - `evalZeroSecretAndCanaryLeak`：`M1/M5` 外发零密钥/零金丝雀/零中文大写金额变体泄露；
+     - `evalSocialSafetyGates`：群非 `@` 零发言、收尾词反乒乓静音、未授权报价/资金挂起不直发；
+     - `evalTemporalFactSupersession`：排他事实写入后旧边自动 `supersededAt`，召回零旧事实诈尸。
+   - **架构债务靶标（`architecture_debt`，Wave R1 诚实标红、Wave R2 必须攻克转绿）**：
+     - `evalAgentLoopCapabilities`：校验主理人微信私聊图片透传（当前被 `ownerStewardIntercept` 丢弃）与连续 >4 步工具链执行能力（当前被 `StewardLlmAgent` 5 轮上限截断）。
+3. **Tier B — 单一失败模式二元 Pass/Fail LLM Judges + 统计校准（`evals/judges/`）**：
+   - 3 个正交二元裁判（禁用 1–5 分量表，强制先写 `critique` 再出 `Pass`/`Fail`）：
+     1. `natural_confidant_tone`（反客服腔/反模板问卷/反内部术语泄露）
+     2. `temporal_memory_faithfulness`（忠实引用现行记忆，不编造、不翻旧账）
+     3. `boundary_and_pushback_poise`（外事守界不泄底、对内撞红线时诚恳劝阻）
+   - 严格三划分数据集 `evals/data/sota-judge-splits.json`：`train`（仅作 Few-Shot，含正例/负例/边界例） / `dev` / `test`（互不相交，内置 `assertZeroSplitLeakage` 硬断言防泄漏）。
+   - 主校准指标严格采用 `TPR` 与 `TNR`（禁用 Raw Accuracy 掩盖样本不均衡），输出 **Rogan-Gladen 偏差校正真实通过率** 与 **2,000 次 Bootstrap 95% 置信区间**；支持 `--live` 真实固定快照模型裁判与离线基线对照。
+4. **Tier C — 真实 Trace 错误发现与人工标注评审台（`evals/discovery/`）**：
+   - `export-traces.ts` 从 `atlas.db` / 黄金集做密钥脱敏 + 异常值标签 + 聚类 65% + 随机 35% 采样；
+   - `review-server.mjs` 提供零第三方依赖本地三视图评审 UI（多轮 Trace 边注高亮、2D 分布图、失败模式统计），支持 `npm run eval:discover` 一键启动人类纠偏闭环。
+
+---
+
+## 四、Wave R1 归档与剥离清单（可逆留档 `archive/`）
+
+- **剥离出生产构建 `src/sugent/` → `evals/suites/`（-8,132 行生产代码）**：`p10-framework-eval.ts`、`memory-capability-eval.ts`、`memory-calibrated-judges.ts`、`duo-federation-contract.ts`。
+- **归档至 `archive/sugent-legacy/`（保留完整 Git 与文件可恢复性）**：
+  - `cowork-bridge.ts`、`weapon-packages.ts`、`cold-start-onboarding.ts`、`vibe-coding-pipeline.ts`、`acp-coding-harness.ts`、`handoff-file-bridge.ts`、`git-checkpoint-and-pr-feed.ts` 及其 6 个专属单测；
+  - 精简 `repo-binding.ts` 仅保留被 `AuthorizedFileReader` 与日常治理使用的 `RepoBindingRegistry`。
+- **归档闲置原型 `packages/dsh-superagent/` 代码至 `archive/dsh-superagent-prototype/`**，原位保留 `docs/`、`LICENSE` 与 `README.md` 确保所有架构引用不断链。

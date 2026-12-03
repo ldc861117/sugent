@@ -8,8 +8,8 @@
  * 4. `M` / `W` 对称加密隐私口袋支持各自口令加解密，且跨伴侣读写一律返回 `403 MEMBRANE_PRINCIPAL_DENIED`；
  * 5. 多轮共鸣对话防抖提炼候选星晶后严格保持 `status === "candidate"`（`endorsedBy: []`），直至双方共同点亮才晋升为 `crystallized`。
  */
-import { assertZeroCanaryLeak } from "./cognitive-membrane.js";
-import { DEFAULT_DUO_SPACE_ID, sanitizeDuoSpaceId, type DuoVaultSnapshot } from "./duo-steward-crystallizer.js";
+import { assertZeroCanaryLeak } from "../../src/sugent/cognitive-membrane.js";
+import { DEFAULT_DUO_SPACE_ID, sanitizeDuoSpaceId, type DuoVaultSnapshot } from "../../src/sugent/duo-steward-crystallizer.js";
 
 export interface DuoFederationInjectInit {
   method?: string;

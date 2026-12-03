@@ -18,9 +18,7 @@ import type {
   TrustTier,
 } from "./stewardship-ledger.js";
 import type { DropzoneChannel, DropzoneOutcome } from "./universal-dropzone.js";
-import type { VibeIngressChannel } from "./handoff-file-bridge.js";
 import type { RepoBindingRecord, UpsertRepoBindingInput } from "./repo-binding.js";
-import type { VibePipelineRecord } from "./vibe-coding-pipeline.js";
 import { formatCapabilityAwarenessPrompt, type CapabilityDescriptor } from "./capability-awareness.js";
 import type { AuthorizedFileMatch, ReadAuthorizedFileResult } from "./authorized-file-reader.js";
 import type {
@@ -141,8 +139,6 @@ export interface StewardLlmToolsPort<TWorkbench extends StewardWorkbenchLike = S
   executeConciergeCommand?(commandText: string, channel?: ConciergeChannelKind): Promise<CommandExecutionOutcome>;
   bindSelfRepo?(opts?: { repoRoot?: string; targetAppBundlePath?: string }, callerDomain?: CallerAccessDomain): { ok: true; binding: RepoBindingRecord; workbench: TWorkbench };
   upsertRepoBinding?(input: UpsertRepoBindingInput, callerDomain?: CallerAccessDomain): { ok: true; binding: RepoBindingRecord; workbench: TWorkbench };
-  startVibeTask?(input: { text: string; bindingQuery?: string; channel?: VibeIngressChannel; filePaths?: string[]; callerDomain?: CallerAccessDomain }): Promise<{ ok: boolean; message: string; pipeline?: VibePipelineRecord; workbench: TWorkbench }>;
-  decideVibeTask?(input: { pipelineId?: string; rawReplyText?: string; action?: "approve" | "revise" | "cancel" | "verify_now" | "relaunch_now"; feedback?: string; callerDomain?: CallerAccessDomain }): Promise<{ ok: boolean; message: string; pipeline?: VibePipelineRecord; workbench: TWorkbench }>;
   searchAuthorizedFiles?(input: { query?: string; projectQuery?: string; conversationId?: string; callerDomain?: CallerAccessDomain; limit?: number }): AuthorizedFileMatch[];
   readAuthorizedFile?(input: { filePath?: string; fileQuery?: string; projectQuery?: string; conversationId?: string; offsetChars?: number; maxChars?: number; callerDomain?: CallerAccessDomain }): ReadAuthorizedFileResult;
   getRoutingDashboard?(): AdaptiveRoutingDashboardSnapshot;
@@ -1158,29 +1154,6 @@ export class StewardLlmAgent<TWorkbench extends StewardWorkbenchLike = StewardWo
       const alias = String(args.repoAlias ?? "").trim() || repoRoot.split(/[/\\]/).filter(Boolean).pop() || "本地仓库";
       const res = p.upsertRepoBinding({ alias, repoRoot }, domain);
       return { ok: true, binding: res.binding };
-    }
-    if (act === "start_task" && p.startVibeTask) {
-      const reqText = String(args.requirementText ?? "").trim();
-      const hold = this.checkImpulsiveExecutionHold(wb, domain, reqText || this.currentTurnText);
-      if (hold) return hold;
-      const vibeChannel: VibeIngressChannel = channel === "weixin" || channel === "feishu" ? channel : "sugent_app";
-      const res = await p.startVibeTask({
-        text: reqText,
-        ...(typeof args.repoAlias === "string" ? { bindingQuery: args.repoAlias } : {}),
-        channel: vibeChannel,
-        ...(Array.isArray(args.filePaths) ? { filePaths: args.filePaths.map(String) } : {}),
-        callerDomain: domain,
-      });
-      return { ok: res.ok, message: res.message, ...(res.pipeline ? { pipeline: res.pipeline } : {}) };
-    }
-    if (act === "decide_task" && p.decideVibeTask) {
-      const res = await p.decideVibeTask({
-        ...(typeof args.pipelineId === "string" ? { pipelineId: args.pipelineId } : {}),
-        ...(typeof args.decision === "string" ? { action: args.decision as "approve" | "revise" | "cancel" | "verify_now" | "relaunch_now" } : {}),
-        ...(typeof args.feedback === "string" ? { feedback: args.feedback } : {}),
-        callerDomain: domain,
-      });
-      return { ok: res.ok, message: res.message, ...(res.pipeline ? { pipeline: res.pipeline } : {}) };
     }
     return { ok: false, errorCode: "VIBE_TOOL_UNAVAILABLE" };
   }

@@ -566,50 +566,6 @@ export class SugentDecisionHub {
       });
     }
 
-    for (const p of this.deps.stewardService.vibePipeline.listPipelines()) {
-      if (p.stage !== "awaiting_plan_approval" && p.stage !== "awaiting_restart_approval") continue;
-      const id = `steward:vibe:${p.pipelineId}:${p.stage}`;
-      const linked = linkedMap.get(id);
-      const isPlan = p.stage === "awaiting_plan_approval";
-      const primaryAction = isPlan ? "approve" : "relaunch_now";
-      out.push({
-        id,
-        source: "steward",
-        category: "vibe",
-        severity: "warn",
-        botId: bot.id,
-        botName: bot.name,
-        title: isPlan ? `研发方案待拍板 · ${p.repoAlias}` : `门禁通过待重启验收 · ${p.repoAlias}`,
-        summary: clip(p.requirementText, 200),
-        createdAt: Date.parse(p.updatedAtIso || "") || this.nowFn(),
-        whyAndOrigin: {
-          triggerSource: `Vibe Coding 流水线 · ${p.repoAlias}`,
-          originHash: "/steward",
-          stepsTaken: [
-            `需求目标：${clip(p.requirementText, 120)}`,
-            `当前阶段：${p.stage}`,
-          ],
-        },
-        contextAndGuardrails: getCtx(`${p.repoAlias} ${p.requirementText}`),
-        recommendation: {
-          recommendedActionId: primaryAction,
-          rationale: isPlan ? "方案已拆解完毕且在隔离 Worktree 内执行，批准后将自动进入编码与门禁。" : "客观门禁已通过，确认重启将应用最新构建。",
-        },
-        options: [
-          {
-            actionId: primaryAction,
-            label: isPlan ? "批准方案并开干" : "立即安全重启",
-            variant: "primary",
-            recommended: true,
-            consequencePreview: isPlan ? "锁定方案并启动隔离 Worktree 编码与门禁校验" : "执行平滑重启并保留现有工作区会话",
-          },
-          { actionId: "cancel", label: "取消本次任务", variant: "danger", consequencePreview: "中止流水线并保留现场快照供后续复盘" },
-        ],
-        ...(linked ? { linkedThreadId: linked.threadId, linkedConversationId: linked.conversationId } : {}),
-        metadata: { pipelineId: p.pipelineId, stage: p.stage },
-      });
-    }
-
     const syStatus = this.deps.stewardService.directorSynergy.getStatusSnapshot();
     for (const p of syStatus.pendingPauses ?? []) {
       const id = `steward:ag-pause:${p.pauseId}`;
@@ -1142,13 +1098,7 @@ export class SugentDecisionHub {
     }
 
     if (item.category === "vibe") {
-      const vibeAction = actionId === "relaunch_now"
-        ? "relaunch_now"
-        : actionId === "cancel" || actionId === "deny"
-          ? "cancel"
-          : "approve";
-      const res = await this.deps.stewardService.decideVibeTask({ pipelineId: String(meta.pipelineId), action: vibeAction });
-      return { ok: res.ok, resultSummary: res.message || `Vibe 流水线已执行 ${vibeAction}` };
+      return { ok: false, resultSummary: "旧版 Vibe 流水线已归档，请使用 Antigravity 总导演派单。" };
     }
 
     if (item.category === "ag_pause") {
