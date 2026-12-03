@@ -135,8 +135,8 @@ describe("web scheduled reminder, consoleHead refresh, and resilient pushToOwner
   });
 });
 
-describe("exact and snoozed todo wakeup + StewardLlmAgent schedule/todo tools", () => {
-  it("wakes exact open & snoozed todos at due time without duplicate alerts, and exposes scheduleRulePort", async () => {
+describe("exact and snoozed todo wakeup + unified DSH schedule/todo guidance", () => {
+  it("wakes exact open & snoozed todos at due time without duplicate alerts, and exposes owner timezone + rule_create guidance", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-todo-wakeup-"));
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
@@ -144,59 +144,6 @@ describe("exact and snoozed todo wakeup + StewardLlmAgent schedule/todo tools", 
     let fakeNowMs = baseMs;
     const ruleCalls: Array<Record<string, unknown>> = [];
     let wakeupNotifyCount = 0;
-
-    let callIdx = 0;
-    const mockFetch: typeof fetch = async (_url, init) => {
-      callIdx += 1;
-      const payload = JSON.parse(String(init?.body ?? "{}")) as { messages?: Array<{ role: string; content: string }> };
-      if (callIdx === 1) {
-        expect(payload.messages?.[0]?.content).toContain("Asia/Shanghai");
-        return new Response(
-          JSON.stringify({
-            choices: [
-              {
-                message: {
-                  role: "assistant",
-                  tool_calls: [
-                    {
-                      id: "tc-sched-1",
-                      type: "function",
-                      function: {
-                        name: "manage_schedule_or_reminder",
-                        arguments: JSON.stringify({
-                          action: "create",
-                          title: "提醒测试",
-                          message: "定时发送提醒测试",
-                          schedule: "in 3m",
-                        }),
-                      },
-                    },
-                    {
-                      id: "tc-todo-1",
-                      type: "function",
-                      function: {
-                        name: "capture_note_or_todo",
-                        arguments: JSON.stringify({
-                          kind: "todo",
-                          text: "延后三分钟待办",
-                          wakeInOrAt: "in 3m",
-                          snoozeUntilDue: true,
-                        }),
-                      },
-                    },
-                  ],
-                },
-              },
-            ],
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      return new Response(
-        JSON.stringify({ choices: [{ message: { role: "assistant", content: "已设好 3 分钟后提醒并记入待办。" } }] }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    };
 
     const kg = new SugentKnowledgeGraph(path.join(tmp, "kg"));
     const budgets = new LocalBudgetLedger(tmp);
@@ -213,15 +160,6 @@ describe("exact and snoozed todo wakeup + StewardLlmAgent schedule/todo tools", 
         resolveActorRole: () => "external_peer",
         defaultTransport: { notifyOwner: async () => {}, sendPeerDirectMessage: async () => {} },
       }),
-      llmFetch: mockFetch,
-      getGatewayConfig: () => ({
-        mode: "external",
-        unlockSubscriptions: false,
-        privacyMasking: false,
-        baseUrl: "http://127.0.0.1:43199/v1",
-        apiKey: "tok-test",
-        routing: { assessor: "m", executor: "m", computerUse: "m", steward: "m" },
-      }),
       onWakeupScheduleChanged: () => {
         wakeupNotifyCount += 1;
       },
@@ -235,13 +173,17 @@ describe("exact and snoozed todo wakeup + StewardLlmAgent schedule/todo tools", 
       },
     });
 
-    const turn = await svc.llmAgent.runTurn({ text: "3分钟后发提醒并设个延后待办", channel: "weixin" });
-    expect(turn.ok).toBe(true);
-    if (turn.ok) {
-      expect(turn.toolCallsExecuted).toContain("manage_schedule_or_reminder");
-      expect(turn.toolCallsExecuted).toContain("capture_note_or_todo");
-    }
-    expect(ruleCalls[0]).toMatchObject({ channelHint: "weixin", schedule: "in 3m", message: "定时发送提醒测试" });
+    const brief = svc.buildOwnerAgentBrief("owner_private");
+    expect(brief).toContain("Asia/Shanghai");
+    expect(brief).toContain("rule_create");
+
+    const snoozedRes = await svc.executeDshStewardFleetOp({
+      op: "upsert_todo",
+      args: { summary: "延后三分钟待办", dueAt: "in 3m", snoozeUntil: "in 3m" },
+      botId: "default",
+      conversationId: "default:web:console",
+    });
+    expect(snoozedRes.ok).toBe(true);
 
     // Upsert an exact open todo in 2m via DSH fleet op
     const exactRes = await svc.executeDshStewardFleetOp({

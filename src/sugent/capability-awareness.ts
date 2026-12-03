@@ -12,6 +12,28 @@ export interface CapabilityDescriptor {
   addedIn?: string;
 }
 
+export const STEWARD_CAPABILITY_DESCRIPTORS: readonly CapabilityDescriptor[] = [
+  { toolName: "query_personal_memory", title: "五维个人记忆检索", summary: "查询目标、待办、联系人禁忌、价值红线/墓碑、档案与图谱", whenToUse: ["查目标/待办/红线/联系人/历史档案"] },
+  { toolName: "capture_note_or_todo", title: "静默记事与待办归档", summary: "快速记下随口交代的待办、临期提醒或本地档案", whenToUse: ["记一下/备忘/待办/存档案"] },
+  { toolName: "manage_focus_goals", title: "北极星主目标管理", summary: "新增、替换（上限 3 项）、暂停或达成重点目标", whenToUse: ["设目标/换目标/目标完成"] },
+  { toolName: "complete_todo", title: "待办销账", summary: "标记待办或承诺已完成并积累配合度", whenToUse: ["某事办妥了/搞定了/销账"] },
+  { toolName: "prepare_offline_errand", title: "线下事务前 80% 准备包", summary: "查清流程、翻齐本地证件与可复制话术", whenToUse: ["线下办理/政务/报销/无工具跑腿"] },
+  { toolName: "manage_messages", title: "社交消息耳麦代理", summary: "查看外部来信、稳健/积极拟稿、发前确认与缓冲期撤回", whenToUse: ["有人找我吗/回复某客户/撤回消息"] },
+  { toolName: "manage_antigravity", title: "Antigravity 会话观测与唤醒", summary: "查看开发项目实时进度、安全信封解读或唤醒原根会话", whenToUse: ["项目在跑啥/看会话进度/叫醒原会话"] },
+  { toolName: "read_authorized_file", title: "受控本地项目与制品全文读取", summary: "在已注册项目、绑定仓与 brain 制品目录检索并分段读取完整 .md/日志全文（单次最高 24000 字）", whenToUse: ["要看完整报告/.md全文/每日复盘/排查截断摘要"] },
+  { toolName: "manage_briefing_and_prefs", title: "简报巡检与隐私偏好", summary: "扫描今日提醒、开关免打扰或调整自治信任等级", whenToUse: ["今日简报/开免打扰/调整自治度"] },
+  { toolName: "manage_model_routing", title: "CLIProxyAPI 全量模型对齐与自适应路由", summary: "查看模型池与经验评分、同步全量可用模型、切换省配额/平衡/旗舰策略或设定偏好约束", whenToUse: ["同步模型池/查看当前自动选模情况/切换省钱或旗舰策略/以后某类任务优先或禁用某模型"] },
+  { toolName: "manage_hot_update", title: "分层热启动与热更新控制 (L0-L3)", summary: "查看热更新/A-B槽位状态、触发 UI 热刷新、Core 热重启、安全回滚槽位或恢复出厂金丝雀", whenToUse: ["热重启/热更新状态/UI热刷新/回滚槽位/恢复出厂镜像"] },
+  { toolName: "delegate_local_execution", title: "本机终端/文件/桌面操控异步下沉执行", summary: "将耗时终端命令、本地文件整理或原生桌面软件操控委托给后台 DSH 执行引擎异步推进", whenToUse: ["执行本机命令/整理本地文件夹/操控桌面软件/导出本地报表"] },
+  { toolName: "recall_chat_history", title: "全渠道跨天对话记忆召回", summary: "检索微信、网页端与飞书跨天原始聊天记录（支持昨天/前天/上周或按项目关键词检索）", whenToUse: ["昨天我们聊了什么/回忆之前对话/查找某天聊过的决定"] },
+  { toolName: "dispatch_edge_antigravity", title: "Antigravity 随身对讲与甲方派单", summary: "把主理人目标、跨界业务背景与红线传给本机或云端 Antigravity 原生执行，并将离席卡点/完工验收推回微信", whenToUse: ["让本机或云端 Antigravity 改代码/给某项目派开发任务/唤醒远端会话"] },
+  { toolName: "analyze_forwarded_chat", title: "微信合并转发记录 3 秒参谋与落账", summary: "对转发的聊天记录执行安全信封隔离、历史底价/红线核验、生成双版本回复话术并幂等写入五维待办与档案", whenToUse: ["主人转发聊天记录/粘贴客户对话请参谋怎么回/提取对方承诺记账"] },
+  { toolName: "manage_wechat_envoy", title: "双微信号助理边车、项目群纪要与官网访客管理", summary: "管理独立手机号助理微信边车、提炼或审批白名单项目群纪要入账、以及代回官网数字分身访客咨询", whenToUse: ["助理微信号状态/提炼或批准群聊纪要/更新群白名单/回复官网来客"] },
+  { toolName: "manage_airtoken_ops", title: "AirToken 双链金库与实盘运维管控", summary: "免密查询 AirToken 运行状态与 Solana 战绩、续期 IPC 会话、切换执行模式、退租回收、锁库及获取安全解锁链接", whenToUse: ["查AirToken状态或战绩/续期会话/切回纸盘或Canary/退租/锁库/获取解锁链接"] },
+  { toolName: "search_web_brief", title: "安全信封联网轻量微查证", summary: "经只读 0o400 安全信封快速检索公开互联网事实摘要（<60s 单步微查证，免拉起重型任务目录）", whenToUse: ["快速核实外部最新进展/开源发布/公开规范或参数"] },
+  { toolName: "manage_schedule_or_reminder", title: "定时发送消息与周期巡检规则", summary: "创建、查看、修改或删除定时发送的提醒消息与周期巡检（支持相对时间 in 3m / 绝对时间 / daily / cron）", whenToUse: ["几分钟后提醒我/定时发消息/每天固定时间提醒/查看或取消定时任务"] },
+];
+
 export interface BuildManifest {
   buildId: string;
   version: string;

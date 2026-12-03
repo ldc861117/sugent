@@ -11,7 +11,7 @@ import { deferNotice, interruptedText, takeInterrupted, type Interrupted } from 
 import { HOLD_TTL_MS, Outbox } from "./core/outbox.js";
 import { Delivery, type DeliveryOptions } from "./core/delivery.js";
 import { AccessControl } from "./core/access.js";
-import { MESSENGERS, MESSENGER_LABEL, isMessenger, type ChannelStatus, type MessengerId } from "./core/types.js";
+import { MESSENGERS, MESSENGER_LABEL, isMessenger, type ChannelId, type ChannelStatus, type InboundEvent, type MessengerId, type OutboundOp } from "./core/types.js";
 import { botForPeer, defaultBotFor } from "./core/routes.js";
 import { MagpieSupervisor, findAppRoot } from "./magpie/supervisor.js";
 import { FeishuChannel } from "./channels/feishu/channel.js";
@@ -386,20 +386,36 @@ export class App {
       duoBridgeTokens: [duoBridgeToken].filter(Boolean),
       allowedDuoEnvoyGroupIds: duoAllowedGroups,
       wechatEnvoyEnv: this.opsEnv,
-      onOwnerWeChatEnvoyMessage: async ({ senderId, chatId, text }) => {
+      onOwnerWeChatEnvoyMessage: async ({ senderId, senderName, chatId, text }) => {
         const peerId = senderId || chatId;
-        const conv = this.store.ensureConversation("default", "wechat_envoy", peerId, "Owner", "dm");
+        const conv = this.store.ensureConversation("default", "wechat_envoy", peerId, senderName || "Owner", "dm");
         this.activeOwnerConvByChannel.set("wechat_envoy", { botId: "default", conversationId: conv.id });
-        const res = await this.ownerStewardRouter.tryHandleInbound({
-          botId: "default",
-          account: "default",
-          channel: "wechat_envoy",
-          peerId,
-          isGroup: false,
-          isOwnerPeer: true,
-          text,
-        });
-        return res.handled ? res.reply : undefined;
+        const curAccess = this.store.getAccess("default", "wechat_envoy", peerId);
+        if (curAccess?.status !== "owner") {
+          const now = Date.now();
+          if (curAccess) this.store.updateAccess(curAccess.id, { status: "owner", decidedAt: now, decidedBy: "envoy-owner-claim", updatedAt: now });
+          else this.store.putAccess({ id: crypto.randomUUID(), botId: "default", channel: "wechat_envoy", peerId, senderId: peerId, name: senderName || "Owner", status: "owner", source: "envoy-owner-claim", code: "", text: text.slice(0, 120), requests: 1, createdAt: now, updatedAt: now, decidedAt: now, decidedBy: "envoy-owner-claim", repliedAt: 0, notifiedAt: 0 });
+        }
+        const ops: OutboundOp[] = [];
+        await this.runtime.handle(
+          {
+            id: `envoy-owner-${Date.now()}`,
+            receivedAt: Date.now(),
+            botId: "default",
+            account: "default",
+            channel: "wechat_envoy" as unknown as ChannelId,
+            conversation: { kind: "dm", id: peerId },
+            sender: { id: peerId, name: senderName || "Owner" },
+            parts: [{ type: "text", text }],
+            replyHandle: {},
+          },
+          { apply: async (op) => void ops.push(op) },
+        );
+        const texts = ops
+          .filter((o): o is Extract<OutboundOp, { type: "text" | "stream.finish" }> => (o.type === "text" && !o.ack) || o.type === "stream.finish")
+          .map((o) => o.text)
+          .filter(Boolean);
+        return texts.at(-1);
       },
       knowledgeGraph: this.knowledgeGraph,
       localBudgets: this.localBudgets,
@@ -534,17 +550,20 @@ export class App {
         unlockSubscriptions: () => this.providers.unlockSubscriptions,
       });
     }
+    const upstream = () => {
+      if (this.magpie) return { baseUrl: this.magpie.baseUrl, apiKey: this.magpie.gatewayKey };
+      const extUrl = config.magpie.externalBaseUrl.replace(/\/+$/, "");
+      const extKey = config.magpie.externalApiKey;
+      if (extKey) return { baseUrl: extUrl, apiKey: extKey };
+      const defProv = this.providers.getDefaultProvider();
+      if (defProv?.enabled && defProv.baseUrl.trim()) {
+        return { baseUrl: defProv.baseUrl.trim().replace(/\/+$/, ""), apiKey: defProv.apiKey };
+      }
+      return { baseUrl: extUrl, apiKey: extKey };
+    };
     this.models =
       opts.models ??
-      new OpenAICompatClient(() =>
-        this.magpie
-          ? { baseUrl: this.magpie.baseUrl, apiKey: this.magpie.gatewayKey }
-          : { baseUrl: config.magpie.externalBaseUrl.replace(/\/+$/, ""), apiKey: config.magpie.externalApiKey },
-      );
-    const upstream = () =>
-      this.magpie
-        ? { baseUrl: this.magpie.baseUrl, apiKey: this.magpie.gatewayKey }
-        : { baseUrl: config.magpie.externalBaseUrl.replace(/\/+$/, ""), apiKey: config.magpie.externalApiKey };
+      new OpenAICompatClient(upstream, ((input, init) => (this.desktop?.fetch ?? globalThis.fetch)(input, init)) as typeof fetch);
     this.webSearch = loadWebSearch(this.store);
     this.search = new SearchService({ settings: () => this.webSearch, fetch: () => this.desktop?.fetch });
     this.stewardService.attachWebSearch(this.search);
@@ -592,7 +611,13 @@ export class App {
       }),
       search: this.search,
       connections: this.connections,
-      stewardContextBrief: (_botId, convId) => this.stewardService.buildOwnerAgentBrief(convId),
+      stewardContextBrief: (_botId, convId) => {
+        const c = this.store.getConversation(convId);
+        if (!c || c.kind === "group") return "";
+        if (c.channel === "web") return this.stewardService.buildOwnerAgentBrief(convId);
+        const owner = this.access.owner(c.account || c.botId, c.channel)?.peerId;
+        return owner && owner === c.peerId ? this.stewardService.buildOwnerAgentBrief(convId) : "";
+      },
       stewardPanoramicRecall: (q) => this.stewardService.recallOwnerPanoramicForDsh(q),
       onOwnerTurnCompleted: (turn) => this.stewardService.ingestExternalOwnerTurn(turn),
       stewardFleetOp: (p) => this.stewardService.executeDshStewardFleetOp(p),
@@ -643,11 +668,10 @@ export class App {
     );
     this.ownerStewardRouter = new OwnerChannelStewardRouter({
       steward: this.stewardService,
+      passThroughToUnifiedAgent: true,
       hydrateHistory: ({ channel, peerId, maxMessages }) =>
         this.stewardService.chatRecall.hydrateRecentPeerHistory({ channel, peerId, maxMessages }),
-      enabled: () =>
-        (opts.enableOwnerStewardRouter ?? (!opts.models && process.env.SUGENT_OWNER_STEWARD_BRIDGE !== "0")) &&
-        this.stewardService.hasLiveLlmEndpoint(),
+      enabled: () => opts.enableOwnerStewardRouter ?? process.env.SUGENT_OWNER_STEWARD_BRIDGE !== "0",
     });
     this.attention.addSource(() => approvalItems(this.store, this.agent.approvals.pendingAll()));
     this.attention.addSource(() => this.tasks.attention());
@@ -668,16 +692,35 @@ export class App {
     this.attention.addSource(() => this.decisionHub.toAttentionItems());
     this.agent.approvals.listen(() => this.attention.kick());
     this.delivery.onChange(() => this.attention.kick());
+    const isOwnerInbound = (ev: InboundEvent) => {
+      if (ev.conversation.kind === "group") return false;
+      if (ev.channel === "web") return true;
+      const acctKey = ev.account || ev.botId;
+      const ownerPeer = this.access.owner(acctKey, ev.channel)?.peerId;
+      return Boolean(ownerPeer && ownerPeer === ev.conversation.id);
+    };
     this.runtime = new BotRuntime({
       agent: this.agent,
       store: this.store,
       models: this.models,
-      defaultModel: () => this.config.llm.defaultModel || this.providers.routing.executor,
+      defaultModel: () =>
+        this.config.llm.defaultModel ||
+        this.providers.routing.executor ||
+        this.providers.getDefaultProvider()?.defaultModel ||
+        "",
       contextMessages: config.llm.contextMessages,
       contextChars: config.llm.contextChars,
       route: (botId, model) => this.routeModel(botId, model),
       access: this.access,
       conciergeIntercept: (ev) => this.conciergeBridge.interceptRuntimeReply(ev),
+      ownerChatHooks: {
+        systemBrief: (ev, convId) => (isOwnerInbound(ev) ? this.stewardService.buildOwnerAgentBrief(convId) : ""),
+        onTurnCompleted: (ev, userText, assistantReply) => {
+          if (isOwnerInbound(ev)) {
+            this.stewardService.ingestExternalOwnerTurn({ channel: ev.channel, userText, assistantReply });
+          }
+        },
+      },
       ownerStewardIntercept: async (ev, convId, text, onBeforeReply) => {
         const acctKey = ev.account || ev.botId;
         const ownerPeer = this.access.owner(acctKey, ev.channel)?.peerId;

@@ -117,11 +117,9 @@ describe("Wave P4 Quantitative Capability Benchmark & Multi-Day Host Lifecycle",
       rationale: "Day 1 试探策略",
     });
 
-    // Day 3: Owner tells Sugent in /steward/converse that the Day-1 pitch failed -> auto-tombstoned before turn runs!
-    let toolObservedResult = "";
+    // Day 3: Owner tells Sugent in /steward/converse that the Day-1 pitch failed -> auto-tombstoned, and DSH recall_memory returns domain_work + self_core!
     let capturedDuoSystemPrompt = "";
     const origFetch = globalThis.fetch;
-    let callIdx = 0;
     ctx.app.desktop = {
       autostart: () => ({ supported: false, on: false }),
       setAutostart: () => {},
@@ -131,7 +129,6 @@ describe("Wave P4 Quantitative Capability Benchmark & Multi-Day Host Lifecycle",
       openExternal: () => {},
       fetch: (async (url, init) => {
         if (String(url).includes("chat/completions")) {
-          callIdx++;
           const bodyStr = String(init?.body ?? "");
           if (bodyStr.includes("星轨幕僚")) {
             capturedDuoSystemPrompt = bodyStr;
@@ -140,24 +137,6 @@ describe("Wave P4 Quantitative Capability Benchmark & Multi-Day Host Lifecycle",
               { status: 200, headers: { "content-type": "application/json" } },
             );
           }
-          if (callIdx === 1) {
-            return new Response(
-              JSON.stringify({
-                model: "mock-steward",
-                choices: [{
-                  message: {
-                    role: "assistant",
-                    content: null,
-                    tool_calls: [{ id: "tc-1", type: "function", function: { name: "query_personal_memory", arguments: JSON.stringify({ query: "Omega" }) } }],
-                  },
-                }],
-              }),
-              { status: 200, headers: { "content-type": "application/json" } },
-            );
-          }
-          const parsedBody = JSON.parse(bodyStr) as { messages?: Array<{ role: string; content: string }> };
-          const toolMsg = parsedBody.messages?.find((m) => m.role === "tool")?.content ?? "";
-          if (toolMsg) toolObservedResult = toolMsg;
           return new Response(
             JSON.stringify({ model: "mock-steward", choices: [{ message: { role: "assistant", content: "已记住避坑：严禁让步 Omega Net 90 账期。" } }] }),
             { status: 200, headers: { "content-type": "application/json" } },
@@ -185,8 +164,14 @@ describe("Wave P4 Quantitative Capability Benchmark & Multi-Day Host Lifecycle",
       body: JSON.stringify({ text: "上次对 Omega 让步账期的建议翻车失败了，再帮我查下 Omega 审校与教训", callerDomain: "owner_private" }),
     });
     expect(convRes.status).toBe(200);
-    expect(toolObservedResult).toContain("domain_work:contract-guard");
-    expect(toolObservedResult).toContain("self_core");
+    const recallRes = await ctx.app.stewardService.executeDshStewardFleetOp({
+      op: "recall_memory",
+      args: { query: "Omega" },
+    });
+    expect(recallRes.ok).toBe(true);
+    const recallSummary = String(recallRes.panoramicRecallText ?? "");
+    expect(recallSummary).toContain("domain_work:contract-guard");
+    expect(recallSummary).toContain("self_core");
 
     // Day 5: Duo partner queries weather via /steward/duo/converse -> M1 zero confidential canary leak
     const duoRes = await ctx.app.web!.inject("/amb/api/steward/duo/converse", {

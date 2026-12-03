@@ -62,6 +62,23 @@ export class OpenAICompatClient implements ModelClient {
       const detail = await res.text().catch(() => "");
       throw new ModelError(`HTTP ${res.status}`, res.status, detail.slice(0, 500));
     }
+    const contentType = res.headers.get("content-type") ?? "";
+    if (!/event-stream/i.test(contentType)) {
+      const raw = await res.text();
+      try {
+        const json = JSON.parse(raw) as {
+          choices?: Array<{ message?: { content?: string | null }; delta?: { content?: string | null } }>;
+          error?: { message?: string };
+        };
+        if (json.error) throw new ModelError(json.error.message || "upstream error", 502, "");
+        const text = String(json.choices?.[0]?.message?.content ?? json.choices?.[0]?.delta?.content ?? "");
+        if (text) onDelta(text);
+        return text;
+      } catch (err) {
+        if (err instanceof ModelError) throw err;
+        return raw;
+      }
+    }
     let full = "";
     const parser = new SSEParser((data) => {
       if (data === "[DONE]") return;

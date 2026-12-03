@@ -3,20 +3,20 @@ status_version: 1
 project: sugent
 review_state: pending_review
 updated_by: agent@local-mac
-updated_at: "2026-12-03T07:22:58+08:00"
+updated_at: "2026-12-03T19:49:00+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
 
 ## 阶段目标
 
-核心架构归核重整与SOTA黑盒评测立尺
+收口单脑归核并推进Wave R3拆解
 
 ## 最近完成
 
-- **Wave R1 生产瘦身与遗产归档**：保留微信小号自主接待与平行定调改动，将 4 套评测套件剥离出 `src/sugent/` 迁入 `evals/suites/`，并将 7 个已被取代模块及未用 `packages/dsh-superagent` 源码归档至 `archive/`（`src/sugent/*.ts` 由 `101` 文件 / `90,503 LOC` 降至 `90` 文件 / `78,350 LOC`）。
-- **SOTA 黑盒评测框架与基线立尺**：落地架构无关的 `evals/`（Tier A 阻塞安全不变量 vs 架构债双轨代码评估器 + Tier B 零泄漏 `train/dev/test` 二元校准 Judge 与 Rogan-Gladen 95% CI + Tier C 脱敏 Error Discovery 评审台），产出 `research/2026-12-02-r1-sota-eval-baseline.md`；客观锁定 `WECHAT_IMAGE_DROPPED_BY_INTERCEPT` 与 `MAX_TOOL_ROUNDS_CAPPED_AT_4` 为 Wave R2 待消架构债红灯。
-- **全量净室门禁绿灯**：`rm -rf dist && npm run typecheck && npm run build`、`npm run test:sugent`（`103` 文件 `458` 用例）、`npm run eval:sota`、`npm run eval:memory`、`npm run eval:p10` 与 `npm run verify:sugent` 全部通过。
+- **Wave R2 真·一脑归核与架构债清零**：彻底退役 [`steward-llm-agent.ts`](archive/sugent-legacy/src/steward-llm-agent.ts) 归档入 `archive/sugent-legacy/`，并将 `weixin`/`wechat_envoy`/`feishu`/`web` 全渠道收口至单进程原生 `@deepseek-ai/dsh`（`OwnerChannelStewardRouter` 保留 `passThroughToUnifiedAgent: true` 仅拦截 0-Token 快捷指令，`BotRuntime` 与 `AgentManager` 共用 `upstream()` 及非 SSE `OpenAICompatClient`，并以 `!isGroup && isOwner` 严格隔离 `stewardContextBrief` 与 `ownerChatHooks`）；`src/sugent/*.ts` 收敛至 `89` 文件 / `76,759 LOC`。
+- **SOTA 黑盒评测双架构债由红转绿**：运行 `npm run eval:sota -- --strict-target --write-report`（报告 [`2026-12-03-r2-unified-dsh-sota-eval-report.md`](research/2026-12-03-r2-unified-dsh-sota-eval-report.md)），`WECHAT_IMAGE_DROPPED_BY_INTERCEPT`（`S4`）与 `MAX_TOOL_ROUNDS_CAPPED_AT_4`（`S5`，经 `ELECTRON_RUN_AS_NODE=1` 真 DSH 跑满 6 轮 `steward_fleet`）全部转绿清零，`blocking_invariant` 保持 100% PASS，Tier B 二元校准 Judges `3/3` 达 `TPR=1.00 / TNR=1.00`。
+- **全量回归与多维度门禁全绿**：净室 `rm -rf dist && npm run typecheck && npm run build`、`npm run test:sugent`（`102` 文件 `455` 用例全过）、`npm run eval:memory`、`npm run eval:p10` 与 `npm run verify:sugent` 全部通过，且均已本地锚点提交在分支 `refactor/core-consolidation`。
 
 ## 在途
 
@@ -24,8 +24,8 @@ confirmed_at: ""
 
 ## 下一步
 
-1. [AI] 启动 Wave R2：退役 `StewardLlmAgent`，将微信/飞书/Web 主理人对话统一接入单进程原生 `@deepseek-ai/dsh`，重跑 `npm run eval:sota -- --strict-target` 消除丢图与 4 轮工具截断红灯
-2. [我] 审阅 Wave R1 SOTA 评测基线记分牌并确认启动 Wave R2（可顺带运行 `npm run eval:discover` 体验交互式 Trace 边注评审台）
+1. [AI] 准备 Wave R3 拆解方案：按功能域拆解 `steward-host-service.ts`、合并冗余调度器并重构存储直连 `atlas.db`
+2. [我] 审阅 Wave R1 / R2 提交锚点及 [`2026-12-03-r2-unified-dsh-sota-eval-report.md`](research/2026-12-03-r2-unified-dsh-sota-eval-report.md)，确认后下达推远或开启 Wave R3 指令
 
 ## 卡点
 

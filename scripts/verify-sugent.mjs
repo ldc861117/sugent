@@ -170,7 +170,6 @@ import {
   parseAndValidateDomainPackJson,
   executeRigidMembraneOperator,
   executeEnvelopedWebSearchBrief,
-  STEWARD_LLM_TOOLS,
   ThinkTankSparksService,
   OpsBridgeCanonPublisher,
   SugentDecisionHub,
@@ -2614,7 +2613,9 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
 {
   const s42Dir = fs.mkdtempSync(path.join(os.tmpdir(), "verify-sugent-s42-"));
   try {
-    assert.equal(STEWARD_LLM_TOOLS.some((t) => t.function.name === "search_web_brief"), true);
+    const fleetPluginSrc42 = fs.readFileSync(path.join(process.cwd(), "dsh-runtime/plugins/amb-steward-fleet.mjs"), "utf8");
+    assert.equal(fleetPluginSrc42.includes("'search_web_brief'"), true);
+    assert.equal(fs.existsSync(path.join(process.cwd(), "dist/src/sugent/steward-llm-agent.js")), false);
 
     const sealDir42 = path.join(s42Dir, "seal");
     const blockedSecretSearch = await executeEnvelopedWebSearchBrief({
@@ -3190,7 +3191,8 @@ import { extractForwardedRecordText, weixinParts } from "../dist/src/channels/we
   const s51Home = path.join(s51Dir, "home");
   const s51Repo = path.join(s51Home, "Projects", "p11-demo");
   try {
-    assert.equal(STEWARD_LLM_TOOLS.some((t) => t.function.name === "manage_vibe_coding"), false);
+    const fleetPluginSrc51 = fs.readFileSync(path.join(process.cwd(), "dsh-runtime/plugins/amb-steward-fleet.mjs"), "utf8");
+    assert.equal(fleetPluginSrc51.includes("manage_vibe_coding"), false);
     assert.equal(Boolean(extractTrailingPlainTextQuestion("改完这一步了，要不要先切到 B 方案？")?.question.includes("切到 B 方案")), true);
     assert.equal(probeLocalHostPresence({ platform: "darwin", awayIdleThresholdMs: 180_000, execSyncFn: () => '"HIDIdleTime" = 240000000000' }).ownerAwayFromDesk, true);
     assert.equal(probeLocalHostPresence({ platform: "darwin", awayIdleThresholdMs: 180_000, execSyncFn: () => '"HIDIdleTime" = 15000000000' }).ownerAwayFromDesk, false);

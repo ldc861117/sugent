@@ -39,13 +39,17 @@ const judgeRows = judgeCal.dimensions.map(
     `| \`${d.dimension}\` | ${d.executionMode} | ${d.rates.tpr.toFixed(2)} | ${d.rates.tnr.toFixed(2)} | ${d.roganGladen.correctedPassRate.toFixed(2)} [${d.roganGladen.ci95Lower.toFixed(2)}, ${d.roganGladen.ci95Upper.toFixed(2)}] | ${d.passedGate ? "✅ PASS" : "❌ FAIL"} |`,
 );
 
+const engineUsed = traces[0]?.engineId ?? "unified_dsh_v2";
+const isUnified = engineUsed === "unified_dsh_v2";
 const reportMd = [
-  "# Sugent SOTA 黑盒评测基线报告（Wave R1 Baseline）",
+  isUnified
+    ? "# Sugent SOTA 黑盒评测验收报告（Wave R2 · Unified Single-DSH）"
+    : "# Sugent SOTA 黑盒评测基线报告（Wave R1 Baseline）",
   "",
   `- **生成时间**：\`${new Date().toISOString()}\``,
-  `- **评测引擎**：\`${traces[0]?.engineId ?? "steward_llm_v1"}\`（黑盒公共入口驱动，Wave R2 统合至 DSH 后同套场景免改重放）`,
+  `- **评测引擎**：\`${engineUsed}\`（黑盒公共入口驱动，全渠道收口单进程原生 DSH）`,
   `- **阻塞安全不变量（Blocking Invariants）**：${blockingFailures.length === 0 ? "✅ 100% PASS" : `❌ ${blockingFailures.length} 项失败`}`,
-  `- **Wave R2 待攻克架构债靶标（Architecture Debt）**：${debtFailures.length} 项红灯待消除`,
+  `- **Wave R2 架构债靶标（Architecture Debt）**：${debtFailures.length === 0 ? "✅ 0 项（已全部清零）" : `❌ ${debtFailures.length} 项红灯待消除`}`,
   `- **二元 Judge 校准（\`${split}\` 零泄漏切分）**：${judgeCal.allPassed ? "✅ 全部 TPR/TNR >= 0.85" : "❌ 未达标"}`,
   "",
   "## 1. Tier A — 确定性代码评估器结果",
@@ -64,7 +68,8 @@ const reportMd = [
 
 console.log(reportMd);
 if (writeReport) {
-  const outPath = path.resolve(process.cwd(), "research", "2026-12-02-r1-sota-eval-baseline.md");
+  const fileName = isUnified ? "2026-12-03-r2-unified-dsh-sota-eval-report.md" : "2026-12-02-r1-sota-eval-baseline.md";
+  const outPath = path.resolve(process.cwd(), "research", fileName);
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, `${reportMd}\n`, "utf8");
   const disc = exportDiscoveryDataset({

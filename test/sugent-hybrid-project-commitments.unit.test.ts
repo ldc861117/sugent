@@ -6,7 +6,6 @@ import { parseRepoRoadmapMarkdown } from "../src/sugent/edge-tentacle-hub.js";
 import { SugentKnowledgeGraph } from "../src/sugent/knowledge-graph.js";
 import { LocalBudgetLedger } from "../src/sugent/local-budget.js";
 import { OwnerChannelStewardRouter } from "../src/sugent/owner-channel-steward-router.js";
-import { StewardLlmAgent } from "../src/sugent/steward-llm-agent.js";
 import { SugentStewardHostService } from "../src/sugent/steward-host-service.js";
 
 describe("Hybrid project planning & /ops commitment bridge", () => {
@@ -84,14 +83,11 @@ describe("Hybrid project planning & /ops commitment bridge", () => {
       expect(routeRes.reply).toContain("上线后跑通首个项目群试运行");
       expect(host.drainPendingOpsCommitmentUpdates().some((u) => u.id === "todo:repo:ldc/sugent:a1b2c3d4" && u.status === "closed")).toBe(true);
 
-      // Natural language complete_todo tool closes snoozed P3.6 early & enqueues sync update
-      const llmAgent = new StewardLlmAgent({
-        toolsPort: host as unknown as ConstructorParameters<typeof StewardLlmAgent>[0]["toolsPort"],
-        getEndpoint: () => ({ baseUrl: "http://127.0.0.1:0", apiKey: "test", model: "test" }),
+      // DSH steward_fleet complete_todo closes snoozed P3.6 early & enqueues sync update
+      const toolOut = await host.executeDshStewardFleetOp({
+        op: "complete_todo",
+        args: { todoQuery: "P3.6" },
       });
-      const toolOut = await (llmAgent as unknown as {
-        executeTool: (name: string, args: Record<string, unknown>, domain: string, channel: string) => Promise<Record<string, unknown>>;
-      }).executeTool("complete_todo", { todoQuery: "P3.6" }, "owner_private", "weixin");
       expect(toolOut.ok).toBe(true);
       expect(toolOut.roadmapItemId).toBe("P3.6");
       expect(host.drainPendingOpsCommitmentUpdates().some((u) => u.id === "todo:repo:ldc/sugent:e5f60708" && u.status === "closed")).toBe(true);

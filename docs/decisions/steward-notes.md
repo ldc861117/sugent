@@ -305,3 +305,12 @@
 2. **为什么以架构无关「公共入口黑盒 Trace × 双轨代码评估器 × 零泄漏统计校准 Judge」为 Wave R2–R4 唯一标尺**：
    - 旧内测多用 `StewardLlmAgent` / `converse()` 内部桩自证，换引擎时无法同场公平 A/B。[`evals/`](../../evals/cli/run-sota-eval.ts) 新框架改以渠道公共入口驱动并产出架构无关 `SugentEvalTrace`：① **Tier A 双轨代码评估器**将 `blocking_invariant`（M5 金丝雀、群非 `@` 静默、反乒乓静音、双时态排他更替 `100% PASS`）与 `architecture_debt` 解耦；② **Tier B 三维二元 Judge**强制 `train/dev/test` 零泄漏物理隔离，报真实 `TPR/TNR >= 0.85` 与 Rogan-Gladen Bootstrap 95% CI（`2,000` 次）；③ **Tier C** 复用 `redactTranscriptSecrets` + Gestalt 交互边注评审台持续沉淀真实线上失败模式。
    - Wave R1 基线（[`2026-12-02-r1-sota-eval-baseline.md`](../../research/2026-12-02-r1-sota-eval-baseline.md)）已客观锁定两项 `architecture_debt` 靶标——`WECHAT_IMAGE_DROPPED_BY_INTERCEPT`（`ownerStewardIntercept` 仅转 `text` 丢弃微信图片）与 `MAX_TOOL_ROUNDS_CAPPED_AT_4`（`StewardLlmAgent` `round < 5` 硬上限截断），将作为 Wave R2 退役 `StewardLlmAgent` 并统合至单进程原生 DSH 时的必消红灯。
+
+## 2026-12-03 · Wave R2 真·一脑归核：退役 `StewardLlmAgent`、全渠道收口单进程原生 DSH 与双架构债清零
+
+1. **为什么保留超薄 `OwnerChannelStewardRouter`（`passThroughToUnifiedAgent: true`）而非一刀删光，同时彻底退役 `StewardLlmAgent`**：
+   - 将 [`steward-llm-agent.ts`](../../archive/sugent-legacy/src/steward-llm-agent.ts) 与专属单测归档后，主理人在 `weixin`、`wechat_envoy`、`feishu`、`web` 四个入口彻底消灭了“第二套 OpenAI 工具循环 + 截胡丢图”结构性缺陷；与此同时，保留超薄 [`OwnerChannelStewardRouter`](../../src/sugent/owner-channel-steward-router.ts) 仅处理 `0-Token` 确定性指令（`/done`、`/ok`、`/retry-stronger`、离座决策 `1/2/3`、离线 3 秒转发简报兜底），其余自然语言与图文直通 [`BotRuntime`](../../src/core/runtime.ts) 与单进程原生 `@deepseek-ai/dsh`，兼顾省 Token 秒回与全功能多模态长链。
+2. **双路严隔离与持久门禁平迁**：
+   - [`src/app.ts`](../../src/app.ts) 与 [`BotRuntime`](../../src/core/runtime.ts) 对 `stewardContextBrief` 与 `ownerChatHooks` 施加 `!isGroup && isOwner` 硬隔离，确保访客私聊与群聊零泄露主理人北极星目标/图谱简报；`concierge_messages` 的 `steward:double_confirm:owner` Gate 持久化与 `L0_record_only` 阻断平迁至 [`SugentStewardHostService.executeDshConciergeOp`](../../src/sugent/steward-host-service.ts)；[`OpenAICompatClient.streamChat`](../../src/llm/client.ts) 新增非 SSE JSON 兼容。
+   - **macOS 本地原生模块 ABI 备注**：macOS 下 `dsh-runtime/node_modules/better-sqlite3` 按 `./node_modules/.bin/electron`（Node 24 ABI）编译，因此在 [`evals/core/s5-dsh-worker.mjs`](../../evals/core/s5-dsh-worker.mjs) 验证真实 `@deepseek-ai/dsh` 6 轮 `steward_fleet` 工具闭环时优先通过 `ELECTRON_RUN_AS_NODE=1` 拉起 Electron 运行时，彻底对齐桌面生产进程。
+   - 收敛结果：[`src/sugent/`](../../src/sugent/index.ts) 降至 `89` 文件 / `76,759 LOC`（`S4` 微信透传 `imagesDeliveredToModel === 1`、`S5` 6 轮 DSH 工具循环 PASS，[`2026-12-03-r2-unified-dsh-sota-eval-report.md`](../../research/2026-12-03-r2-unified-dsh-sota-eval-report.md) 全绿）。

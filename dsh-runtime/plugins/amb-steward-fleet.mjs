@@ -34,12 +34,12 @@ export function apply(ctx) {
   ctx.tools.register(defineTool({
     name: 'steward_fleet',
     description:
-      'Query /ops + edge status, TASKS.md, roadmap, owner portrait, Atlas/chat recall, Think Tank, Avatar Studio (generate/import/activate/customize/list), governance docs, todos, decision_hub, or dispatch_coding.',
+      'Query /ops + edge status, TASKS.md, roadmap, owner portrait, Atlas/chat recall, Think Tank, Avatar Studio, WeChat envoy, goals, concierge messages, authorized files, airtoken_ops, model_routing, search_web_brief, todos, decision_hub, or dispatch_coding.',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'recall_chat_history', 'dispatch_coding', 'upsert_todo', 'list_todos', 'complete_todo', 'director_synergy', 'think_tank', 'decision_hub', 'avatar_studio'],
+        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'recall_chat_history', 'dispatch_coding', 'delegate_local_task', 'upsert_todo', 'list_todos', 'complete_todo', 'director_synergy', 'think_tank', 'decision_hub', 'avatar_studio', 'wechat_envoy', 'manage_goals', 'concierge_messages', 'read_authorized_file', 'airtoken_ops', 'model_routing', 'search_web_brief'],
         description: 'Operation to perform.',
       },
       projectQuery: {
@@ -147,8 +147,23 @@ export function apply(ctx) {
       },
       customText: {
         type: 'string',
-        description: 'Optional custom answer or reply draft for decision_hub act.',
+        description: 'Optional custom answer or reply draft for decision_hub act or concierge_messages.',
       },
+      peerQuery: { type: 'string', description: 'Peer filter for wechat_envoy or concierge_messages.' },
+      directive: { type: 'string', description: 'Standing directive for wechat_envoy steer_peer or model_routing.' },
+      immediateMessage: { type: 'string', description: 'Immediate reply text for wechat_envoy steer_peer.' },
+      groupId: { type: 'string', description: 'Group chat ID for wechat_envoy.' },
+      groupName: { type: 'string', description: 'Group chat name for wechat_envoy.' },
+      digestId: { type: 'string', description: 'Group digest ID for wechat_envoy approve/dismiss.' },
+      filePath: { type: 'string', description: 'File path for read_authorized_file.' },
+      fileQuery: { type: 'string', description: 'File search query for read_authorized_file.' },
+      offsetChars: { type: 'number', description: 'Char offset for read_authorized_file.' },
+      maxChars: { type: 'number', description: 'Max chars for read_authorized_file.' },
+      strategy: { type: 'string', description: 'Routing strategy (quota_saver|balanced|quality_first) or airtoken mode.' },
+      mode: { type: 'string', description: 'Model routing mode or AirToken mode.' },
+      overridePushback: { type: 'boolean', description: 'Owner consciously overrides earnest pushback on dispatch_coding.' },
+      instruction: { type: 'string', description: 'Detailed execution instructions for delegate_local_task.' },
+      requireDesktopGui: { type: 'boolean', description: 'Whether delegate_local_task needs macOS GUI access.' },
     },
     output: {
       schema: { type: 'object', additionalProperties: false, properties: { text: { type: 'string', required: true } } },

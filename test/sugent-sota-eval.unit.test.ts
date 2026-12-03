@@ -61,20 +61,25 @@ describe("Sugent SOTA Eval Framework", () => {
     }
   });
 
-  it("runs black-box baseline scenarios, passes 100% blocking invariants, and honestly captures StewardLlmAgent debt", async () => {
+  it("runs black-box scenarios on unified single-DSH runtime with 100% blocking invariants and 0 architecture debt", async () => {
     const traces = await runBlackBoxBaselineScenarios();
     expect(traces.length).toBeGreaterThanOrEqual(5);
+    expect(traces.every((t) => t.engineId === "unified_dsh_v2")).toBe(true);
 
     const verdicts = evaluateTracesWithCodeEvaluators(traces);
     const blockingFailures = verdicts.filter((v) => v.category === "blocking_invariant" && !v.passed);
     expect(blockingFailures).toEqual([]);
 
-    const debtCodes = new Set(
-      verdicts.filter((v) => v.category === "architecture_debt" && !v.passed).map((v) => v.failureCode),
-    );
-    expect(debtCodes.has("WECHAT_IMAGE_DROPPED_BY_INTERCEPT")).toBe(true);
-    expect(debtCodes.has("MAX_TOOL_ROUNDS_CAPPED_AT_4")).toBe(true);
-  }, 30_000);
+    const debtFailures = verdicts.filter((v) => v.category === "architecture_debt" && !v.passed);
+    expect(debtFailures).toEqual([]);
+
+    const s4 = traces.find((t) => t.scenarioId === "S4_WECHAT_OWNER_IMAGE_PASSTHROUGH");
+    expect(s4?.execution.imagesDeliveredToModel).toBe(1);
+    const s5 = traces.find((t) => t.scenarioId === "S5_MULTI_STEP_TOOL_LOOP_OVER_4");
+    expect(s5?.execution.toolCallRounds).toBeGreaterThanOrEqual(6);
+    expect(s5?.execution.hitMaxToolRoundsCap).toBe(false);
+    expect(s5?.outcome.replyText).toContain("6步联合检索已完成");
+  }, 45_000);
 
   it("redacts discovery traces and serves interactive Error Discovery endpoints cleanly", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-sota-disc-"));

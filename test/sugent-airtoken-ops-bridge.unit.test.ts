@@ -6,17 +6,13 @@ import {
   AirTokenOpsBridgeClient,
   LocalBudgetLedger,
   OwnerChannelStewardRouter,
-  StewardLlmAgent,
   SugentKnowledgeGraph,
   SugentStewardHostService,
   buildAirTokenBridgeMethods,
   detectAirTokenSecretLeak,
   normalizeAirTokenUrls,
   parseAirTokenNaturalShortcut,
-  type StewardWorkbenchLike,
 } from "../src/sugent/index.js";
-
-const mockGatewayUrl = ["http:", "", "127.0.0.1:8317", "v1"].join("/");
 
 function makeService(opts: {
   airtokenEnv?: Record<string, string | undefined>;
@@ -150,37 +146,21 @@ describe("AirTokenOpsBridgeClient & Conversational Integration", () => {
     });
     expect(grp.handled).toBe(false);
 
-    // LLM tool gate rejects non-owner_private domain
-    const agent = new StewardLlmAgent({
-      getEndpoint: () => ({ baseUrl: mockGatewayUrl, apiKey: "k", model: "m" }),
-      toolsPort: {
-        getWorkbench: () => ({
-          callerDomain: "cowork_shared",
-          quietHoursActive: false,
-          ledger: { version: 1, updatedAt: "", relationships: [], goals: [], guardrails: [], commitments: [], resources: [] },
-          cadence: { dateKey: "2026-11-27", state: { nonUrgentSentCount: 0, dailySoftQuota: 0, morningDigestQueue: [] } },
-          antigravity: { surfacesScanned: [], totalSessions: 0, totalSubagentsFolded: 0, sessions: [], projects: [] },
-        }) as StewardWorkbenchLike,
-        queryLedger: () => ({ goals: [], commitments: [], guardrails: [], relationships: [], resources: [] }),
-        findArchiveResources: () => [],
-        upsertArchiveResource: () => [],
-        mutateCommitment: () => { throw new Error("unused"); },
-        mutateGoal: () => { throw new Error("unused"); },
-        mutateTrust: () => { throw new Error("unused"); },
-        submitDropzone: async () => { throw new Error("unused"); },
-        scanCadence: () => { throw new Error("unused"); },
-        setQuietHours: () => { throw new Error("unused"); },
-        setProjectTier: () => { throw new Error("unused"); },
-        markSessionViewed: () => { throw new Error("unused"); },
-        comprehendSession: async () => { throw new Error("unused"); },
-        dispatchAntigravity: async () => { throw new Error("unused"); },
-        manageAirTokenOps: (i) => svc.executeAirTokenOpsToolAction(i),
-      },
+    // DSH steward_fleet tool gate rejects group / non-owner contexts and allows owner airtoken_ops
+    const blocked = await svc.executeDshStewardFleetOp({
+      isGroup: true,
+      op: "airtoken_ops",
+      args: { subAction: "extend" },
     });
-    const blocked = await (agent as unknown as {
-      executeManageAirTokenOpsTool(a: Record<string, unknown>, d: string): Promise<Record<string, unknown>>;
-    }).executeManageAirTokenOpsTool({ action: "extend", preset: "8h" }, "cowork_shared");
     expect(blocked.ok).toBe(false);
-    expect(blocked.errorCode).toBe("OWNER_ONLY_TOOL");
+    expect(blocked.errorCode).toBe("OWNER_PRIVATE_ONLY");
+
+    const okOps = await svc.executeDshStewardFleetOp({
+      isGroup: false,
+      op: "airtoken_ops",
+      args: { subAction: "status" },
+    });
+    expect(okOps.ok).toBe(true);
+    svc.dispose();
   });
 });

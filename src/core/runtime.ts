@@ -112,6 +112,11 @@ export interface RuntimeOptions {
     text: string,
     onBeforeReply?: () => Promise<void>,
   ) => Promise<{ handled: boolean; reply?: string } | undefined>;
+  /** 统一收口至原生 DSH / streamChat 时的主理人薄上下文注入与回合后消化钩子（非主理人/群聊必须返回空） */
+  ownerChatHooks?: {
+    systemBrief?: (ev: InboundEvent, conversationId: string) => string;
+    onTurnCompleted?: (ev: InboundEvent, userText: string, replyText: string) => void;
+  };
   /**
    * 模型请求失败后调用：核对 Key 是否已失效（例如在 Modelflare 控制台被删）并重新签发。
    * 返回 true = 换了 Key，这条消息自动再试一次（只在还没有任何输出时）。缺省不重试。
@@ -449,7 +454,9 @@ export class BotRuntime {
     run.userStored = true;
     const history = store.contextWindow(conv.id, this.opts.contextMessages, this.opts.contextChars);
     const messages: ChatMessage[] = [];
-    if (bot.systemPrompt.trim()) messages.push({ role: "system", content: bot.systemPrompt });
+    const ownerBrief = this.opts.ownerChatHooks?.systemBrief?.(ev, conv.id)?.trim() ?? "";
+    const sys = [bot.systemPrompt.trim(), ownerBrief].filter(Boolean).join("\n\n");
+    if (sys) messages.push({ role: "system", content: sys });
     for (const m of history) if (m.role !== "system") messages.push({ role: m.role, content: m.content });
     const last = messages[messages.length - 1];
     if (seen.length && last?.role === "user" && typeof last.content === "string") {
@@ -472,6 +479,11 @@ export class BotRuntime {
       });
       const finalText = full || acc || t("runtime.emptyReply");
       store.addMessage(conv.id, "assistant", finalText);
+      try {
+        this.opts.ownerChatHooks?.onTurnCompleted?.(ev, text, finalText);
+      } catch {
+        /* ignore post-turn digest errors */
+      }
       await out.apply({ type: "stream.finish", text: note ? `${note}\n\n${finalText}` : finalText });
     } catch (e) {
       const err = e as Error & { status?: number };

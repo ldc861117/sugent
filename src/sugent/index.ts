@@ -45,7 +45,6 @@ export * from "./authorized-file-reader.js";
 export * from "./steward-host-service.js";
 export * from "./steward-conversation.js";
 export * from "./steward-mcp.js";
-export * from "./steward-llm-agent.js";
 export * from "./avatar-rig.js";
 export * from "./avatar-pose-rig.js";
 export * from "./avatar-studio.js";

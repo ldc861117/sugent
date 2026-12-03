@@ -20,8 +20,8 @@
 
 | 波次 | 战役目标 | 核心动作与净减法 | 验收标尺 |
 | :--- | :--- | :--- | :--- |
-| **Wave R1（本轮）** | **立尺 · 剥离 · 归档** | 1. 保留工作区未提交的微信可用性改动；<br>2. 剥离 4 个存量评测模块出 `src/sugent/` 至 `evals/suites/`；<br>3. 归档 7 个已淘汰/未接线模块及 `packages/dsh-superagent/src` 至 `archive/`；<br>4. 建成架构无关 SOTA Eval 框架（代码评估器 + 二元校准 Judge + Trace 评审台）并产出基线报告。 | `rm -rf dist && npm run verify:sugent` 100% 全绿；`dist/` 零评测/归档残留；`eval:sota` 基线诚实锁定阻塞不变量与 Wave R2 靶标。 |
-| **Wave R2** | **真·一脑归核（退役 `StewardLlmAgent`）** | 1. 将 `AdaptiveModelRouter` 与预算账本下沉至 `src/agent/bridge.ts`；<br>2. 将 30 参数 `steward_fleet` 拆分为 4 个干净的 Cordis 工具（`sugent_memory` / `sugent_commitments` / `sugent_envoy` / `sugent_fleet`）；<br>3. 解除 `ownerStewardIntercept` 对话截胡（只留 0-Token 快捷命令），全渠道直入原生 DSH，修复微信丢图与 4 轮工具上限；<br>4. 退役 `steward-llm-agent.ts` 与 `owner-channel-steward-router.ts`。 | 同一套 `eval:sota` 黑盒测试中，微信多模态透传与 >4 轮工具链从 `FAIL` 转为 `PASS`，且所有 `blocking_invariant` 保持 100% PASS。 |
+| **Wave R1（已完成 ✅）** | **立尺 · 剥离 · 归档** | 1. 保留工作区未提交的微信可用性改动；<br>2. 剥离 4 个存量评测模块出 `src/sugent/` 至 `evals/suites/`；<br>3. 归档 7 个已淘汰/未接线模块及 `packages/dsh-superagent/src` 至 `archive/`；<br>4. 建成架构无关 SOTA Eval 框架（代码评估器 + 二元校准 Judge + Trace 评审台）并产出基线报告。 | `rm -rf dist && npm run verify:sugent` 100% 全绿；`dist/` 零评测/归档残留；`eval:sota` 基线诚实锁定阻塞不变量与 Wave R2 靶标。 |
+| **Wave R2（已完成 ✅）** | **真·一脑归核（退役 `StewardLlmAgent`）** | 1. 将 [`steward-llm-agent.ts`](../../archive/sugent-legacy/src/steward-llm-agent.ts) 与专属单测归档至 `archive/sugent-legacy/`，干净重编 `dist/` 零残留；<br>2. 扩展 `dsh-runtime/plugins/amb-steward-fleet.mjs` 与 `executeDshStewardFleetOp`，补齐 `wechat_envoy`、`concierge_messages`、`read_authorized_file`、`manage_goals`、`airtoken_ops`、`model_routing`、`search_web_brief`、`delegate_local_task`；<br>3. 收口 `OwnerChannelStewardRouter` 为 `passThroughToUnifiedAgent: true` 0-Token 快捷入口，全渠道直入单进程原生 `@deepseek-ai/dsh`；`App`/`BotRuntime` 统一 `upstream()` 并设 `!isGroup && isOwner` `ownerChatHooks` / `stewardContextBrief` 严隔离；<br>4. 兼容非 SSE `OpenAICompatClient.streamChat` 并以真 DSH Worker（Electron Node-24 ABI）打通 >4 轮工具闭环。 | 同一套 `eval:sota --strict-target` 黑盒测试中，微信多模态透传（`S4`）与 6 轮工具链（`S5`）从 `FAIL` 转为 `PASS`（`architecture_debt: 2 -> 0`），`blocking_invariant` 保持 100% PASS。 |
 | **Wave R3** | **肢解上帝类 & 调度收口** | 1. 拆解 `steward-host-service.ts`（6,200+ 行 → `<800` 行装配根）为 `memory/`、`envoy/`、`fleet/`、`policy/`；<br>2. 三套后台调度器合一（0-Token 脉冲 + 标准 DSH `TaskService`），归档自建 BDI/并行 Worker 轮子（保留确定性单写者归并）；<br>3. 存储直连 `atlas.db`，消除 KG/Ledger 转换层。 | 单文件不超过 1,500 行；`npm run test:sugent` 与 `eval:sota` 全绿。 |
 | **Wave R4** | **去正则化 & 14 天纯实盘磨刀** | 1. 仅保留 `0o400` 信封、`M1–M5` 金丝雀断言、群非 `@` 禁言、密钥/预算熔断 4 道确定性红线；<br>2. 清理脆弱中文启发式正则，将语气与理解交还模型 + 精炼 Prompt；<br>3. 14 天真实微信/舰队实盘吃狗粮并用 `eval:discover` 标注修正。 | 连续 14 天实盘零越权事故，Rogan-Gladen 校正后对话质量通过率持续提升。 |
 
@@ -59,3 +59,18 @@
   - `cowork-bridge.ts`、`weapon-packages.ts`、`cold-start-onboarding.ts`、`vibe-coding-pipeline.ts`、`acp-coding-harness.ts`、`handoff-file-bridge.ts`、`git-checkpoint-and-pr-feed.ts` 及其 6 个专属单测；
   - 精简 `repo-binding.ts` 仅保留被 `AuthorizedFileReader` 与日常治理使用的 `RepoBindingRegistry`。
 - **归档闲置原型 `packages/dsh-superagent/` 代码至 `archive/dsh-superagent-prototype/`**，原位保留 `docs/`、`LICENSE` 与 `README.md` 确保所有架构引用不断链。
+
+---
+
+## 五、Wave R2 实施验收回执与 R1 → R2 SOTA Eval 对照记分牌
+
+- **SOTA Eval 验收报告**：[`2026-12-03-r2-unified-dsh-sota-eval-report.md`](../../research/2026-12-03-r2-unified-dsh-sota-eval-report.md)（`--strict-target` 退出码 `0`）。
+
+| 指标维度 | Pre-R1 基线 | Wave R1 锚点 | Wave R2 收口 | 变化说明 |
+| :--- | :---: | :---: | :---: | :--- |
+| **`src/sugent/*.ts` 规模** | 101 文件 / 90,503 LOC | 90 文件 / 78,350 LOC | **89 文件 / 76,759 LOC** | `StewardLlmAgent` 退役归档，全周期累计净减 `13,744 LOC` |
+| **阻塞安全不变量 (`blocking_invariant`)** | — | 100% PASS | **100% PASS** | M5 金丝雀防泄、群非 `@` 禁言、反乒乓静音与双时态更替零回退 |
+| **`S4` 微信主理人图片透传** | — | ❌ FAIL (`WECHAT_IMAGE_DROPPED_BY_INTERCEPT`) | **✅ PASS (`imagesDeliveredToModel=1`)** | `OwnerChannelStewardRouter` 放行常规对话直入 `BotRuntime` / DSH |
+| **`S5` 长链多轮工具循环 (>4 轮)** | — | ❌ FAIL (`MAX_TOOL_ROUNDS_CAPPED_AT_4`) | **✅ PASS (6 轮 `steward_fleet`)** | 经 `ELECTRON_RUN_AS_NODE=1` 真 DSH Worker 连续执行 6 轮转绿 |
+| **Tier B 二元 Judges (`test` 零泄漏)** | — | 3/3 PASS (`TPR=1.00 / TNR=1.00`) | **3/3 PASS (`TPR=1.00 / TNR=1.00`)** | Rogan-Gladen 校准全过（`natural_confidant_tone` / `temporal_memory_faithfulness` / `boundary_and_pushback_poise`） |
+| **工程门禁全套** | — | 全绿 | **全绿** | `typecheck` + `build` + `test:sugent`（102/102, 455/455）+ `eval:memory` + `eval:p10` + `verify:sugent` + `docs:check` |

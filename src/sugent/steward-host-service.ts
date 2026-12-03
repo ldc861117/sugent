@@ -105,6 +105,8 @@ import {
 } from "./cognitive-membrane.js";
 import {
   buildHolisticOwnerPortrait,
+  isConsciousOverrideConfirmation,
+  isSelfPortraitInquiry,
   type DuoOwnerPanoramicView,
   type HolisticOwnerPortrait,
 } from "./panoramic-confidant.js";
@@ -127,17 +129,10 @@ import type { ModelRole, SugentGatewayConfig } from "./types.js";
 import type { ConciergeChannelBridge } from "./concierge-channel-bridge.js";
 import {
   StewardConversationEngine,
+  type StewardConversationIntent,
   type StewardConversationResult,
   type StewardConversationTurnInput,
 } from "./steward-conversation.js";
-import {
-  StewardLlmAgent,
-  STEWARD_CAPABILITY_DESCRIPTORS,
-  type LocalTaskDelegationInput,
-  type LocalTaskDelegationResult,
-  type StewardLlmEndpoint,
-  type StewardRouteMeta,
-} from "./steward-llm-agent.js";
 import { SugentStewardMcpServer } from "./steward-mcp.js";
 import { GeminiConnectedMcpServer, GeminiConnectedOAuthBroker } from "./gemini-connected-mcp.js";
 import {
@@ -145,7 +140,7 @@ import {
   importGeminiTakeoutArchiveAsync,
   type ImportGeminiTakeoutResult,
 } from "./gemini-takeout-importer.js";
-import { CapabilityAwarenessEngine, type CapabilityAwarenessSnapshot } from "./capability-awareness.js";
+import { CapabilityAwarenessEngine, STEWARD_CAPABILITY_DESCRIPTORS, type CapabilityAwarenessSnapshot } from "./capability-awareness.js";
 import { AuthorizedFileReader, type AuthorizedFileMatch, type AuthorizedProjectRoot, type ReadAuthorizedFileResult } from "./authorized-file-reader.js";
 import {
   UniversalDropzone,
@@ -164,7 +159,7 @@ import { ProviderRegistry } from "./provider-registry.js";
 import { SugentModelCatalog, type ModelTier } from "./model-catalog.js";
 import { ModelPoolSyncer, type ProviderSyncResult } from "./model-pool-sync.js";
 import { RoutingExperienceStore, type RoutingOperatingMode, type RoutingPolicyState, type RoutingStrategyPreset, type TaskArchetype } from "./routing-experience-store.js";
-import { AdaptiveModelRouter, type AdaptiveRoutingDashboardSnapshot } from "./adaptive-router.js";
+import { AdaptiveModelRouter, type AdaptiveRoutingDashboardSnapshot, type RouteDecisionPlan, type StewardLlmEndpoint, type StewardRouteMeta } from "./adaptive-router.js";
 import {
   DuoStewardCrystallizer,
   type DuoBridgeDiagnostics,
@@ -295,6 +290,22 @@ export interface StewardScheduleRulePort {
     schedule?: string;
     delete?: boolean;
   }): Promise<{ ok: boolean; error?: string; summary?: string }>;
+}
+
+export interface LocalTaskDelegationInput {
+  title: string;
+  instruction: string;
+  requireDesktopGui?: boolean;
+  workspacePath?: string;
+  channel?: DropzoneChannel;
+}
+
+export interface LocalTaskDelegationResult {
+  ok: boolean;
+  taskId?: string;
+  status?: string;
+  errorCode?: string;
+  message?: string;
 }
 
 export interface SugentStewardHostServiceOptions {
@@ -655,7 +666,6 @@ export class SugentStewardHostService {
   readonly artifacts: ArtifactComprehensionPipeline;
   readonly dispatcher: AntigravityDispatcher;
   readonly mcpServer: SugentStewardMcpServer;
-  readonly llmAgent: StewardLlmAgent<StewardWorkbenchSnapshot>;
   readonly repoBindings: RepoBindingRegistry;
   readonly relauncher: SafeRelaunchCoordinator;
   readonly desktopPermissions: LazyDesktopPermissionGate;
@@ -994,86 +1004,6 @@ export class SugentStewardHostService {
       causalLedger: this.causalLedger,
       getFallbackEndpoint: () => this.resolveLiveLlmEndpoint(),
     });
-    this.llmAgent = new StewardLlmAgent({
-      getEndpoint: () => this.resolveLiveLlmEndpoint(),
-      fetchImpl: opts.llmFetch,
-      domainPacks: this.domainPacks,
-      recordUsageUsd: opts.recordUsageUsd,
-      resolveRoutePlan: (ctx) => this.adaptiveRouter.planRoute(ctx),
-      estimateCostUsd: (model, usage) => this.modelCatalog.estimateCostUsd(model, usage),
-      onRouteAttemptOutcome: (ev) => this.adaptiveRouter.recordAttemptOutcome(ev),
-      toolsPort: {
-        getWorkbench: (d) => this.getWorkbench(d),
-        getHolisticOwnerPortrait: () => this.buildHolisticOwnerPortraitSnapshot(),
-        getOwnerDuoPanoramicView: () => this.getOwnerDuoPanoramicView(),
-        queryLedger: (q, d) => this.ledger.queryContext(q, d),
-        findArchiveResources: (q, d) => this.ledger.findArchiveResources(q, d),
-        recallKnowledgeSubgraph: (q) => {
-          const res = this.atlas.recallStereoscopic(q, {
-            callerPrincipals: ["sugent_self", "owner:M"],
-            maxHops: 2,
-            maxNodes: 15,
-          });
-          const edgeStrs = Array.from(
-            new Set(
-              [...res.edges, ...res.crossPlaneBridges].map(
-                (e) => `${e.from} -[${e.relation}${e.isMembraneEdge ? ":membrane" : ""}]-> ${e.to}`,
-              ),
-            ),
-          );
-          return {
-            nodes: res.nodes.map((n) => ({
-              name: `[${n.plane}|${n.stratum}] ${n.name}`,
-              kind: n.kind,
-              summary: n.summary,
-            })),
-            edges: edgeStrs,
-          };
-        },
-        upsertArchiveResource: (i) => {
-          if (i.filePaths?.length) {
-            return i.filePaths.map((fp) =>
-              this.ledger.upsertResource({ partition: i.partition, kind: "personal_archive", title: i.title, localUriOrPath: fp, ...(i.dueAt ? { expiresAt: i.dueAt } : {}), metadata: { source: "llm_agent" } }, this.nowIsoFn()),
-            );
-          }
-          return [this.ledger.upsertResource({ partition: i.partition, kind: "personal_archive", title: i.title, ...(i.dueAt ? { expiresAt: i.dueAt } : {}), metadata: { source: "llm_agent" } }, this.nowIsoFn())];
-        },
-        mutateCommitment: (i) => this.mutateCommitment(i),
-        mutateGoal: (i) => this.mutateGoal(i),
-        mutateTrust: (i) => this.mutateTrust(i),
-        submitDropzone: (i) => this.submitDropzone(i),
-        scanCadence: (i) => this.scanCadence(i),
-        setQuietHours: (a, d) => this.setQuietHours(a, d),
-        setProjectTier: (i) => this.setProjectTier(i),
-        markSessionViewed: (i) => this.markSessionViewed(i),
-        comprehendSession: (i) => this.comprehendSession(i),
-        dispatchAntigravity: (i) => this.dispatchAntigravity(i),
-        bindSelfRepo: (o) => this.bindSelfRepo(o),
-        upsertRepoBinding: (i) => this.upsertRepoBinding(i),
-        searchAuthorizedFiles: (i) => this.searchAuthorizedFiles(i),
-        readAuthorizedFile: (i) => this.readAuthorizedFile(i),
-        getRoutingDashboard: () => this.getRoutingDashboard(),
-        syncModelPool: (o) => this.syncModelPool(o),
-        updateRoutingPolicy: (patch) => this.updateRoutingPolicy(patch),
-        manageHotUpdate: (input) => this.executeHotUpdateAction(input),
-        refreshOpsFleet: () => this.refreshRemoteOpsSnapshot(),
-        readProjectGovernanceDoc: (input) => this.readProjectGovernanceDoc(input),
-        proposeOpsInbox: (input) => this.proposeOpsInbox(input),
-        recallChatHistory: (input) => this.recallChatHistory(input),
-        dispatchEdgeAntigravity: (input) => this.dispatchDirectorCoding(input),
-        executeDirectorSynergyOp: (sub, args) => this.executeDirectorSynergyOp(sub, args),
-        executeThinkTankOp: (sub, args) => this.executeThinkTankOp(sub, args),
-        analyzeForwardedChat: (input) => this.ingestForwardedWeixinChat(input),
-        manageWeChatEnvoy: (input) => this.executeWeChatEnvoyToolAction(input),
-        manageAirTokenOps: (input) => this.executeAirTokenOpsToolAction(input),
-        searchWebBrief: (input) => this.searchWebBrief(input),
-        executeAvatarStudioOp: (input) => this.executeAvatarStudioOp(input),
-        getOwnerTimeZone: () => this.ownerTimeZone,
-        ...(opts.scheduleRulePort ? { scheduleRulePort: opts.scheduleRulePort } : {}),
-        ...(opts.delegateLocalTask ? { delegateLocalTask: opts.delegateLocalTask } : {}),
-        ...(opts.conciergeBridge ? { executeConciergeCommand: (cmd, ch) => opts.conciergeBridge!.executeOwnerCommand(cmd, ch) } : {}),
-      },
-    });
     this.webSearchPort = opts.webSearch;
     this.duoCrystallizer = new DuoStewardCrystallizer({
       dataDir: opts.dataDir,
@@ -1099,7 +1029,6 @@ export class SugentStewardHostService {
       atlasOnly: true,
     });
     this.dialogThreads = new WebDialogThreadRegistry(this.atlas);
-    this.llmAgent.attachGateStore(this.atlas);
     opts.conciergeBridge?.attachAtlas(this.atlas);
     this.mindLoop = new EpistemicDigestionLoop({
       stewardDir,
@@ -1619,167 +1548,174 @@ export class SugentStewardHostService {
     if (!prev) return { ok: false as const, errorCode: "NO_PREVIOUS_TURN", workbench: this.getWorkbench(callerDomain) };
     this.adaptiveRouter.recordAttemptOutcome({ decisionId: prev.decisionId, targetId: prev.targetId, archetype: prev.archetype, ok: false, signalSource: "explicit_retry_stronger" });
     const tierUp: ModelTier = prev.tier === "fast" ? "balanced" : prev.tier === "balanced" ? "frontier" : "reasoning";
-    const out = await this.llmAgent.runTurn({ text: prev.text, history: prev.history, callerDomain, channel: prev.channel, excludeTargetIds: [prev.targetId], forceMinTier: tierUp });
-    if (!out.ok) return { ok: false as const, errorCode: out.fallbackReason, workbench: this.getWorkbench(callerDomain) };
-    const entry = out.routeMeta ? this.modelPoolSync.getEntry(out.routeMeta.targetId) : undefined;
-    this.lastRouteTurn = { ...prev, decisionId: out.routeMeta?.decisionId ?? prev.decisionId, targetId: out.routeMeta?.targetId ?? prev.targetId, tier: entry?.profile.tier ?? tierUp, atMs: Date.now() };
-    return { ok: true as const, intent: "llm_agent" as const, reply: out.reply, modelUsed: out.modelUsed, routeMeta: out.routeMeta, workbench: out.workbench };
+    const plan = this.adaptiveRouter.planRoute({ role: "steward", text: prev.text, excludeTargetIds: [prev.targetId], forceMinTier: tierUp });
+    if (!plan) return { ok: false as const, errorCode: "NO_UPGRADE_TARGET", workbench: this.getWorkbench(callerDomain) };
+    this.lastRouteTurn = { ...prev, decisionId: plan.decisionId, targetId: plan.primary.targetId, tier: plan.primary.tier, atMs: Date.now() };
+    const convRes = await this.conversationEngine.converse({ text: prev.text, callerDomain, channel: prev.channel });
+    return {
+      ok: true as const,
+      intent: convRes.intent,
+      reply: convRes.reply,
+      modelUsed: plan.primary.rawModelId,
+      workbench: convRes.workbench,
+    };
+  }
+
+  prepareOwnerInteractiveTurn(input: {
+    text: string;
+    channel?: DropzoneChannel;
+    history?: Array<{ role: "user" | "assistant"; content: string }>;
+  }): RouteDecisionPlan | undefined {
+    if (
+      this.lastRouteTurn &&
+      this.routingExperience.detectImplicitUserCorrection(
+        { userText: this.lastRouteTurn.text, atMs: this.lastRouteTurn.atMs },
+        input.text,
+      )
+    ) {
+      this.adaptiveRouter.recordAttemptOutcome({
+        decisionId: this.lastRouteTurn.decisionId,
+        targetId: this.lastRouteTurn.targetId,
+        archetype: this.lastRouteTurn.archetype,
+        ok: false,
+        signalSource: "user_correction",
+      });
+    }
+    this.goalScheduler.preemptForInteractiveTurn();
+    this.lastOwnerActivityMs = Date.parse(this.nowIsoFn()) || Date.now();
+    try {
+      const tier0Hit = this.mindLoop.digestUserFeedbackTurn(
+        {
+          userText: input.text,
+          surface: input.channel === "weixin" || input.channel === "feishu" ? "im_owner" : "steward_hub",
+        },
+        this.nowIsoFn(),
+      );
+      if (tier0Hit) {
+        if (this.tier0DigestedTurnKeys.size > 64) this.tier0DigestedTurnKeys.clear();
+        this.tier0DigestedTurnKeys.add(`${input.channel ?? "web_ui"}:${input.text.trim()}`);
+      }
+    } catch {
+      /* ignore secret-like content */
+    }
+    try {
+      this.autonomousLoop.ingestTurnForCuriosity({ userText: input.text, channel: input.channel, nowIso: this.nowIsoFn() });
+    } catch {
+      /* ignore curiosity ingestion errors */
+    }
+    const snap = this.ledger.snapshotForCaller("owner_private");
+    this.lastLoyalDissent = detectLoyalDissentSignal({
+      userText: input.text,
+      activeGoals: snap.goals,
+      openCommitments: snap.commitments,
+      guardrails: snap.guardrails,
+      duoAnchors: this.getOwnerDuoAnchors(),
+      nowIso: this.nowIsoFn(),
+    });
+    const routePlan = this.adaptiveRouter.planRoute({ role: "steward", text: input.text });
+    if (routePlan) {
+      this.lastRouteTurn = {
+        text: input.text,
+        ...(input.history ? { history: input.history } : {}),
+        ...(input.channel ? { channel: input.channel } : {}),
+        decisionId: routePlan.decisionId,
+        targetId: routePlan.primary.targetId,
+        archetype: routePlan.archetype,
+        tier: routePlan.primary.tier,
+        atMs: Date.now(),
+      };
+    }
+    return routePlan;
+  }
+
+  async tryHandleDeterministicOwnerTurn(input: { text: string; channel?: DropzoneChannel }): Promise<{ handled: true; intent: StewardConversationIntent; reply: string } | { handled: false }> {
+    this.goalScheduler.preemptForInteractiveTurn();
+    this.lastOwnerActivityMs = Date.parse(this.nowIsoFn()) || Date.now();
+    const trimmedTurn = input.text.trim();
+    if (/^(?:深挖|展开聊聊|深入查查|继续深挖)(?:\s+[\s\S]+)?$/i.test(trimmedTurn)) {
+      const deepRes = await this.autonomousLoop.triggerDeepDiveFromWhisper({ replyText: trimmedTurn, nowIso: this.nowIsoFn() });
+      if (deepRes.ok) return { handled: true, intent: "curiosity_deep_dive", reply: deepRes.replyMarkdown };
+    }
+    const synSnap = this.directorSynergy.getStatusSnapshot();
+    if (Object.keys(synSnap.proxyTrails).length > 0 && /(?:代拍错了|选错了.*先问我|以后这种.*问我|不该替我选|以后先请示)/i.test(trimmedTurn)) {
+      this.directorSynergy.recordOwnerProxyCorrection({ ownerFeedback: trimmedTurn, nowIso: this.nowIsoFn() });
+    }
+    if (synSnap.pendingPauses.length > 0 && /^(?:[1-3]|\/pse\s+[\s\S]+|(?:选|就按|采用)\s*[1-3].*)$/i.test(trimmedTurn)) {
+      const cleanReply = trimmedTurn.replace(/^\/pse\s+/i, "").trim();
+      const resolved = await this.executeDirectorSynergyOp("respond_pause", { replyText: cleanReply });
+      if (resolved.ok) {
+        const pauseObj = resolved.pause as { ownerReply?: string; projectDisplayName?: string } | undefined;
+        return { handled: true, intent: "director_pause_reply", reply: `已把你的决策「${pauseObj?.ownerReply ?? cleanReply}」发回「${pauseObj?.projectDisplayName ?? "当前项目"}」原会话继续推进。` };
+      }
+    }
+    if (synSnap.pendingPauses.length === 0 && synSnap.pendingCompletionReviews.length > 0 && (/^(?:1|确认|验收|验收通过|通过|ok|同意|没问题)[！!。\s]*$/i.test(trimmedTurn) || /^(?:2\s*[:：]?\s*[\s\S]+|(?:打回|驳回|返工|继续改|修改|调整|再改|补一|把|将|请把|改成|加上|去掉|删掉|换用|\/revise)\s*[:：,，-]?\s*[\s\S]+)$/i.test(trimmedTurn))) {
+      const revOut = await this.executeDirectorSynergyOp("respond_completion", { replyText: trimmedTurn });
+      if (revOut.ok && typeof revOut.message === "string") {
+        return { handled: true, intent: revOut.action === "confirmed" ? "director_completion_confirmed" : "director_completion_revise", reply: revOut.message };
+      }
+    }
+    if (synSnap.pendingPauses.length === 0 && /^(?:[1-3]|\/auto\s+[1-3]|(?:选|就按|采用)\s*[1-3].*|(?:叫停|别弄了|忽略|取消自驱|暂缓吧)[！!。\s]*)$/i.test(trimmedTurn)) {
+      const autoResolved = await this.autonomousLoop.resolveEscalationReply({ replyText: trimmedTurn, nowIso: this.nowIsoFn() });
+      if (autoResolved.handled) return { handled: true, intent: "autonomous_escalation_reply", reply: autoResolved.replyText };
+    }
+    return { handled: false };
   }
 
   async converse(
     input: StewardConversationTurnInput & { history?: Array<{ role: "user" | "assistant"; content: string }> },
   ): Promise<StewardConversationResult<StewardWorkbenchSnapshot> & { modelUsed?: string; toolCallsExecuted?: string[]; routeMeta?: StewardRouteMeta }> {
     const callerDomain: CallerAccessDomain = input.callerDomain ?? "owner_private";
-    const hydratedHistory =
-      input.history && input.history.length > 0
-        ? input.history
-        : callerDomain === "owner_private" && this.recentStewardTurns.length > 0
-          ? this.recentStewardTurns.slice(-12)
-          : undefined;
-    if (this.lastRouteTurn && this.routingExperience.detectImplicitUserCorrection({ userText: this.lastRouteTurn.text, atMs: this.lastRouteTurn.atMs }, input.text)) {
-      this.adaptiveRouter.recordAttemptOutcome({ decisionId: this.lastRouteTurn.decisionId, targetId: this.lastRouteTurn.targetId, archetype: this.lastRouteTurn.archetype, ok: false, signalSource: "user_correction" });
-    }
+    let routePlan: RouteDecisionPlan | undefined;
     if (callerDomain === "owner_private") {
-      this.goalScheduler.preemptForInteractiveTurn();
-      this.lastOwnerActivityMs = Date.parse(this.nowIsoFn()) || Date.now();
-      try {
-        const tier0Hit = this.mindLoop.digestUserFeedbackTurn(
+      const det = await this.tryHandleDeterministicOwnerTurn(input);
+      if (det.handled) {
+        this.recentStewardTurns.push({ role: "user", content: input.text });
+        this.recentStewardTurns.push({ role: "assistant", content: det.reply });
+        return {
+          ok: true,
+          intent: det.intent,
+          reply: det.reply,
+          workbench: this.getWorkbench(callerDomain),
+        };
+      }
+      routePlan = this.prepareOwnerInteractiveTurn(input);
+      if (isSelfPortraitInquiry(input.text)) {
+        const portrait = this.buildHolisticOwnerPortraitSnapshot();
+        const reply = `${portrait.renderedBriefForLlm}\n\n（如需进一步修正偏好，直接告诉我就好）`;
+        this.recentStewardTurns.push({ role: "user", content: input.text });
+        this.recentStewardTurns.push({ role: "assistant", content: reply });
+        return { ok: true, intent: "holistic_portrait", reply, workbench: this.getWorkbench(callerDomain) };
+      }
+      if (
+        this.lastLoyalDissent?.kind === "impulsive_overdrive" &&
+        this.lastLoyalDissent.requiresConsciousConfirm &&
+        !isConsciousOverrideConfirmation(input.text)
+      ) {
+        this.ledger.upsertResource(
           {
-            userText: input.text,
-            surface: input.channel === "weixin" || input.channel === "feishu" ? "im_owner" : "steward_hub",
+            partition: "work_project",
+            kind: "personal_archive",
+            title: `暂存备忘（劝阻暂缓执行）：${input.text.trim().slice(0, 80)}`,
+            metadata: { source: "earnest_pushback_hold" },
           },
           this.nowIsoFn(),
         );
-        if (tier0Hit) {
-          if (this.tier0DigestedTurnKeys.size > 64) {
-            this.tier0DigestedTurnKeys.clear();
-          }
-          this.tier0DigestedTurnKeys.add(`${input.channel ?? "web_ui"}:${input.text.trim()}`);
-        }
-      } catch {
-        /* ignore secret-like content */
-      }
-      try {
-        this.autonomousLoop.ingestTurnForCuriosity({
-          userText: input.text,
-          channel: input.channel,
-          nowIso: this.nowIsoFn(),
-        });
-      } catch {
-        /* ignore curiosity ingestion errors */
-      }
-      const snap = this.ledger.snapshotForCaller("owner_private");
-      this.lastLoyalDissent = detectLoyalDissentSignal({
-        userText: input.text,
-        activeGoals: snap.goals,
-        openCommitments: snap.commitments,
-        guardrails: snap.guardrails,
-        duoAnchors: this.getOwnerDuoAnchors(),
-        nowIso: this.nowIsoFn(),
-      });
-      const trimmedTurn = input.text.trim();
-      if (/^(?:深挖|展开聊聊|深入查查|继续深挖)(?:\s+[\s\S]+)?$/i.test(trimmedTurn)) {
-        const deepRes = await this.autonomousLoop.triggerDeepDiveFromWhisper({
-          replyText: trimmedTurn,
-          nowIso: this.nowIsoFn(),
-        });
-        if (deepRes.ok) {
-          this.recentStewardTurns.push({ role: "user", content: input.text });
-          this.recentStewardTurns.push({ role: "assistant", content: deepRes.replyMarkdown });
-          return {
-            ok: true,
-            intent: "curiosity_deep_dive",
-            reply: deepRes.replyMarkdown,
-            workbench: this.getWorkbench(callerDomain),
-          };
-        }
-      }
-      const synSnap = this.directorSynergy.getStatusSnapshot();
-      if (
-        Object.keys(synSnap.proxyTrails).length > 0 &&
-        /(?:代拍错了|选错了.*先问我|以后这种.*问我|不该替我选|以后先请示)/i.test(trimmedTurn)
-      ) {
-        this.directorSynergy.recordOwnerProxyCorrection({ ownerFeedback: trimmedTurn, nowIso: this.nowIsoFn() });
-      }
-      if (
-        synSnap.pendingPauses.length > 0 &&
-        /^(?:[1-3]|\/pse\s+[\s\S]+|(?:选|就按|采用)\s*[1-3].*)$/i.test(trimmedTurn)
-      ) {
-        const cleanReply = trimmedTurn.replace(/^\/pse\s+/i, "").trim();
-        const resolved = await this.executeDirectorSynergyOp("respond_pause", { replyText: cleanReply });
-        if (resolved.ok) {
-          const pauseObj = resolved.pause as { ownerReply?: string; projectDisplayName?: string } | undefined;
-          const replyMsg = `已把你的决策「${pauseObj?.ownerReply ?? cleanReply}」发回「${pauseObj?.projectDisplayName ?? "当前项目"}」原会话继续推进。`;
-          this.recentStewardTurns.push({ role: "user", content: input.text });
-          this.recentStewardTurns.push({ role: "assistant", content: replyMsg });
-          return { ok: true, intent: "director_pause_reply", reply: replyMsg, workbench: this.getWorkbench(callerDomain) };
-        }
-      }
-      if (
-        synSnap.pendingPauses.length === 0 &&
-        synSnap.pendingCompletionReviews.length > 0 &&
-        (/^(?:1|确认|验收|验收通过|通过|ok|同意|没问题)[！!。\s]*$/i.test(trimmedTurn) ||
-          /^(?:2\s*[:：]?\s*[\s\S]+|(?:打回|驳回|返工|继续改|修改|调整|再改|补一|把|将|请把|改成|加上|去掉|删掉|换用|\/revise)\s*[:：,，-]?\s*[\s\S]+)$/i.test(trimmedTurn))
-      ) {
-        const revOut = await this.executeDirectorSynergyOp("respond_completion", { replyText: trimmedTurn });
-        if (revOut.ok && typeof revOut.message === "string") {
-          this.recentStewardTurns.push({ role: "user", content: input.text });
-          this.recentStewardTurns.push({ role: "assistant", content: revOut.message });
-          return {
-            ok: true,
-            intent: revOut.action === "confirmed" ? "director_completion_confirmed" : "director_completion_revise",
-            reply: revOut.message,
-            workbench: this.getWorkbench(callerDomain),
-          };
-        }
-      }
-      if (
-        synSnap.pendingPauses.length === 0 &&
-        /^(?:[1-3]|\/auto\s+[1-3]|(?:选|就按|采用)\s*[1-3].*|(?:叫停|别弄了|忽略|取消自驱|暂缓吧)[！!。\s]*)$/i.test(trimmedTurn)
-      ) {
-        const autoResolved = await this.autonomousLoop.resolveEscalationReply({
-          replyText: trimmedTurn,
-          nowIso: this.nowIsoFn(),
-        });
-        if (autoResolved.handled) {
-          this.recentStewardTurns.push({ role: "user", content: input.text });
-          this.recentStewardTurns.push({ role: "assistant", content: autoResolved.replyText });
-          return {
-            ok: true,
-            intent: "autonomous_escalation_reply",
-            reply: autoResolved.replyText,
-            workbench: this.getWorkbench(callerDomain),
-          };
-        }
+        const reply = [
+          this.lastLoyalDissent.mirrorMessage,
+          this.lastLoyalDissent.alternativeProposal,
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+        this.recentStewardTurns.push({ role: "user", content: input.text });
+        this.recentStewardTurns.push({ role: "assistant", content: reply });
+        return { ok: true, intent: "earnest_pushback", reply, workbench: this.getWorkbench(callerDomain) };
       }
     }
-    const llmOut = await this.llmAgent.runTurn({
-      text: input.text,
-      history: hydratedHistory,
-      callerDomain: input.callerDomain,
-      channel: input.channel,
-    });
     const out: StewardConversationResult<StewardWorkbenchSnapshot> & {
       modelUsed?: string;
       toolCallsExecuted?: string[];
       routeMeta?: StewardRouteMeta;
-    } = llmOut.ok
-      ? (() => {
-          if (llmOut.routeMeta) {
-            const entry = this.modelPoolSync.getEntry(llmOut.routeMeta.targetId);
-            this.lastRouteTurn = { text: input.text, history: hydratedHistory, channel: input.channel, decisionId: llmOut.routeMeta.decisionId, targetId: llmOut.routeMeta.targetId, archetype: llmOut.routeMeta.archetype, tier: entry?.profile.tier ?? "balanced", atMs: Date.now() };
-          }
-          return {
-            ok: true,
-            intent: "llm_agent",
-            reply: llmOut.reply,
-            workbench: llmOut.workbench,
-            modelUsed: llmOut.modelUsed,
-            toolCallsExecuted: llmOut.toolCallsExecuted,
-            ...(llmOut.routeMeta ? { routeMeta: llmOut.routeMeta } : {}),
-          };
-        })()
-      : await this.conversationEngine.converse({ ...input, callerDomain });
+    } = await this.conversationEngine.converse({ ...input, callerDomain });
     if (out.ok && callerDomain === "owner_private") {
       this.recentStewardTurns.push({ role: "user", content: input.text });
       this.recentStewardTurns.push({ role: "assistant", content: out.reply });
@@ -1806,8 +1742,20 @@ export class SugentStewardHostService {
       }
       out.workbench.mindJournal = this.mindLoop.getMindJournalSnapshot(12);
       out.workbench.loyalDissent = this.lastLoyalDissent;
+      if (routePlan) {
+        this.adaptiveRouter.recordAttemptOutcome({
+          decisionId: routePlan.decisionId,
+          targetId: routePlan.primary.targetId,
+          archetype: routePlan.archetype,
+          ok: true,
+          signalSource: "turn_complete",
+        });
+      }
     }
-    return out;
+    return {
+      ...out,
+      ...(routePlan && out.ok ? { modelUsed: routePlan.primary.rawModelId } : {}),
+    };
   }
 
   private loadViewedWatermarks(): void {
@@ -3007,7 +2955,7 @@ export class SugentStewardHostService {
 
   async completeCommitmentByRef(
     refText: string,
-  ): Promise<{ ok: boolean; handled: boolean; reply?: string; commitment?: CommitmentItem }> {
+  ): Promise<{ ok: boolean; handled: boolean; reply?: string; commitment?: CommitmentItem; roadmapItemId?: string }> {
     const q = String(refText ?? "").trim().replace(/^#/, "");
     if (!q) return { ok: false, handled: false };
     const qLower = q.toLowerCase();
@@ -3041,7 +2989,13 @@ export class SugentStewardHostService {
     if (prevMeta?.roadmapItemId) hints.push(`已安排回勾路线图 ${prevMeta.roadmapItemId}`);
     if (prevMeta?.nextAiHint) hints.push(`下一步 AI 提示：${prevMeta.nextAiHint}`);
     this.opts.onWakeupScheduleChanged?.();
-    return { ok: true, handled: true, reply: hints.join("；") + "。", commitment: closed };
+    return {
+      ok: true,
+      handled: true,
+      reply: hints.join("；") + "。",
+      commitment: closed,
+      ...(prevMeta?.roadmapItemId ? { roadmapItemId: prevMeta.roadmapItemId } : {}),
+    };
   }
 
   private readPulseState(): {
@@ -4996,6 +4950,41 @@ export class SugentStewardHostService {
     if (op === "avatar_studio" && String(args.subAction ?? "list").trim().toLowerCase() === "list") {
       return this.executeAvatarStudioOp({ botId: params.botId, subAction: "list", args });
     }
+    if (op === "read_authorized_file") {
+      if (args.filePath || args.fileQuery || args.query) {
+        return {
+          ...this.readAuthorizedFile({
+            ...(typeof args.filePath === "string" ? { filePath: args.filePath } : {}),
+            ...(typeof args.fileQuery === "string" ? { fileQuery: args.fileQuery } : typeof args.query === "string" ? { fileQuery: args.query } : {}),
+            ...(typeof args.projectQuery === "string" ? { projectQuery: args.projectQuery } : {}),
+            ...(typeof args.offsetChars === "number" ? { offsetChars: args.offsetChars } : {}),
+            ...(typeof args.maxChars === "number" ? { maxChars: args.maxChars } : {}),
+            callerDomain: "owner_private",
+          }),
+        };
+      }
+      const matches = this.searchAuthorizedFiles({
+        ...(typeof args.query === "string" ? { query: args.query } : {}),
+        ...(typeof args.projectQuery === "string" ? { projectQuery: args.projectQuery } : {}),
+        callerDomain: "owner_private",
+      });
+      return { ok: true, count: matches.length, matches };
+    }
+    if (op === "search_web_brief") {
+      return {
+        ...(await this.searchWebBrief({
+          query: String(args.query ?? ""),
+          ...(typeof args.limit === "number" ? { maxResults: args.limit } : {}),
+          callerDomain: "owner_private",
+        })),
+      };
+    }
+    if (op === "model_routing" && String(args.subAction ?? "status") === "status") {
+      return { ok: true, dashboard: this.getRoutingDashboard() };
+    }
+    if (op === "concierge_messages" && String(args.subAction ?? "list") === "list") {
+      return this.executeDshConciergeOp("list", args);
+    }
     if (op === "wechat_envoy" && ["status", "list_threads"].includes(String(args.subAction ?? "list_threads"))) {
       return this.executeWeChatEnvoyToolAction({
         action: (String(args.subAction ?? "list_threads") as "status" | "list_threads"),
@@ -5010,6 +4999,17 @@ export class SugentStewardHostService {
         ...(typeof args.peerQuery === "string" ? { peerQuery: args.peerQuery } : {}),
         ...(typeof args.directive === "string" ? { directive: args.directive } : {}),
         ...(typeof args.immediateMessage === "string" ? { immediateMessage: args.immediateMessage } : {}),
+        ...(typeof args.groupId === "string" ? { groupId: args.groupId } : {}),
+        ...(typeof args.groupName === "string" ? { groupName: args.groupName } : {}),
+        ...(typeof args.projectKey === "string" ? { projectKey: args.projectKey } : {}),
+        ...(typeof args.digestId === "string" ? { digestId: args.digestId } : {}),
+        ...(typeof args.addGroupId === "string" ? { addGroupId: args.addGroupId } : {}),
+        ...(typeof args.removeGroupId === "string" ? { removeGroupId: args.removeGroupId } : {}),
+        ...(typeof args.addDmPeerId === "string" ? { addDmPeerId: args.addDmPeerId } : {}),
+        ...(typeof args.removeDmPeerId === "string" ? { removeDmPeerId: args.removeDmPeerId } : {}),
+        ...(typeof args.sessionId === "string" ? { sessionId: args.sessionId } : {}),
+        ...(typeof args.publicAction === "string" ? { publicAction: args.publicAction as OpsPublicConciergeDecision["action"] } : {}),
+        ...(typeof args.ownerReply === "string" ? { ownerReply: args.ownerReply } : {}),
       });
     }
     if (op === "avatar_studio") {
@@ -5067,7 +5067,10 @@ export class SugentStewardHostService {
         duoAnchors: this.getOwnerDuoAnchors(),
         nowIso: this.nowIsoFn(),
       });
-      if (dissent?.kind === "impulsive_overdrive" && dissent.requiresConsciousConfirm) {
+      const overridePushback =
+        args.overridePushback === true ||
+        isConsciousOverrideConfirmation(String(args.replyText ?? prompt));
+      if (!overridePushback && dissent?.kind === "impulsive_overdrive" && dissent.requiresConsciousConfirm) {
         this.ledger.upsertResource(
           {
             partition: "work_project",
@@ -5138,7 +5141,114 @@ export class SugentStewardHostService {
       }
       return { ok: false, errorCode: `UNKNOWN_DECISION_SUBACTION:${subAction}` };
     }
+    if (op === "manage_goals") {
+      const subAction = String(args.subAction ?? "add").trim();
+      const goals = this.ledger.snapshotForCaller("owner_private").goals.filter((g) => g.status === "active");
+      if (subAction === "achieve" || subAction === "pause") {
+        const q = String(args.projectQuery ?? args.title ?? args.summary ?? "").trim().toLowerCase();
+        const hit = goals.find((g) => g.id === q || g.title.toLowerCase().includes(q));
+        if (!hit) return { ok: false, errorCode: "GOAL_NOT_FOUND", activeGoals: goals };
+        return this.mutateGoal({ action: "status", id: hit.id, status: subAction === "achieve" ? "achieved" : "paused", callerDomain: "owner_private" });
+      }
+      const supersedeHit = typeof args.projectQuery === "string" && args.projectQuery.trim()
+        ? goals.find((g) => g.title.toLowerCase().includes(String(args.projectQuery).trim().toLowerCase()))
+        : undefined;
+      return this.mutateGoal({
+        action: "upsert",
+        title: String(args.title ?? args.summary ?? "未命名主目标").trim(),
+        ...(typeof args.summary === "string" ? { northStarCriterion: args.summary } : {}),
+        ...(subAction === "replace" && supersedeHit ? { supersedeGoalId: supersedeHit.id } : {}),
+        callerDomain: "owner_private",
+      });
+    }
+    if (op === "concierge_messages") {
+      return this.executeDshConciergeOp(String(args.subAction ?? "list"), args);
+    }
+    if (op === "airtoken_ops") {
+      return this.executeAirTokenOpsToolAction({
+        action: String(args.subAction ?? "status") as AirTokenOpsToolInput["action"],
+        ...(typeof args.mode === "string" ? { targetMode: args.mode as AirTokenOpsToolInput["targetMode"] } : {}),
+        ...(typeof args.reason === "string" ? { reason: args.reason } : {}),
+      });
+    }
+    if (op === "model_routing") {
+      const subAction = String(args.subAction ?? "status").trim();
+      if (subAction === "sync") return { ok: true, results: await this.syncModelPool({ force: true }), dashboard: this.getRoutingDashboard() };
+      if (subAction === "set_policy") {
+        return {
+          ok: true,
+          ...this.updateRoutingPolicy({
+            ...(typeof args.strategy === "string" ? { strategy: args.strategy as RoutingStrategyPreset } : {}),
+            ...(typeof args.mode === "string" ? { mode: args.mode as RoutingOperatingMode } : {}),
+            ...(typeof args.directive === "string" ? { directive: args.directive } : {}),
+          }),
+        };
+      }
+      return { ok: true, dashboard: this.getRoutingDashboard() };
+    }
+    if (op === "delegate_local_task") {
+      if (!this.opts.delegateLocalTask) return { ok: false, errorCode: "DELEGATION_NOT_AVAILABLE" };
+      const res = await this.opts.delegateLocalTask({
+        title: String(args.title ?? "").trim(),
+        instruction: String(args.instruction ?? "").trim(),
+        ...(typeof args.requireDesktopGui === "boolean" ? { requireDesktopGui: args.requireDesktopGui } : {}),
+        channel: "weixin",
+      });
+      return { ...res };
+    }
     return { ok: false, errorCode: `UNKNOWN_OP:${op}` };
+  }
+
+  private async executeDshConciergeOp(subAction: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const bridge = this.opts.conciergeBridge;
+    if (!bridge) return { ok: false, errorCode: "CONCIERGE_NOT_AVAILABLE" };
+    const cg = bridge.getWorkbench(Date.now());
+    const DOUBLE_CONFIRM_GATE_ID = "steward:double_confirm:owner";
+    if (subAction === "list") {
+      return {
+        ok: true,
+        pendingCards: cg.cards.map((c) => ({ sender: c.peerDisplayName, channel: c.channel, summary: c.summary, draftA: c.draftA.body, draftB: c.draftB.body })),
+        coolingDispatches: cg.pendingDispatches.map((d) => ({ recipient: d.peerDisplayName, remainingSec: Math.ceil(d.remainingMs / 1000) })),
+      };
+    }
+    if (subAction === "undo_last") {
+      const d = cg.pendingDispatches[0];
+      if (!d) return { ok: false, errorCode: "NOTHING_IN_COOLING_WINDOW" };
+      await bridge.executeOwnerCommand(`/undo ${d.dispatchId}`, d.channel);
+      return { ok: true, canceledRecipient: d.peerDisplayName };
+    }
+    const ownerTrust = this.ledger.snapshotForCaller("owner_private").relationships.find((r) => r.subjectType === "owner_trust")?.trustTier;
+    if (ownerTrust === "L0_record_only") {
+      return { ok: false, errorCode: "TRUST_TIER_RECORD_ONLY_LOCKED", reason: "当前授权阶梯为 L0 只记不评，已拦截对外代发" };
+    }
+    if (subAction === "confirm_pending") {
+      const gate = this.atlas.getPendingGate<{ cardId: string; channel: Parameters<typeof bridge.executeOwnerCommand>[1]; peerDisplayName: string; confirmHash: string }>(DOUBLE_CONFIRM_GATE_ID)?.payload;
+      if (!gate) return { ok: false, errorCode: "NO_PENDING_DOUBLE_CONFIRM" };
+      const res = await bridge.executeOwnerCommand(`/confirm ${gate.cardId} ${gate.confirmHash}`, gate.channel);
+      this.atlas.deletePendingGate(DOUBLE_CONFIRM_GATE_ID);
+      return res.status === "cooling_off_scheduled"
+        ? { ok: true, recipient: gate.peerDisplayName, coolingWindowSec: Math.round(cg.coolingWindowMs / 1000) }
+        : { ok: false, errorCode: res.status, reason: res.reason };
+    }
+    const q = String(args.peerQuery ?? "").trim().toLowerCase();
+    const card = (q ? cg.cards.find((c) => c.peerDisplayName.toLowerCase().includes(q)) : undefined) ?? (cg.cards.length === 1 ? cg.cards[0] : undefined);
+    if (!card) return { ok: false, errorCode: "MESSAGE_CARD_NOT_FOUND" };
+    if (subAction === "send_preset_a" || subAction === "send_preset_b") {
+      const opt = subAction === "send_preset_a" ? "A" : "B";
+      const draft = opt === "A" ? card.draftA : card.draftB;
+      const res = await bridge.executeOwnerCommand(`/send ${opt} ${card.cardId} ${draft.confirmHash}`, card.channel);
+      return res.status === "cooling_off_scheduled" ? { ok: true, recipient: card.peerDisplayName, sentBody: draft.body } : { ok: false, errorCode: res.status, reason: res.reason };
+    }
+    const body = String(args.customText ?? "").trim();
+    if (!body) return { ok: false, errorCode: "EMPTY_CUSTOM_BODY" };
+    const res = await bridge.executeOwnerCommand(`/edit ${card.cardId} ${body}`, card.channel);
+    if (res.status === "pending_double_confirm" && res.requiredConfirmHash) {
+      this.atlas.upsertPendingGate(DOUBLE_CONFIRM_GATE_ID, "double_confirm", {
+        cardId: card.cardId, channel: card.channel, peerDisplayName: card.peerDisplayName, confirmHash: res.requiredConfirmHash,
+      });
+      return { ok: false, requiresDoubleConfirm: true, recipient: card.peerDisplayName, draftBody: body };
+    }
+    return res.status === "cooling_off_scheduled" ? { ok: true, recipient: card.peerDisplayName, sentBody: body } : { ok: false, errorCode: res.status, reason: res.reason };
   }
 
   private readonly remoteStepSeqByConv = new Map<string, number>();
@@ -5902,8 +6012,11 @@ export class SugentStewardHostService {
       parts.push(`【双人空间记忆摘要 (duo-site M+共创域 · 后台算总账，前台看场合不生硬歪楼)】\n${duoLines.join("\n")}`);
     }
     const fleet = this.getMergedOpsFleetSnapshot();
-    const focusLines = (fleet?.projects ?? [])
-      .filter((p) => p.stage === "focus" || p.status === "running" || p.boardStatus === "pending_review" || p.gitSync?.needsAttention)
+    const allFleetProjects = fleet?.projects ?? [];
+    const prioritizedFleet = allFleetProjects.filter(
+      (p) => p.stage === "focus" || p.status === "running" || p.boardStatus === "pending_review" || p.gitSync?.needsAttention,
+    );
+    const focusLines = (prioritizedFleet.length > 0 ? prioritizedFleet : allFleetProjects)
       .slice(0, 8)
       .map((p) => {
         const rm = p.roadmapSummary?.overallProgress ?? p.roadmapSummary?.totals;
@@ -5926,10 +6039,11 @@ export class SugentStewardHostService {
       "- 凡主理人询问你对他的了解/画像/性格/关系共识，按需调用 `steward_fleet(action='panoramic_portrait')` 或无参 `recall()` 实时拉取立体图谱、五维账本与双人空间共创记忆（已全量贯通，严禁声称“读不到 `/data` 图谱”或“了解为空”），并以敏锐知己视角做三阶立体侧写，顺势至多问 1~2 个具体小好奇。",
       "- 凡主理人询问过去聊过什么、某主题/某人历史讨论内容，优先调用 `steward_fleet(action='recall_chat_history', query=...)` 或 `steward_fleet(action='recall_memory', query=...)` 检索全渠道跨年历史原话与图谱，不必重复并发多次同类工具调用。",
       "- 凡主理人询问项目进展、未合入代码、路线图或工单队列（#slug 与 AC），或需跨端派单/销账，优先调用 `steward_fleet`（`overview` / `read_doc` / `dispatch_coding` / `complete_todo`）；未询问项目运维状态时，不要顺手调用 `overview` 把无关的编码工单报错硬插进私人或情感话题的回复里。",
+      "- 凡主理人要求读取或检索已授权本机/项目文件或复盘报告，优先调用 `steward_fleet(action='read_authorized_file', subAction='search'|'read', fileQuery=..., filePath=...)`；若需将本地文档整理或 GUI/重型脚本下沉后台队列执行，可调用 `steward_fleet(action='delegate_local_task', title=..., instruction=...)`。",
       "- 当日常对话或 Gemini 讨论碰撞出反常识洞察或踩坑教训，或主理人审看每周选题时，可调用 `steward_fleet(action='think_tank', subAction='capture_spark'|'weekly_brief'|'select_spark'|'propose_draft'|'publish_confirmed')` 打通公域智库选题与签发流。",
       "- 凡主理人要求新建、导入、微调或切换 Sugent 形象（Avatar），直接调用 `steward_fleet(action='avatar_studio', subAction='generate'|'import'|'activate'|'customize'|'list', title=..., prompt=..., docPath=<可选 inbox/或 media/参考图>)` 一步完成 3×3 姿态生成、自动抠图对齐与全局换装，并用 `present` 交付返回的 `workspacePortraitPath`，严禁先调 `generate_image` 再在 bash 用 `sips`/`PIL` 手工转 JPEG/PNG。",
       `- 主理人标准时区：${this.ownerTimeZone}；设置定时消息/提醒请用 rule_create（相对延迟支持 schedule="in 3m"），写入或查询带定时唤醒的待办请用 steward_fleet(action="upsert_todo"|"list_todos", dueAt="in 3m" | "YYYY-MM-DD HH:MM")。`,
-      "- 若主理人对近期微信外联实况下达口径定调或嘱咐向某人传话/回复（如“告诉刚才那个人周五三点有空”或“以后张三问进度按标准版回”），优先调用 `manage_wechat_envoy(action='list_threads' | 'steer_peer', peerQuery=..., directive=..., immediateMessage=...)` 并用自然口吻向主理人反馈结果。",
+      "- 若主理人对近期微信外联实况下达口径定调或嘱咐向某人传话/回复（如“告诉刚才那个人周五三点有空”或“以后张三问进度按标准版回”），优先调用 `steward_fleet(action='wechat_envoy', subAction='list_threads'|'steer_peer', peerQuery=..., directive=..., immediateMessage=...)` 并用自然口吻向主理人反馈结果。",
       "- 表达自然度铁律：面向主理人的最终回复一律使用清晰自然的人话，禁止裸露内部代码字段名、数据结构名、底层通信细节、原始指令编号（如 `ecmd-*`）或裸退出码，除非主理人明确要求排查技术细节。",
     ].join("\n"));
     const recentEnvoyThreads = this.wechatEnvoyCoordinator.listThreads(3);

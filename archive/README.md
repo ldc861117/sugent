@@ -10,6 +10,9 @@
 - **未接线的概念模块 / 演示存根**：
   - `src/cowork-bridge.ts`、`src/weapon-packages.ts`、`src/cold-start-onboarding.ts`
   - 对应单测：`test/sugent-cowork-bridge.unit.test.ts`、`test/sugent-weapon-packages.unit.test.ts`、`test/sugent-cold-start-onboarding.unit.test.ts`
+- **已被单进程原生 `@deepseek-ai/dsh` 统一接管并退役的平行引擎（Wave R2 归档）**：
+  - `src/steward-llm-agent.ts`（原 5 轮 HTTP 工具死循环；全渠道主理人对话已统一并入单进程原生 DSH 与 `BotRuntime`，零额外子进程且完整透传微信多模态图片与无限轮工具执行）
+  - 对应单测：`test/sugent-steward-llm-agent.unit.test.ts`
 
 ## 2. `archive/dsh-superagent-prototype/`
 

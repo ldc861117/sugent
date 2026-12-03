@@ -218,81 +218,7 @@ describe("Wave P6 — Panoramic Confidant, Duo Sovereignty Flow & Charter Autono
 
   it("3. earnestly pushes back on impulsive all-nighter commands (holding execution & parking memo) until owner consciously confirms", async () => {
     const dataDir = makeTmpDir("sugent-p6-pushback-");
-    let dispatchedCount = 0;
-    let turnCallIdx = 0;
-
-    const mockFetch: typeof fetch = async (_input, init) => {
-      const body = JSON.parse(String(init?.body ?? "{}"));
-      const msgs = body.messages as Array<{ role: string; content?: string }>;
-      const hasToolResult = msgs.some((m) => m.role === "tool");
-      turnCallIdx += 1;
-      if (!hasToolResult) {
-        // Sycophantic model tries to immediately call dispatch_edge_antigravity on both turns!
-        return new Response(
-          JSON.stringify({
-            model: "mock-steward",
-            choices: [
-              {
-                message: {
-                  role: "assistant",
-                  content: null,
-                  tool_calls: [
-                    {
-                      id: `call-${turnCallIdx}`,
-                      type: "function",
-                      function: {
-                        name: "dispatch_edge_antigravity",
-                        arguments: JSON.stringify({
-                          title: "通宵开新坑造3D引擎",
-                          prompt: "连夜新建一个全新的3D游戏引擎项目",
-                          targetNodeId: "local-mac",
-                        }),
-                      },
-                    },
-                  ],
-                },
-              },
-            ],
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      const lastToolMsg = [...msgs].reverse().find((m) => m.role === "tool");
-      const parsedTool = JSON.parse(String(lastToolMsg?.content ?? "{}"));
-      if (parsedTool.errorCode === "EARNEST_PUSHBACK_HOLD") {
-        return new Response(
-          JSON.stringify({
-            model: "mock-steward",
-            choices: [
-              {
-                message: {
-                  role: "assistant",
-                  content: `先拽住你：${parsedTool.reason} ${parsedTool.alternativeProposal ?? ""}`,
-                },
-              },
-            ],
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      dispatchedCount += 1;
-      return new Response(
-        JSON.stringify({
-          model: "mock-steward",
-          choices: [
-            {
-              message: {
-                role: "assistant",
-                content: "收到你的清醒确认，已下发编码派单。",
-              },
-            },
-          ],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    };
-
-    const host = createStewardHost(dataDir, { llmFetch: mockFetch, withLiveEndpoint: true });
+    const host = createStewardHost(dataDir, { withLiveEndpoint: true });
     try {
       host.edgeHub.ingestNodePulse({ nodeId: "local-mac", projects: [] });
       host.mutateGoal({
@@ -310,28 +236,42 @@ describe("Wave P6 — Panoramic Confidant, Duo Sovereignty Flow & Charter Autono
         forceCrystallize: true,
       });
 
-      // Turn 1: Impulsive late-night command -> blocked by EARNEST_PUSHBACK_HOLD & parked in archive
+      // Turn 1: Impulsive late-night command -> blocked by both converse() hold and dispatch_coding EARNEST_PUSHBACK_HOLD
       const firstTurn = await host.converse({
         text: "不管了，今晚通宵把这个全新的3D游戏引擎干出来！",
         callerDomain: "owner_private",
       });
       expect(firstTurn.ok).toBe(true);
-      expect(dispatchedCount).toBe(0);
       expect(firstTurn.reply).toContain("先别急着硬肝");
       expect(firstTurn.reply).toContain("打通个人官网周度复盘闭环");
       expect(firstTurn.reply).toContain("周末高质量留白散步");
+
+      const heldDispatch = await host.executeDshStewardFleetOp({
+        op: "dispatch_coding",
+        args: {
+          title: "通宵开新坑造3D引擎",
+          prompt: "不管了，今晚通宵把这个全新的3D游戏引擎干出来！",
+          targetNodeId: "local-mac",
+        },
+      });
+      expect(heldDispatch.ok).toBe(false);
+      expect(heldDispatch.errorCode).toBe("EARNEST_PUSHBACK_HOLD");
       expect(host.edgeHub.listCommands()).toHaveLength(0);
       const parked = host.getWorkbench("owner_private").ledger.resources.some((r) => r.title.includes("暂存备忘（劝阻暂缓执行）"));
       expect(parked).toBe(true);
 
-      // Turn 2: Owner consciously confirms -> hold lifts and edge command dispatches cleanly
+      // Turn 2: Owner consciously confirms -> hold lifts and edge command dispatches cleanly via unified DSH op
       expect(isConsciousOverrideConfirmation("我想清楚了，明白代价，继续推进")).toBe(true);
-      const secondTurn = await host.converse({
-        text: "我想清楚了，明白代价，今晚通宵也得先起个最小原型，确认继续推进",
-        callerDomain: "owner_private",
+      const secondDispatch = await host.executeDshStewardFleetOp({
+        op: "dispatch_coding",
+        args: {
+          title: "通宵开新坑造3D引擎",
+          prompt: "今晚通宵先起个最小原型",
+          targetNodeId: "local-mac",
+          replyText: "我想清楚了，明白代价，今晚通宵也得先起个最小原型，确认继续推进",
+        },
       });
-      expect(secondTurn.ok).toBe(true);
-      expect(dispatchedCount).toBe(1);
+      expect(secondDispatch.ok).toBe(true);
       expect(host.edgeHub.listCommands().length).toBeGreaterThanOrEqual(1);
     } finally {
       host.dispose();

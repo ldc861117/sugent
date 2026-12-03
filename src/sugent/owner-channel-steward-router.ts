@@ -1,4 +1,4 @@
-import type { StewardRouteMeta } from "./steward-llm-agent.js";
+import type { StewardRouteMeta } from "./adaptive-router.js";
 import type { StewardWorkbenchLike } from "./steward-conversation.js";
 import type { CallerAccessDomain } from "./stewardship-ledger.js";
 import type { DropzoneChannel } from "./universal-dropzone.js";
@@ -65,6 +65,9 @@ export interface OwnerStewardPort {
     recordedCommitments: Array<{ summary: string }>;
   };
   handleAirTokenShortcut?(text: string): Promise<{ handled: boolean; reply?: string }>;
+  prepareOwnerInteractiveTurn?(input: { text: string; channel?: DropzoneChannel }): void;
+  tryHandleDeterministicOwnerTurn?(input: { text: string; channel?: DropzoneChannel }): Promise<{ handled: true; intent: string; reply: string } | { handled: false }>;
+  hasLiveLlmEndpoint?(): boolean;
 }
 
 export interface OwnerStewardRouteResult {
@@ -105,6 +108,7 @@ export class OwnerChannelStewardRouter {
         peerId: string;
         maxMessages: number;
       }) => Array<{ role: "user" | "assistant"; content: string }>;
+      passThroughToUnifiedAgent?: boolean;
     },
   ) {}
 
@@ -238,6 +242,27 @@ export class OwnerChannelStewardRouter {
 
       const prior = [...this.ensurePeerHistory(ev.channel, ev.peerId, maxMessages)];
       const channel = normalizeDropzoneChannel(ev.channel);
+      const det = await this.opts.steward.tryHandleDeterministicOwnerTurn?.({ text, channel });
+      if (det?.handled) {
+        return { handled: true, reply: det.reply };
+      }
+      this.opts.steward.prepareOwnerInteractiveTurn?.({ text, channel });
+      if (this.opts.passThroughToUnifiedAgent) {
+        if (preIngestedForward && this.opts.steward.hasLiveLlmEndpoint && !this.opts.steward.hasLiveLlmEndpoint()) {
+          const b = preIngestedForward.briefing;
+          return {
+            handled: true,
+            reply: [
+              "【转发记录 3 秒参谋简报】",
+              ...b.threeLineSummary,
+              `已归档待办：${preIngestedForward.recordedCommitments.length} 项`,
+              `话术A（守底线）：${b.copyableDrafts.firmBoundary}`,
+              `话术B（谈折中）：${b.copyableDrafts.collaborativeTradeoff}`,
+            ].join("\n"),
+          };
+        }
+        return { handled: false };
+      }
       const out = await this.opts.steward.converse({
         text,
         history: prior,
