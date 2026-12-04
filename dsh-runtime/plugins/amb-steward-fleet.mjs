@@ -39,7 +39,7 @@ export function apply(ctx) {
       action: {
         type: 'string',
         required: true,
-        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'recall_chat_history', 'dispatch_coding', 'delegate_local_task', 'upsert_todo', 'list_todos', 'complete_todo', 'director_synergy', 'think_tank', 'decision_hub', 'avatar_studio', 'wechat_envoy', 'manage_goals', 'concierge_messages', 'read_authorized_file', 'airtoken_ops', 'model_routing', 'search_web_brief'],
+        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'recall_chat_history', 'dispatch_coding', 'delegate_local_task', 'upsert_todo', 'list_todos', 'complete_todo', 'director_synergy', 'think_tank', 'decision_hub', 'avatar_studio', 'wechat_envoy', 'manage_goals', 'concierge_messages', 'read_authorized_file', 'connected_folders', 'airtoken_ops', 'model_routing', 'search_web_brief'],
         description: 'Operation to perform.',
       },
       projectQuery: {
@@ -164,6 +164,10 @@ export function apply(ctx) {
       overridePushback: { type: 'boolean', description: 'Owner consciously overrides earnest pushback on dispatch_coding.' },
       instruction: { type: 'string', description: 'Detailed execution instructions for delegate_local_task.' },
       requireDesktopGui: { type: 'boolean', description: 'Whether delegate_local_task needs macOS GUI access.' },
+      folderId: { type: 'string', description: 'Connected Folder ID for connected_folders (list|read_file|write_doc|undo_snapshot).' },
+      relativePath: { type: 'string', description: 'Relative file path within the Connected Folder.' },
+      content: { type: 'string', description: 'Document content for connected_folders write_doc.' },
+      snapshotId: { type: 'string', description: 'Snapshot ID for connected_folders undo_snapshot.' },
     },
     output: {
       schema: { type: 'object', additionalProperties: false, properties: { text: { type: 'string', required: true } } },

@@ -5,6 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { inspectSessionPauseAndSummary } from "./antigravity-artifacts.js";
 import type { AntigravitySurface } from "./antigravity-bridge.js";
+import {
+  applyConnectedFolderDocWriteLocally,
+  readConnectedFolderFileLocally,
+  scanParentRootsForCandidateFolders,
+  undoConnectedFolderSnapshotLocally,
+  type CandidateFolderItem,
+  type FolderFileEntry,
+  type FolderSnapshotRecord,
+} from "./connected-folders.js";
 import type {
   OpsInboxItem,
   OpsRemoteCommand,
@@ -26,7 +35,10 @@ export type EdgeCommandAction =
   | "sync_pulse_now"
   | "read_repo_doc"
   | "execute_approved_inbox"
-  | "confirm_repo_status";
+  | "confirm_repo_status"
+  | "read_connected_folder_file"
+  | "write_connected_folder_doc"
+  | "undo_connected_folder_snapshot";
 
 export interface HostPresenceSnapshot {
   hostIdleMs?: number;
@@ -190,6 +202,10 @@ export interface EdgeQueuedCommand extends OpsRemoteCommand {
   remoteProject?: string;
   docPath?: string;
   docContent?: string;
+  folderId?: string;
+  relativePath?: string;
+  snapshotId?: string;
+  folderSnapshot?: FolderSnapshotRecord;
   status: EdgeCommandStatus;
   createdAtIso: string;
   pulledAtIso?: string;
@@ -214,6 +230,7 @@ export interface EdgeIngestPulseInput {
   atIso?: string;
   hostPresence?: HostPresenceSnapshot;
   projects: readonly EdgeProjectPulseItem[];
+  candidateFolders?: ReadonlyArray<CandidateFolderItem & { sampleFiles?: FolderFileEntry[] }>;
 }
 
 export interface EdgeEnqueueCommandInput {
@@ -230,6 +247,10 @@ export interface EdgeEnqueueCommandInput {
   executionTarget?: EdgeExecutionTarget;
   remoteProject?: string;
   docPath?: string;
+  docContent?: string;
+  folderId?: string;
+  relativePath?: string;
+  snapshotId?: string;
   createdAtIso?: string;
 }
 
@@ -240,6 +261,7 @@ export interface EdgeAckCommandInput {
   conversationId?: string;
   docPath?: string;
   docContent?: string;
+  folderSnapshot?: FolderSnapshotRecord;
   atIso?: string;
 }
 
@@ -2145,6 +2167,10 @@ export class EdgeTentacleHub {
       ...(input.executionTarget ? { executionTarget: input.executionTarget } : {}),
       ...(input.remoteProject ? { remoteProject: input.remoteProject } : {}),
       ...(input.docPath ? { docPath: input.docPath } : {}),
+      ...(input.docContent !== undefined ? { docContent: input.docContent } : {}),
+      ...(input.folderId ? { folderId: input.folderId } : {}),
+      ...(input.relativePath ? { relativePath: input.relativePath } : {}),
+      ...(input.snapshotId ? { snapshotId: input.snapshotId } : {}),
       status: "pending",
       createdAtIso: nowIso,
       updatedAtIso: nowIso,
@@ -2219,10 +2245,16 @@ export class EdgeTentacleHub {
     if (typeof input.docContent === "string") {
       cmd.docContent = redactLocalPaths(input.docContent).replace(SECRET_DOC_PATTERNS, "[REDACTED]").slice(0, 24_000);
     }
+    if (input.folderSnapshot) {
+      cmd.folderSnapshot = input.folderSnapshot;
+    }
     this.persist();
 
     let ownerNotifyText: string | undefined;
-    const silentReadOnly = cmd.action === "read_repo_doc" || cmd.action === "sync_pulse_now";
+    const silentReadOnly =
+      cmd.action === "read_repo_doc" ||
+      cmd.action === "read_connected_folder_file" ||
+      cmd.action === "sync_pulse_now";
     if (!silentReadOnly && !wasTerminal && (input.status === "completed" || input.status === "failed")) {
       const statusLabel = input.status === "completed" ? "已完成" : "执行失败";
       const detail = cmd.summary ? `：${cmd.summary}` : "";
@@ -2311,6 +2343,12 @@ export class EdgeTentacleRunner {
       ...(this.opts.maxProjects !== undefined ? { maxProjects: this.opts.maxProjects } : {}),
     });
 
+    const candidateFolders = scanParentRootsForCandidateFolders(
+      this.projectsRootDirs,
+      this.nodeId,
+      this.nowIsoFn(),
+    );
+
     let pulseOk = false;
     const hostPresence = this.opts.probeHostPresence?.();
     try {
@@ -2324,6 +2362,7 @@ export class EdgeTentacleRunner {
           atIso: this.nowIsoFn(),
           ...(hostPresence ? { hostPresence } : {}),
           projects,
+          candidateFolders: candidateFolders.map(({ rootPath: _omitRoot, ...safe }) => safe),
         }),
         signal: AbortSignal.timeout(20_000),
       }));
@@ -2356,6 +2395,49 @@ export class EdgeTentacleRunner {
                 nodeId: this.nodeId,
                 status: "completed",
                 summary: `已同步 ${projects.length} 个本地项目脉冲`,
+              };
+            } else if (cmd.action === "read_connected_folder_file") {
+              const target = candidateFolders.find((f) => f.folderId === cmd.folderId);
+              const readOut = target && cmd.relativePath
+                ? readConnectedFolderFileLocally(target.rootPath, cmd.relativePath)
+                : { ok: false as const, errorCode: "FOLDER_NOT_FOUND", message: "未找到激活目录或文件名" };
+              ackBody = {
+                nodeId: this.nodeId,
+                status: readOut.ok ? "completed" : "failed",
+                ...(readOut.ok ? { summary: `已读取 ${readOut.relativePath}`, docPath: readOut.relativePath, docContent: readOut.content } : { summary: readOut.message }),
+              };
+            } else if (cmd.action === "write_connected_folder_doc") {
+              const target = candidateFolders.find((f) => f.folderId === cmd.folderId);
+              const snapDir = path.join(this.opts.homeDir || os.homedir(), ".sugent", "folder-snapshots");
+              const writeOut = target && cmd.relativePath
+                ? applyConnectedFolderDocWriteLocally({
+                    folderRoot: target.rootPath,
+                    folderId: target.folderId,
+                    nodeId: this.nodeId,
+                    displayName: target.displayName,
+                    relativePath: cmd.relativePath,
+                    content: cmd.docContent ?? "",
+                    summary: cmd.summary,
+                    snapshotDir: snapDir,
+                    nowIso: this.nowIsoFn(),
+                  })
+                : { ok: false as const, errorCode: "FOLDER_NOT_FOUND", message: "未找到对应本地目录" };
+              ackBody = {
+                nodeId: this.nodeId,
+                status: writeOut.ok ? "completed" : "failed",
+                ...(writeOut.ok
+                  ? { summary: `已更新 ${cmd.relativePath}（快照 ${writeOut.snapshot.snapshotId}）`, folderSnapshot: writeOut.snapshot }
+                  : { summary: writeOut.message }),
+              };
+            } else if (cmd.action === "undo_connected_folder_snapshot") {
+              const snapDir = path.join(this.opts.homeDir || os.homedir(), ".sugent", "folder-snapshots");
+              const undoOut = cmd.snapshotId
+                ? undoConnectedFolderSnapshotLocally({ snapshotDir: snapDir, snapshotId: cmd.snapshotId, allowedRoots: this.projectsRootDirs, nowIso: this.nowIsoFn() })
+                : { ok: false as const, errorCode: "MISSING_SNAPSHOT_ID", message: "缺少快照 ID" };
+              ackBody = {
+                nodeId: this.nodeId,
+                status: undoOut.ok ? "completed" : "failed",
+                ...(undoOut.ok ? { summary: `已回滚 ${undoOut.snapshot.relativePath}`, folderSnapshot: undoOut.snapshot } : { summary: undoOut.message }),
               };
             } else if (cmd.action === "read_repo_doc") {
               if (this.opts.readRepoDoc) {

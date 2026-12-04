@@ -9,7 +9,15 @@ export const STEWARD_DECISION_ENDPOINTS = Object.freeze({
   skillDecide: "/steward/skill-candidates/decide",
   vibeDecide: "/steward/vibe/decide",
   mindReconcile: "/steward/mind-journal/reconcile",
+  dropzone: "/steward/dropzone",
 });
+
+const REDLINE_ITEMS = [
+  ["R1_ENVELOPE_0O400", "redlineR1"],
+  ["R2_MEMBRANE_CANARY_AND_ACL", "redlineR2"],
+  ["R3_GROUP_SILENCE_AND_ANTI_PINGPONG", "redlineR3"],
+  ["R4_SECRET_AND_BUDGET_BREAKER", "redlineR4"],
+];
 
 const DIR_KEYS = { i_owe: "dirIOwe", waiting_for: "dirWaiting", expiring: "dirExpiring" };
 const TIER_KEYS = ["tierPrivate", "tierSummary", "tierCollab"];
@@ -181,23 +189,81 @@ export function MindJournalDialog({ open, onClose }) {
   </dialog>`;
 }
 
+export function DuoCapsuleDialog({ open, duoSummary, onClose }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const dlg = ref.current;
+    if (!dlg) return;
+    if (open && !dlg.open) dlg.showModal?.();
+    else if (!open && dlg.open) dlg.close?.();
+  }, [open]);
+  const crystals = (duoSummary?.recentCrystals || duoSummary?.crystalsList || []).slice(0, 4);
+  const commits = (duoSummary?.activeCommitments || []).slice(0, 4);
+  const load = duoSummary?.weatherCapsule?.cognitiveLoad || duoSummary?.cognitiveLoad || "";
+  return html`<dialog ref=${ref} class="sg-mind-dialog" closedby="any" aria-labelledby="sg-duo-dialog-title"
+    onClose=${(e) => { e.currentTarget.returnValue = ""; onClose?.(); }}>
+    <div class="sg-mind-head">
+      <div>
+        <h1 id="sg-duo-dialog-title" class="sg-mind-title">${t("steward.hub.duoDialogTitle")}</h1>
+        <p class="sg-card-hint">${load ? t("steward.hub.duoWeatherLabel", { load }) : t("steward.hub.duoTitle")}</p>
+      </div>
+      <button type="button" class="btn sm" onClick=${() => ref.current?.close?.()}>${t("steward.mind.closeBtn")}</button>
+    </div>
+    <div class="sg-mind-body">
+      ${crystals.length === 0 && commits.length === 0 && html`<div class="sg-card-hint">${t("steward.hub.duoEmpty")}</div>`}
+      ${crystals.map((c) => html`<div key=${c.id || c.title} class="sg-row">
+        <div><strong>${c.title || c.topicKey}</strong><div class="sg-card-hint">${c.summary || c.gentleAction || ""}</div></div>
+        <span class="badge ok">${c.status || "crystallized"}</span>
+      </div>`)}
+      ${commits.map((m) => html`<div key=${m.id || m.title} class="sg-row">
+        <div><strong>${m.title}</strong><div class="sg-card-hint">${m.detail || ""}</div></div>
+        <span class="badge">${m.status || "active"}</span>
+      </div>`)}
+    </div>
+  </dialog>`;
+}
+
+export function FolderPreviewDialog({ preview, onClose }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const dlg = ref.current;
+    if (!dlg) return;
+    if (preview && !dlg.open) dlg.showModal?.();
+    else if (!preview && dlg.open) dlg.close?.();
+  }, [preview]);
+  return html`<dialog ref=${ref} class="sg-mind-dialog" closedby="any" aria-labelledby="sg-folder-preview-title"
+    onClose=${(e) => { e.currentTarget.returnValue = ""; onClose?.(); }}>
+    <div class="sg-mind-head">
+      <div>
+        <h1 id="sg-folder-preview-title" class="sg-mind-title">${preview?.relativePath || t("steward.hub.foldersPreviewTitle")}</h1>
+        <p class="sg-card-hint">${preview?.folderLabel || ""}</p>
+      </div>
+      <button type="button" class="btn sm" onClick=${() => ref.current?.close?.()}>${t("steward.mind.closeBtn")}</button>
+    </div>
+    <div class="sg-mind-body">
+      ${preview?.error ? html`<div class="sg-card-hint">${preview.error}</div>` : html`<pre class="sg-preview-pre">${preview?.content || ""}</pre>`}
+    </div>
+  </dialog>`;
+}
+
 export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
   const [wb, setWb] = useState(null);
+  const [board, setBoard] = useState(null);
   const [busy, setBusy] = useState(false);
-  const [vibeRepoId, setVibeRepoId] = useState("");
-  const [vibePrompt, setVibePrompt] = useState("");
-  const [vibeFiles, setVibeFiles] = useState([]);
-  const [bindPath, setBindPath] = useState("");
-  const [bindAlias, setBindAlias] = useState("");
-  const [chatText, setChatText] = useState("");
-  const [chatHistory, setChatHistory] = useState([]);
-  const [chatReply, setChatReply] = useState("");
   const [guardKind, setGuardKind] = useState("hard_redline");
   const [guardText, setGuardText] = useState("");
   const [mindOpen, setMindOpen] = useState(false);
+  const [duoOpen, setDuoOpen] = useState(false);
+  const [folderPreview, setFolderPreview] = useState(null);
   const [dissentDismissed, setDissentDismissed] = useState(false);
 
   const refresh = async () => {
+    const rb = await api("/steward/runtime-board?domain=owner_private").catch(() => null);
+    if (rb?.workbench) {
+      setBoard(rb);
+      setWb(rb.workbench);
+      return;
+    }
     const res = await api("/steward/workbench?domain=owner_private").catch(() => null);
     if (res) setWb(res);
   };
@@ -219,6 +285,19 @@ export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
     } catch (e) { failed(e); } finally { setBusy(false); }
   };
 
+  const openPreview = async (folder, relativePath) => {
+    setBusy(true);
+    try {
+      const res = await api("/steward/connected-folders/preview", { method: "POST", body: { folderId: folder.folderId, relativePath } });
+      setFolderPreview({
+        folderLabel: folder.displayName || folder.relativeName || folder.folderId,
+        relativePath,
+        content: res?.content || "",
+        error: res?.ok === false ? (res.message || res.error || res.errorCode || t("common.error")) : "",
+      });
+    } catch (e) { failed(e); } finally { setBusy(false); }
+  };
+
   const setRoutingPolicy = async (patch, msg) => {
     setBusy(true);
     try {
@@ -228,65 +307,8 @@ export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
     } catch (e) { failed(e); } finally { setBusy(false); }
   };
 
-  const execConcierge = async (commandText, channel, msg) => {
-    setBusy(true);
-    try {
-      await api("/concierge/command", { method: "POST", body: { commandText, channel } });
-      await refresh();
-      if (msg) toast(msg);
-    } catch (e) { failed(e); } finally { setBusy(false); }
-  };
-
-  const onPickVibeFiles = async (e) => {
-    const picked = Array.from(e.target.files || []).slice(0, 4);
-    const encoded = await Promise.all(picked.map((f) => new Promise((resolve) => {
-      const r = new FileReader();
-      r.onload = () => {
-        const res = String(r.result || "");
-        resolve({ name: f.name, mime: f.type || "application/octet-stream", dataBase64: res.includes(",") ? res.split(",")[1] : res });
-      };
-      r.readAsDataURL(f);
-    })));
-    setVibeFiles(encoded);
-  };
-
-  const sendConverse = async () => {
-    const text = chatText.trim();
-    if (!text || busy) return;
-    setBusy(true);
-    try {
-      const res = await api("/steward/converse", {
-        method: "POST",
-        body: { text, history: chatHistory, channel: "web_ui", callerDomain: "owner_private" },
-      });
-      const replyText = res?.reply || "";
-      setChatReply(replyText);
-      setChatHistory((prev) => [
-        ...prev,
-        { role: "user", content: text },
-        ...(replyText ? [{ role: "assistant", content: replyText }] : []),
-      ].slice(-10));
-      setChatText("");
-      if (res?.workbench?.ledger) setWb(res.workbench);
-      else await refresh();
-    } catch (e) { failed(e); } finally { setBusy(false); }
-  };
-
-  const sendDropzone = async () => {
-    const text = chatText.trim();
-    if (!text || busy) return;
-    setBusy(true);
-    try {
-      const res = await api("/steward/dropzone", {
-        method: "POST",
-        body: { text, channel: "web_ui", callerDomain: "owner_private" },
-      });
-      setChatReply(res?.formattedReply || "");
-      setChatText("");
-      if (res?.workbench?.ledger) setWb(res.workbench);
-      else await refresh();
-      toast(t("steward.hub.converseCaptureToast"));
-    } catch (e) { failed(e); } finally { setBusy(false); }
+  const undoFolder = async (snapshotId) => {
+    await runAction("/steward/connected-folders/undo", { snapshotId }, t("steward.hub.foldersUndoToast"));
   };
 
   const addGuardrail = async () => {
@@ -308,8 +330,6 @@ export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
   const guardrails = wb?.ledger?.guardrails || [];
   const groupDigests = wb?.groupDigests || [];
   const projects = (wb?.antigravity?.projects || []).slice(0, 8);
-  const bindings = wb?.vibeCoding?.bindings || [];
-  const pipelines = (wb?.vibeCoding?.pipelines || []).slice(0, 6);
   const skillCandidates = wb?.skillCandidates || [];
   const consolidatedCount = Math.max(
     Number(pendingCount) || 0,
@@ -318,6 +338,16 @@ export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
   const rt = wb?.routing;
   const rtDecs = (rt?.recentDecisions || []).slice(0, 4);
   const rtBoard = Object.entries(rt?.leaderboard || {}).filter(([, rows]) => Array.isArray(rows) && rows.length > 0).slice(0, 3);
+  const lv = board?.liveness;
+  const la = board?.liveActions;
+  const cf = board?.connectedFolders;
+  const rl = board?.safety?.redlines;
+  const dg = board?.dogfood;
+  const edgeNodes = lv?.edgeNodes || [];
+  const macNode = edgeNodes.find((n) => n.nodeId === "local-mac") || edgeNodes[0];
+  const duoLoad = wb?.duoSummary?.weatherCapsule?.cognitiveLoad || wb?.duoSummary?.cognitiveLoad || "";
+  const sendAutonomyDirective = (directiveText) =>
+    runAction("/steward/converse", { text: directiveText, history: [], channel: "web_ui", callerDomain: "owner_private" }, t("steward.hub.autonomyActedToast"));
 
   return html`<section class="sg-page" data-screen="steward-hub">
     <div class="sg-page-inner">
@@ -327,6 +357,10 @@ export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
           <p class="sg-sub">${t("steward.hub.subtitle")}</p>
         </div>
         <div class="sg-head-actions">
+          <button type="button" class="btn sm sg-duo-capsule" onClick=${() => setDuoOpen(true)}>
+            ${duoLoad ? t("steward.hub.duoCapsuleBtn", { load: duoLoad }) : t("steward.hub.duoCapsuleIdle")}
+          </button>
+          <button type="button" class="btn sm" onClick=${() => window.__openSugentConciergeDrawer?.()}>${t("steward.hub.converseWhisper")}</button>
           <button type="button" class="btn sm" onClick=${() => { location.hash = "/atlas"; }}>${t("steward.hub.openAtlasBtn")}</button>
           <button type="button" class="btn sm" onClick=${() => setMindOpen(true)}>${t("steward.mind.openBtn")}</button>
           <label class="sg-quiet-label">
@@ -336,6 +370,13 @@ export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
           </label>
         </div>
       </header>
+
+      <div class="sg-vital-strip">
+        ${lv?.nodeId && html`<span class="sg-vital-pill">${t("steward.hub.cockpitNodeOnline", { nodeId: lv.nodeId })}</span>`}
+        <span class="sg-vital-pill">${macNode ? (macNode.online ? (macNode.ownerAwayFromDesk ? t("steward.hub.cockpitMacAway") : t("steward.hub.cockpitMacOnline")) : t("steward.hub.cockpitMacOffline")) : t("steward.hub.cockpitMacOffline")}</span>
+        <span class=${`badge ${rl?.status === "RED_VETO" ? "err" : "ok"}`}>${rl?.status === "RED_VETO" ? t("steward.hub.cockpitRedlineVeto") : t("steward.hub.cockpitRedlineGreen")}</span>
+        <${CoolingUndoBanner} onChanged=${refresh} />
+      </div>
 
       ${wb?.loyalDissent && !dissentDismissed && html`<${Notice} tone="amber"
         action=${html`<button type="button" class="btn sm" onClick=${() => setDissentDismissed(true)}>${t("steward.mind.dissentDismissLabel")}</button>`}>
@@ -347,111 +388,125 @@ export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
         ${t("steward.hub.needsConsolidatedLead", { count: consolidatedCount })}
       </${Notice}>`}
 
-      <${HubCard} title=${t("steward.hub.converseTitle")} hint=${t("steward.hub.converseHint")}>
-        <div class="sg-field-row">
-          <input class="field" value=${chatText} onInput=${(e) => setChatText(e.target.value)}
-            onKeyDown=${(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void sendConverse(); } }}
-            placeholder=${t("steward.hub.conversePlaceholder")} />
-          <button type="button" class="btn sm primary" disabled=${busy || !chatText.trim()} onClick=${sendConverse}>${t("steward.hub.converseSend")}</button>
-          <button type="button" class="btn sm" disabled=${busy || !chatText.trim()} onClick=${sendDropzone}>${t("steward.hub.converseCapture")}</button>
-          <button type="button" class="btn sm" onClick=${() => window.__openSugentConciergeDrawer?.()}>${t("steward.hub.converseWhisper")}</button>
-        </div>
-        ${chatReply && html`<div class="sg-draft-box">${chatReply}</div>`}
-      </${HubCard}>
-
-      <div class="sg-grid">
-        <${HubCard} title=${t("steward.hub.commitsTitle")} hint=${openCommits.length ? t("steward.hub.commitsHint", { count: openCommits.length }) : undefined}>
-          ${openCommits.length === 0 && html`<div class="sg-card-hint">${t("steward.hub.commitsEmpty")}</div>`}
-          ${openCommits.map((c) => html`<div key=${c.id} class="sg-row">
-            <div>
-              <span class="badge warn">${t(`steward.hub.${DIR_KEYS[c.direction] || "dirDefault"}`)}</span>
-              <span> ${c.summary}</span>
-            </div>
-            <button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/commitments", { action: "status", id: c.id, status: "closed", callerDomain: "owner_private" }, t("steward.hub.doneToast"))}>${t("steward.hub.markDone")}</button>
-          </div>`)}
-        </${HubCard}>
-
-        <${HubCard} title=${t("steward.hub.goalsTitle")} hint=${t("steward.hub.goalsHint")}>
-          ${activeGoals.length === 0 && html`<div class="sg-card-hint">${t("steward.hub.goalsEmpty")}</div>`}
-          ${activeGoals.map((g) => html`<div key=${g.id} class="sg-item-block">
-            <div class="sg-card-head">
-              <strong>${g.title}</strong>
-              ${isGoalStalled(g) && html`<span class="badge warn">${t("steward.hub.goalStalled")}</span>`}
-            </div>
-            <div class="sg-card-hint">${g.northStarCriterion}</div>
-          </div>`)}
-        </${HubCard}>
-      </div>
-
-      <div class="sg-grid">
-        <${HubCard} title=${t("steward.hub.vibeTitle")} hint=${bindings.length ? t("steward.hub.vibeHintCount", { count: bindings.length }) : t("steward.hub.vibeHintEmpty")}>
-          <div class="sg-field-row">
-            <button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/repos", { action: "bind_self" }, t("steward.hub.boundSelfToast"))}>${t("steward.hub.bindSelf")}</button>
-            <input class="field" value=${bindPath} onInput=${(e) => setBindPath(e.target.value)} placeholder=${t("steward.hub.repoPathPlaceholder")} />
-            <input class="field" value=${bindAlias} onInput=${(e) => setBindAlias(e.target.value)} placeholder=${t("steward.hub.repoAliasPlaceholder")} />
-            <button type="button" class="btn sm" disabled=${busy || !bindPath.trim()} onClick=${async () => {
-              await runAction("/steward/repos", { action: "upsert", alias: bindAlias.trim() || t("steward.hub.repoDefaultAlias"), repoRoot: bindPath.trim() }, t("steward.hub.boundRepoToast"));
-              setBindPath(""); setBindAlias("");
-            }}>${t("steward.hub.bindBtn")}</button>
+      <div class="sg-bento-grid">
+        <${HubCard} title=${t("steward.hub.livenessTitle")}
+          hint=${t("steward.hub.livenessHint", { dsh: lv?.dshHost?.available ? "UP" : "OFF", min: Math.max(1, Math.round((la?.pulseScheduler?.intervalMs || 900000) / 60000)) })}>
+          <div class="sg-card-hint">
+            ${t("steward.hub.livenessWeixinOwner", { state: lv?.weixinGuard?.blocked ? "standby" : "active", owner: lv?.weixinGuard?.ownerNodeId || lv?.nodeId || "gce-hub" })}
+            ${" · "}${t("steward.hub.livenessEnvoy", { state: lv?.wechatEnvoy?.configured ? (lv.wechatEnvoy.pollerRunning ? "polling" : "ready") : "off" })}
           </div>
-          ${bindings.length > 0 && html`<div class="sg-field-row">
-            <select class="sg-select" value=${vibeRepoId || bindings[0].bindingId} onChange=${(e) => setVibeRepoId(e.target.value)}>
-              ${bindings.map((b) => html`<option value=${b.bindingId}>${b.alias}</option>`)}
-            </select>
-            <input type="file" multiple onChange=${onPickVibeFiles} />
-            <input class="field" value=${vibePrompt} onInput=${(e) => setVibePrompt(e.target.value)} placeholder=${t("steward.hub.vibePromptPlaceholder")} />
-            <button type="button" class="btn sm primary" disabled=${busy || !vibePrompt.trim()} onClick=${async () => {
-              await runAction("/steward/vibe/start", { bindingQuery: vibeRepoId || bindings[0].bindingId, text: vibePrompt.trim(), channel: "sugent_app", attachments: vibeFiles }, t("steward.hub.dispatchedToast"));
-              setVibePrompt(""); setVibeFiles([]);
-            }}>${t("steward.hub.dispatchBtn")}</button>
+          <div class="sg-card-hint">
+            ${la?.pulseScheduler?.nextWakeupAtMs
+              ? t("steward.hub.livenessPulseNext", { when: new Date(la.pulseScheduler.nextWakeupAtMs).toLocaleTimeString(), reason: la.pulseScheduler.nextWakeupReason || "interval" })
+              : t("steward.hub.livenessPulseIdle")}
+          </div>
+          ${wb?.hotUpdate && html`<div class="sg-actions">
+            <button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/hot-update/reload-ui", {}, t("steward.hub.hotUpdateUiToast"))}>${t("steward.hub.hotUpdateUiBtn")}</button>
+            ${wb.hotUpdate.supervised && html`<button type="button" class="btn sm primary" disabled=${busy} onClick=${() => runAction("/steward/hot-update/reload-core", { reason: "workbench" }, t("steward.hub.hotUpdateCoreToast"))}>${t("steward.hub.hotUpdateCoreBtn")}</button>`}
+            ${(wb.hotUpdate.slots?.activeSlot || wb.hotUpdate.slots?.previousSlot) && html`<button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/hot-update/rollback", {}, t("steward.hub.hotUpdateRollbackToast"))}>${t("steward.hub.hotUpdateRollbackBtn")}</button>`}
           </div>`}
-          ${pipelines.map((p) => html`<div key=${p.pipelineId} class="sg-item-block">
-            <div class="sg-card-head">
-              <strong>${p.repoAlias} · ${p.stage}</strong>
-              <span class="sg-card-hint">${t("steward.hub.ioCount", { inCount: p.stagedInboundFiles?.length || 0, outCount: p.outboundDeliverables?.length || 0 })}</span>
-            </div>
-            <div class="sg-card-hint">${p.requirementText}</div>
-            ${(p.outboundDeliverables || []).filter((d) => d.category === "image").slice(0, 2).map((img) => html`<img class="sg-vibe-img" src=${`/amb/api/steward/vibe/artifact?pipelineId=${encodeURIComponent(p.pipelineId)}&file=${encodeURIComponent(img.fileName)}`} alt=${img.fileName} />`)}
-            <div class="sg-actions">
-              ${p.stage === "developing" && html`<button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/vibe/advance", { pipelineId: p.pipelineId }, t("steward.hub.ranGatesToast"))}>${t("steward.hub.runGates")}</button>`}
-              ${!["completed", "cancelled", "failed", "rolled_back"].includes(p.stage) && html`<button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/vibe/decide", { pipelineId: p.pipelineId, action: "cancel" }, t("steward.hub.cancelledToast"))}>${t("steward.hub.cancelTask")}</button>`}
-            </div>
-          </div>`)}
+          ${wb?.autonomousInitiative && (() => {
+            const ai = wb.autonomousInitiative;
+            const sharePct = Math.round((Number(ai.effectiveProactiveShare) || 0) * 100);
+            const whispers = (ai.activeWhispers || []).filter((w) => w.status !== "dismissed" && w.status !== "deep_dived");
+            const dossiers = (ai.recentPrepDossiers || []).slice(0, 2);
+            const tel = ai.telemetry || {};
+            return html`<div class="sg-item-block">
+              <div class="sg-card-head">
+                <strong>${t("steward.hub.autonomyTitle")}</strong>
+                <span class="sg-card-hint">${t("steward.hub.autonomyHint", { share: sharePct, spent: Number(ai.todaySpentUsd || 0).toFixed(2), limit: Number(ai.dailyBudgetLimitUsd || 0.6).toFixed(2) })}</span>
+              </div>
+              <div class="sg-card-hint">${t("steward.hub.autonomyMetaLine", { slot: ai.activeIntentionId ? t("steward.hub.autonomySlotBusy", { id: ai.activeIntentionId }) : t("steward.hub.autonomySlotIdle"), prepped: tel.proactivePreppedCount ?? 0, adopted: (tel.proactiveAdoptedCount ?? 0) + (tel.curiosityDeepDivesTriggered ?? 0), expired: tel.curiosityWhispersExpiredCleanly ?? 0 })}</div>
+              ${whispers.length > 0 && html`<div class="sg-card-head"><strong>${t("steward.hub.autonomyWhispersLabel")}</strong></div>`}
+              ${whispers.map((w) => html`<div key=${w.whisperId} class="sg-row">
+                <div><strong>${w.topicTitle}</strong><div class="sg-card-hint">${w.oneLineHook || w.rawCueText}</div></div>
+                <div class="sg-actions">
+                  <button type="button" class="btn sm primary" disabled=${busy} onClick=${() => sendAutonomyDirective(t("steward.hub.autonomyDeepDiveCmd", { topic: w.topicTitle }))}>${t("steward.hub.autonomyDeepDiveBtn")}</button>
+                  <button type="button" class="btn sm" disabled=${busy} onClick=${() => sendAutonomyDirective(t("steward.hub.autonomyDismissWhisperCmd", { topic: w.topicTitle }))}>${t("steward.hub.autonomyDismissWhisperBtn")}</button>
+                </div>
+              </div>`)}
+              ${dossiers.length > 0 && html`<div class="sg-card-head"><strong>${t("steward.hub.autonomyDossiersLabel")}</strong></div>`}
+              ${dossiers.map((d) => html`<div key=${d.dossierId} class="sg-row"><div><strong>${d.title}</strong> <span class="badge">${d.horizonUsed}</span><div class="sg-card-hint">${d.localContextSummary || (d.checklist || [])[0] || ""}</div></div></div>`)}
+            </div>`;
+          })()}
         </${HubCard}>
 
-        <${HubCard} title=${t("steward.hub.agTitle")} hint=${t("steward.hub.agHint")}>
-          ${projects.length === 0 && html`<div class="sg-card-hint">${t("steward.hub.agEmpty")}</div>`}
-          ${projects.map((p) => html`<div key=${p.projectKey} class="sg-row">
-            <div>
-              <strong>${p.displayName || shortProj(p.projectKey)}</strong>
-              ${p.runningSessionCount > 0 && html`<span class="badge ok"> ${t("steward.hub.agRunningBadge")}</span>`}
-              <span class="sg-card-hint"> ${t("steward.hub.agSessions", { count: p.sessionCount })}</span>
-              ${p.runningSessions?.[0] && html`<div class="sg-card-hint">${t("steward.hub.agRunningLine", { title: p.runningSessions[0].title })}</div>`}
-            </div>
-            <div class="sg-actions">
-              ${[0, 1, 2].map((tier) => html`<button type="button" class=${`btn sm${p.policy.tier === tier ? " primary" : ""}`} disabled=${busy}
-                onClick=${() => runAction("/steward/antigravity/tier", { projectKey: p.projectKey, tier, callerDomain: "owner_private" }, t("steward.hub.tierChanged", { name: p.displayName || shortProj(p.projectKey), tier: t(`steward.hub.${TIER_KEYS[tier]}`) }))}>${t(`steward.hub.${TIER_KEYS[tier]}`)}</button>`)}
-            </div>
+        <${HubCard} title=${t("steward.hub.liveActionsTitle")}
+          hint=${t("steward.hub.liveActionsHint", { turns: la?.inFlightTurns?.length ?? 0, cmds: la?.edgeCommands?.length ?? 0 })}>
+          ${(la?.inFlightTurns || []).length === 0 && (la?.edgeCommands || []).length === 0 && html`<div class="sg-card-hint">${t("steward.hub.liveActionsEmpty")}</div>`}
+          ${(la?.inFlightTurns || []).map((turn) => html`<div key=${turn.conversationId} class="sg-row">
+            <div><strong>${turn.channel}</strong> <span class="sg-card-hint">${turn.stepLabel || turn.userText || turn.conversationId}</span></div>
+            <button type="button" class="btn sm danger" disabled=${busy || turn.stopping} onClick=${() => runAction(`/conversations/${encodeURIComponent(turn.conversationId)}/stop`, {}, t("steward.hub.liveTurnStoppedToast"))}>${t("steward.hub.liveTurnStopBtn")}</button>
           </div>`)}
+          ${(la?.edgeCommands || []).length > 0 && html`<div class="sg-card-head"><strong>${t("steward.hub.edgeCmdLabel")}</strong></div>`}
+          ${(la?.edgeCommands || []).slice(0, 4).map((cmd) => html`<div key=${cmd.id} class="sg-row">
+            <div><strong>${cmd.title || cmd.action}</strong> <span class="sg-card-hint">${cmd.targetNodeId}</span></div>
+            <span class=${`badge ${cmd.status === "completed" ? "ok" : cmd.status === "failed" ? "err" : "warn"}`}>${cmd.status}</span>
+          </div>`)}
+          ${(la?.awayBridge?.pendingPauses?.length || 0) > 0 && html`<div class="sg-card-hint">${t("steward.hub.awayBridgeLabel", { count: la.awayBridge.pendingPauses.length })}</div>`}
         </${HubCard}>
-      </div>
 
-      <div class="sg-grid">
         <${HubCard} title=${t("steward.hub.relTitle")} hint=${relationships.length ? t("steward.hub.relHint", { count: relationships.length }) : undefined}>
-          ${relationships.length === 0 && html`<div class="sg-card-hint">${t("steward.hub.relEmpty")}</div>`}
-          ${relationships.map((r) => html`<div key=${r.id} class="sg-row">
-            <div>
-              <strong>${r.name}</strong>
-              ${r.roleTag && html`<span class="sg-card-hint"> · ${r.roleTag}</span>`}
-              <div class="sg-card-hint">${t("steward.hub.relObs", { count: r.verifiedObservations ?? 0 })}</div>
+          ${(lv?.wechatEnvoy?.recentThreads || []).length === 0 ? html`<div class="sg-card-hint">${t("steward.hub.envoyThreadsEmpty")}</div>` : html`<div class="sg-card-head"><strong>${t("steward.hub.envoyThreadsLabel")}</strong></div>`}
+          ${(lv?.wechatEnvoy?.recentThreads || []).slice(0, 3).map((th) => html`<div key=${th.peerId || th.peerName} class="sg-row">
+            <div><strong>${th.peerName || th.displayName || th.peerId}</strong><div class="sg-card-hint">${th.lastOutboundText || th.lastInboundText || th.lastSummary || ""}</div></div>
+            <span class="badge">${th.isGroup ? "group" : "dm"}</span>
+          </div>`)}
+          ${groupDigests.slice(0, 2).map((gd) => html`<div key=${gd.digestId} class="sg-item-block">
+            <div class="sg-card-head"><strong>${gd.groupName || gd.groupId}</strong><span class="badge warn">${t("steward.hub.groupDigestTitle")}</span></div>
+            <div class="sg-card-hint">${gd.summary || gd.topic || ""}</div>
+            <div class="sg-actions">
+              <button type="button" class="btn sm primary" disabled=${busy} onClick=${() => runAction("/steward/group-scribe/decide", { digestId: gd.digestId, decision: "approve" }, t("steward.hub.groupDigestApprovedToast"))}>${t("steward.hub.groupDigestApprove")}</button>
+              <button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/group-scribe/decide", { digestId: gd.digestId, decision: "dismiss" }, t("steward.hub.groupDigestDismissedToast"))}>${t("steward.hub.groupDigestDismiss")}</button>
             </div>
-            <span class=${`badge${r.trustTier === "L3_shadow_autonomous" ? " ok" : r.trustTier === "L2_suspend_approval" ? " warn" : ""}`}>
-              ${t(`steward.hub.${TRUST_TIER_KEYS[r.trustTier] || "trustL0"}`)}
-            </span>
+          </div>`)}
+          ${relationships.length === 0 && html`<div class="sg-card-hint">${t("steward.hub.relEmpty")}</div>`}
+          ${relationships.slice(0, 6).map((r) => html`<div key=${r.id} class="sg-row">
+            <div><strong>${r.name}</strong>${r.roleTag && html`<span class="sg-card-hint"> · ${r.roleTag}</span>`}<div class="sg-card-hint">${t("steward.hub.relObs", { count: r.verifiedObservations ?? 0 })}</div></div>
+            <span class=${`badge${r.trustTier === "L3_shadow_autonomous" ? " ok" : r.trustTier === "L2_suspend_approval" ? " warn" : ""}`}>${t(`steward.hub.${TRUST_TIER_KEYS[r.trustTier] || "trustL0"}`)}</span>
           </div>`)}
         </${HubCard}>
 
-        <${HubCard} title=${t("steward.hub.guardTitle")} hint=${guardrails.length ? t("steward.hub.guardHint", { count: guardrails.length }) : undefined}>
+        <${HubCard} title=${t("steward.hub.foldersTitle")} hint=${t("steward.hub.foldersHint", { active: cf?.activeCount ?? (cf?.candidates || []).filter((f) => f.active).length, total: (cf?.candidates || []).length })}>
+          <div class="sg-card-hint">${t("steward.hub.foldersBoundaryNote")}</div>
+          ${(cf?.candidates || []).length === 0 && html`<div class="sg-card-hint">${t("steward.hub.foldersEmpty")}</div>`}
+          ${(cf?.candidates || []).map((f) => {
+            const folderFiles = cf?.filesByFolderId?.[f.folderId] || [];
+            return html`<div key=${f.folderId} class="sg-item-block">
+              <div class="sg-row">
+                <div><strong>${f.displayName}</strong> <span class="sg-card-hint">${f.parentLabel || f.nodeId}${f.isGitRepo ? " · git" : ""}</span></div>
+                <${Switch} label=${f.displayName} value=${!!f.active}
+                  onChange=${(v) => runAction("/steward/connected-folders/toggle", { folderId: f.folderId, active: v }, t(v ? "steward.hub.foldersToggleToastOn" : "steward.hub.foldersToggleToastOff", { name: f.displayName }))} />
+              </div>
+              ${f.active && html`<div class="sg-folder-files">
+                ${folderFiles.length === 0 && html`<span class="sg-card-hint">${t("steward.hub.foldersFilesEmpty")}</span>`}
+                ${folderFiles.slice(0, 8).map((fe) => html`<button type="button" key=${fe.relativePath} class="btn sm" disabled=${busy} onClick=${() => openPreview(f, fe.relativePath)}>${fe.relativePath}</button>`)}
+              </div>`}
+            </div>`;
+          })}
+          ${(cf?.pendingWakeWrites?.length || 0) > 0 && html`<div class="sg-card-hint">${t("steward.hub.foldersWakeQueueLabel", { count: cf.pendingWakeWrites.length })}</div>`}
+          ${(cf?.recentSnapshots || []).length > 0 && html`<div class="sg-card-head"><strong>${t("steward.hub.foldersSnapshotsLabel")}</strong></div>`}
+          ${(cf?.recentSnapshots || []).slice(0, 3).map((s) => html`<div key=${s.snapshotId} class="sg-row">
+            <span class="sg-card-hint">${s.displayName}: ${s.relativePath}</span>
+            <button type="button" class="btn sm" disabled=${busy || !!s.revertedAtIso} onClick=${() => undoFolder(s.snapshotId)}>${t("steward.hub.foldersUndoBtn")}</button>
+          </div>`)}
+        </${HubCard}>
+
+        <${HubCard} title=${t("steward.hub.redlinesTitle")}
+          hint=${rl ? t("steward.hub.redlinesHint", { passed: Object.values(rl.counts || {}).reduce((a, b) => a + (b.passed || 0), 0), blocked: Object.values(rl.counts || {}).reduce((a, b) => a + (b.blocked || 0), 0) }) : undefined}>
+          <div class="sg-redline-grid">
+            ${REDLINE_ITEMS.map(([id, key]) => {
+              const c = rl?.counts?.[id] || { passed: 0, blocked: 0 };
+              return html`<div key=${id} class="sg-redline-cell">
+                <strong>${t(`steward.hub.${key}`)}</strong>
+                <span class="sg-card-hint">${t("steward.hub.redlineCountsLine", { blocked: c.blocked || 0, passed: c.passed || 0 })}</span>
+              </div>`;
+            })}
+          </div>
+          ${(rl?.recentEvents || []).length === 0 && html`<div class="sg-card-hint">${t("steward.hub.redlineEventsEmpty")}</div>`}
+          ${(rl?.recentEvents || []).slice(0, 2).map((ev) => html`<div key=${ev.id} class="sg-row">
+            <span class="badge warn">${ev.action}</span><span class="sg-card-hint">${ev.reason || ev.redlineId}</span>
+          </div>`)}
           <div class="sg-field-row">
             <select class="sg-select" value=${guardKind} onChange=${(e) => setGuardKind(e.target.value)}>
               <option value="hard_redline">${t("steward.hub.guardKindRedline")}</option>
@@ -461,129 +516,65 @@ export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
             <input class="field" value=${guardText} onInput=${(e) => setGuardText(e.target.value)} placeholder=${t("steward.hub.guardPlaceholder")} />
             <button type="button" class="btn sm primary" disabled=${busy || !guardText.trim()} onClick=${addGuardrail}>${t("steward.hub.guardAddBtn")}</button>
           </div>
-          ${guardrails.length === 0 && html`<div class="sg-card-hint">${t("steward.hub.guardEmpty")}</div>`}
-          ${guardrails.map((g) => html`<div key=${g.id} class="sg-row">
-            <div>
-              <span class=${`badge${g.kind === "hard_redline" ? " warn" : ""}`}>${t(`steward.hub.${GUARD_KIND_KEYS[g.kind] || "guardKindRedline"}`)}</span>
-              <span> ${g.statement}</span>
-            </div>
+          ${guardrails.slice(0, 4).map((g) => html`<div key=${g.id} class="sg-row">
+            <div><span class=${`badge${g.kind === "hard_redline" ? " warn" : ""}`}>${t(`steward.hub.${GUARD_KIND_KEYS[g.kind] || "guardKindRedline"}`)}</span><span> ${g.statement}</span></div>
           </div>`)}
         </${HubCard}>
-      </div>
 
-      ${rt && html`<${HubCard} title=${t("steward.hub.routingTitle")} hint=${t("steward.hub.routingHint", { healthy: rt.pool?.healthyChatModels ?? 0, total: rt.pool?.chatModels ?? 0, cooling: rt.pool?.coolingChatModels ?? 0 })}>
-        <div class="sg-actions">
-          ${[["quota_saver", "steward.hub.strategyQuota"], ["balanced", "steward.hub.strategyBalanced"], ["quality_first", "steward.hub.strategyQuality"]].map(([id, key]) =>
-            html`<button type="button" key=${id} class=${`btn sm${rt.strategy === id ? " primary" : ""}`} disabled=${busy} onClick=${() => setRoutingPolicy({ strategy: id }, t("steward.hub.policyUpdatedToast"))}>${t(key)}</button>`)}
-          <button type="button" class="btn sm" disabled=${busy} onClick=${() => setRoutingPolicy(rt.mode === "shadow" ? { mode: "auto" } : rt.mode === "pinned" ? { mode: "auto", pinnedModel: null } : { mode: "shadow" }, t("steward.hub.policyUpdatedToast"))}>${rt.mode === "shadow" ? t("steward.hub.modeShadow") : rt.mode === "pinned" ? t("steward.hub.modePinned", { model: String(rt.pinnedModel || "").split("/").pop() || "-" }) : t("steward.hub.modeAuto")}</button>
-          <button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/routing/sync", { force: true }, t("steward.hub.poolSyncedToast"))}>${t("steward.hub.syncPoolBtn")}</button>
-          ${rtDecs.length > 0 && html`<button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/routing/retry-stronger", {}, t("steward.hub.retryStrongerToast"))}>${t("steward.hub.retryStrongerBtn")}</button>`}
-        </div>
-        ${rtDecs.length === 0 && html`<div class="sg-card-hint">${t("steward.hub.routingEmpty")}</div>`}
-        ${rtDecs.map((d) => html`<div key=${d.decisionId} class="sg-row">
-          <div><strong>${d.rawModelId}</strong> <span class="badge">${d.archetype}</span><div class="sg-card-hint">${d.reasonSummary}</div></div>
-          <span class="sg-card-hint">${d.escalatedFrom ? `↑ ${d.escalatedFrom}` : d.fallbackUsedFrom ? `↻ ${d.fallbackUsedFrom}` : t("steward.hub.routingScore", { score: Math.round((d.score || 0) * 100) })}</span>
-        </div>`)}
-        ${rtBoard.length > 0 && html`<div class="sg-card-hint">${t("steward.hub.leaderboardLabel")}${rtBoard.map(([arch, rows]) => `${arch}:${String(rows[0]?.targetId || "").split("/").pop()}(${Math.round((rows[0]?.posteriorQuality ?? 0) * 100)}%)`).join(" · ")}</div>`}
-      </${HubCard}>`}
-
-      ${wb?.hotUpdate && html`<${HubCard}
-        title=${t("steward.hub.hotUpdateTitle")}
-        hint=${t("steward.hub.hotUpdateHint", {
-          mode: t(wb.hotUpdate.supervised ? "steward.hub.hotUpdateSupervised" : "steward.hub.hotUpdateStandalone"),
-          slot: wb.hotUpdate.slots?.activeSlot || wb.hotUpdate.shell?.activeSlot || "factory",
-        })}>
-        <div class="sg-actions">
-          <button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/hot-update/reload-ui", {}, t("steward.hub.hotUpdateUiToast"))}>${t("steward.hub.hotUpdateUiBtn")}</button>
-          ${wb.hotUpdate.supervised && html`<button type="button" class="btn sm primary" disabled=${busy} onClick=${() => runAction("/steward/hot-update/reload-core", { reason: "workbench" }, t("steward.hub.hotUpdateCoreToast"))}>${t("steward.hub.hotUpdateCoreBtn")}</button>`}
-          ${(wb.hotUpdate.slots?.activeSlot || wb.hotUpdate.slots?.previousSlot) && html`<button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/hot-update/rollback", {}, t("steward.hub.hotUpdateRollbackToast"))}>${t("steward.hub.hotUpdateRollbackBtn")}</button>`}
-        </div>
-      </${HubCard}>`}
-
-      ${wb?.duoSummary && html`<${HubCard}
-        title=${t("steward.hub.duoTitle")}
-        hint=${t("steward.hub.duoHint", {
-          crystals: wb.duoSummary.crystalCount ?? wb.duoSummary.crystals ?? (wb.duoSummary.recentCrystals?.length || 0),
-          commits: wb.duoSummary.commitmentCount ?? wb.duoSummary.commitments ?? (wb.duoSummary.activeCommitments?.length || 0),
-        })}>
-        ${(wb.duoSummary.weatherCapsule?.cognitiveLoad || wb.duoSummary.cognitiveLoad) && html`<div class="sg-draft-box">
-          ${t("steward.hub.duoWeatherLabel", { load: wb.duoSummary.weatherCapsule?.cognitiveLoad || wb.duoSummary.cognitiveLoad })}
-        </div>`}
-        ${((wb.duoSummary.recentCrystals || wb.duoSummary.crystalsList || []).length === 0 && (wb.duoSummary.activeCommitments || []).length === 0) && html`<div class="sg-card-hint">${t("steward.hub.duoEmpty")}</div>`}
-        ${(wb.duoSummary.recentCrystals || wb.duoSummary.crystalsList || []).slice(0, 3).map((c) => html`<div key=${c.id || c.title} class="sg-row">
-          <div>
-            <strong>${c.title || c.topicKey}</strong>
-            <div class="sg-card-hint">${c.summary || c.gentleAction || ""}</div>
-          </div>
-          <span class="badge ok">${c.status || "crystallized"}</span>
-        </div>`)}
-        ${(wb.duoSummary.activeCommitments || []).slice(0, 3).map((m) => html`<div key=${m.id || m.title} class="sg-row">
-          <div>
-            <strong>${m.title}</strong>
-            <div class="sg-card-hint">${m.detail || ""}</div>
-          </div>
-          <span class="badge">${m.status || "active"}</span>
-        </div>`)}
-      </${HubCard}>`}
-
-      ${wb?.autonomousInitiative && (() => {
-        const ai = wb.autonomousInitiative;
-        const sharePct = Math.round((Number(ai.effectiveProactiveShare) || 0) * 100);
-        const slotText = ai.activeIntentionId
-          ? t("steward.hub.autonomySlotBusy", { id: ai.activeIntentionId })
-          : t("steward.hub.autonomySlotIdle");
-        const whispers = (ai.activeWhispers || []).filter((w) => w.status !== "dismissed" && w.status !== "deep_dived");
-        const escalations = ai.pendingEscalations || [];
-        const dossiers = (ai.recentPrepDossiers || []).slice(0, 3);
-        const tel = ai.telemetry || {};
-        const sendAutonomyDirective = (directiveText) =>
-          runAction(
-            "/steward/converse",
-            { text: directiveText, history: [], channel: "web_ui", callerDomain: "owner_private" },
-            t("steward.hub.autonomyActedToast"),
-          );
-        return html`<${HubCard}
-          title=${t("steward.hub.autonomyTitle")}
-          hint=${t("steward.hub.autonomyHint", {
-            share: sharePct,
-            spent: Number(ai.todaySpentUsd || 0).toFixed(2),
-            limit: Number(ai.dailyBudgetLimitUsd || 0.6).toFixed(2),
-          })}>
+        <${HubCard} title=${t("steward.hub.routingTitle")}
+          hint=${rt ? t("steward.hub.routingHint", { healthy: rt.pool?.healthyChatModels ?? 0, total: rt.pool?.chatModels ?? 0, cooling: rt.pool?.coolingChatModels ?? 0 }) : undefined}>
+          ${rt && html`<div class="sg-actions">
+            ${[["quota_saver", "steward.hub.strategyQuota"], ["balanced", "steward.hub.strategyBalanced"], ["quality_first", "steward.hub.strategyQuality"]].map(([id, key]) =>
+              html`<button type="button" key=${id} class=${`btn sm${rt.strategy === id ? " primary" : ""}`} disabled=${busy} onClick=${() => setRoutingPolicy({ strategy: id }, t("steward.hub.policyUpdatedToast"))}>${t(key)}</button>`)}
+            <button type="button" class="btn sm" disabled=${busy} onClick=${() => setRoutingPolicy(rt.mode === "shadow" ? { mode: "auto" } : rt.mode === "pinned" ? { mode: "auto", pinnedModel: null } : { mode: "shadow" }, t("steward.hub.policyUpdatedToast"))}>${rt.mode === "shadow" ? t("steward.hub.modeShadow") : rt.mode === "pinned" ? t("steward.hub.modePinned", { model: String(rt.pinnedModel || "").split("/").pop() || "-" }) : t("steward.hub.modeAuto")}</button>
+            <button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/routing/sync", { force: true }, t("steward.hub.poolSyncedToast"))}>${t("steward.hub.syncPoolBtn")}</button>
+            ${rtDecs.length > 0 && html`<button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/routing/retry-stronger", {}, t("steward.hub.retryStrongerToast"))}>${t("steward.hub.retryStrongerBtn")}</button>`}
+          </div>`}
+          ${rtDecs.slice(0, 3).map((d) => html`<div key=${d.decisionId} class="sg-row">
+            <div><strong>${d.rawModelId}</strong> <span class="badge">${d.archetype}</span><div class="sg-card-hint">${d.reasonSummary}</div></div>
+            <span class="sg-card-hint">${d.escalatedFrom ? `↑ ${d.escalatedFrom}` : d.fallbackUsedFrom ? `↻ ${d.fallbackUsedFrom}` : t("steward.hub.routingScore", { score: Math.round((d.score || 0) * 100) })}</span>
+          </div>`)}
+          ${rtBoard.length > 0 && html`<div class="sg-card-hint">${t("steward.hub.leaderboardLabel")}${rtBoard.map(([arch, rows]) => `${arch}:${String(rows[0]?.targetId || "").split("/").pop()}(${Math.round((rows[0]?.posteriorQuality ?? 0) * 100)}%)`).join(" · ")}</div>`}
           <div class="sg-card-hint">
-            ${t("steward.hub.autonomyMetaLine", {
-              slot: slotText,
-              prepped: tel.proactivePreppedCount ?? 0,
-              adopted: (tel.proactiveAdoptedCount ?? 0) + (tel.curiosityDeepDivesTriggered ?? 0),
-              expired: tel.curiosityWhispersExpiredCleanly ?? 0,
-            })}
+            ${dg?.available ? t("steward.hub.dogfoodBadge", { days: dg.windowProgressDays, target: dg.targetWindowDays, verdict: dg.latestVerdict }) : t("steward.hub.dogfoodUnavailable")}
           </div>
-          ${whispers.length === 0 && dossiers.length === 0 && html`<div class="sg-card-hint">${t("steward.hub.autonomyEmpty")}</div>`}
-          ${whispers.length > 0 && html`<div class="sg-item-block">
-            <div class="sg-card-head"><strong>${t("steward.hub.autonomyWhispersLabel")}</strong></div>
-            ${whispers.map((w) => html`<div key=${w.whisperId} class="sg-row">
-              <div>
-                <strong>${w.topicTitle}</strong>
-                <div class="sg-card-hint">${w.oneLineHook || w.rawCueText}</div>
-              </div>
-              <div class="sg-actions">
-                <button type="button" class="btn sm primary" disabled=${busy}
-                  onClick=${() => sendAutonomyDirective(t("steward.hub.autonomyDeepDiveCmd", { topic: w.topicTitle }))}>${t("steward.hub.autonomyDeepDiveBtn")}</button>
-                <button type="button" class="btn sm" disabled=${busy}
-                  onClick=${() => sendAutonomyDirective(t("steward.hub.autonomyDismissWhisperCmd", { topic: w.topicTitle }))}>${t("steward.hub.autonomyDismissWhisperBtn")}</button>
-              </div>
-            </div>`)}
-          </div>`}
-          ${dossiers.length > 0 && html`<div class="sg-item-block">
-            <div class="sg-card-head"><strong>${t("steward.hub.autonomyDossiersLabel")}</strong></div>
-            ${dossiers.map((d) => html`<div key=${d.dossierId} class="sg-row">
-              <div>
-                <strong>${d.title}</strong> <span class="badge">${d.horizonUsed}</span>
-                <div class="sg-card-hint">${d.localContextSummary || (d.checklist || [])[0] || ""}</div>
-              </div>
-            </div>`)}
-          </div>`}
-        </${HubCard}>`;
-      })()}
+        </${HubCard}>
+
+        <div class="sg-bento-span-2">
+          <div class="sg-grid">
+            <${HubCard} title=${t("steward.hub.commitsTitle")} hint=${openCommits.length ? t("steward.hub.commitsHint", { count: openCommits.length }) : undefined}>
+              ${openCommits.length === 0 && html`<div class="sg-card-hint">${t("steward.hub.commitsEmpty")}</div>`}
+              ${openCommits.map((c) => html`<div key=${c.id} class="sg-row">
+                <div><span class="badge warn">${t(`steward.hub.${DIR_KEYS[c.direction] || "dirDefault"}`)}</span><span> ${c.summary}</span></div>
+                <button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/commitments", { action: "status", id: c.id, status: "closed", callerDomain: "owner_private" }, t("steward.hub.doneToast"))}>${t("steward.hub.markDone")}</button>
+              </div>`)}
+              ${skillCandidates.slice(0, 3).map((sk) => html`<div key=${sk.candidateId || sk.name} class="sg-row">
+                <div><strong>${sk.title || sk.name}</strong> <span class="badge">${t("steward.hub.skillReinforce", { count: sk.reinforcementCount ?? 1 })}</span></div>
+                <div class="sg-actions">
+                  <button type="button" class="btn sm primary" disabled=${busy} onClick=${() => runAction("/steward/skill-candidates/decide", { candidateId: sk.candidateId, decision: "approve" }, t("steward.hub.skillApprovedToast", { name: sk.title || sk.name }))}>${t("steward.hub.skillApproveBtn")}</button>
+                  <button type="button" class="btn sm" disabled=${busy} onClick=${() => runAction("/steward/skill-candidates/decide", { candidateId: sk.candidateId, decision: "reject" }, t("steward.hub.skillRejectedToast", { name: sk.title || sk.name }))}>${t("steward.hub.skillRejectBtn")}</button>
+                </div>
+              </div>`)}
+            </${HubCard}>
+
+            <${HubCard} title=${t("steward.hub.goalsTitle")} hint=${t("steward.hub.goalsHint")}>
+              ${activeGoals.length === 0 && html`<div class="sg-card-hint">${t("steward.hub.goalsEmpty")}</div>`}
+              ${activeGoals.map((g) => html`<div key=${g.id} class="sg-item-block">
+                <div class="sg-card-head"><strong>${g.title}</strong>${isGoalStalled(g) && html`<span class="badge warn">${t("steward.hub.goalStalled")}</span>`}</div>
+                <div class="sg-card-hint">${g.northStarCriterion}</div>
+              </div>`)}
+              ${projects.length > 0 && html`<div class="sg-card-head"><strong>${t("steward.hub.agTitle")}</strong><span class="sg-card-hint">${t("steward.hub.agHint")}</span></div>`}
+              ${projects.map((p) => html`<div key=${p.projectKey} class="sg-row">
+                <div><strong>${p.displayName || shortProj(p.projectKey)}</strong>${p.runningSessionCount > 0 && html`<span class="badge ok"> ${t("steward.hub.agRunningBadge")}</span>`}<span class="sg-card-hint"> ${t("steward.hub.agSessions", { count: p.sessionCount })}</span></div>
+                <div class="sg-actions">
+                  ${[0, 1, 2].map((tier) => html`<button type="button" class=${`btn sm${p.policy.tier === tier ? " primary" : ""}`} disabled=${busy}
+                    onClick=${() => runAction("/steward/antigravity/tier", { projectKey: p.projectKey, tier, callerDomain: "owner_private" }, t("steward.hub.tierChanged", { name: p.displayName || shortProj(p.projectKey), tier: t(`steward.hub.${TIER_KEYS[tier]}`) }))}>${t(`steward.hub.${TIER_KEYS[tier]}`)}</button>`)}
+                </div>
+              </div>`)}
+            </${HubCard}>
+          </div>
+        </div>
+      </div>
 
       ${wb?.p10Exploration && (() => {
         const p10 = wb.p10Exploration;
@@ -649,5 +640,7 @@ export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
       </div>
     </div>
     <${MindJournalDialog} open=${mindOpen} onClose=${() => setMindOpen(false)} />
+    <${DuoCapsuleDialog} open=${duoOpen} duoSummary=${wb?.duoSummary} onClose=${() => setDuoOpen(false)} />
+    <${FolderPreviewDialog} preview=${folderPreview} onClose=${() => setFolderPreview(null)} />
   </section>`;
 }

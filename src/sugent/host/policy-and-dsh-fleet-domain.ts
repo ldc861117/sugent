@@ -800,6 +800,27 @@ export class StewardPolicyAndDshFleetDomain {
         callerDomain: "owner_private",
       });
     }
+    if (op === "connected_folders") {
+      const subAction = String(args.subAction ?? "list").trim();
+      if (subAction === "read_file") {
+        return this.ctx.previewConnectedFolderFile({
+          folderId: String(args.folderId ?? "").trim(),
+          relativePath: String(args.relativePath ?? "").trim(),
+        });
+      }
+      if (subAction === "write_doc") {
+        return this.ctx.writeConnectedFolderDoc({
+          folderId: String(args.folderId ?? "").trim(),
+          relativePath: String(args.relativePath ?? "").trim(),
+          content: String(args.content ?? ""),
+          ...(typeof args.title === "string" ? { summary: args.title } : {}),
+        });
+      }
+      if (subAction === "undo_snapshot") {
+        return this.ctx.undoConnectedFolderSnapshot(String(args.snapshotId ?? "").trim());
+      }
+      return { ok: true, connectedFolders: this.ctx.connectedFolders.getSnapshot() };
+    }
     if (op === "concierge_messages") {
       return this.executeDshConciergeOp(String(args.subAction ?? "list"), args);
     }

@@ -3,29 +3,30 @@ status_version: 1
 project: sugent
 review_state: pending_review
 updated_by: agent@local-mac
-updated_at: "2026-12-03T21:12:00+08:00"
+updated_at: "2026-12-04T11:22:00+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
 
 ## 阶段目标
 
-完成 R1-R4 归核收口并开启 14 天实盘磨刀
+交付 Bento 驾驶舱、文件夹沙盒与 /ops 联动
 
 ## 最近完成
 
-- **Wave R4 四道确定性安全红线与去正则化直通**：在 [`deterministic-redlines.ts`](src/sugent/deterministic-redlines.ts) 固化 `0o400` 信封、`M1-M5` 金丝雀/主体隔离、群非 `@`/反乒乓静音、密钥/预算熔断 4 道硬红线；收紧 [`OwnerChannelStewardRouter`](src/sugent/owner-channel-steward-router.ts) 与 `tryHandleDeterministicOwnerTurn` 脆弱中文正则，让 `"把..."`/`"同意..."`/`"airtoken..."` 等自然语言直通 unified DSH，并用 [`classifyDuoContextRelevance`](src/sugent/panoramic-confidant.ts) + `【当前待拍板事项】` 精炼 [`buildOwnerAgentBrief`](src/sugent/host/memory-and-duo-domain.ts)。
-- **S6 黑盒验证与 14 天 Dogfooding 引擎**：新增 `S6_NATURAL_LANGUAGE_NO_REGEX_HIJACK`、`npm run eval:dogfood`（[`dogfood-soak-tracker.ts`](evals/dogfood/dogfood-soak-tracker.ts) + `evals/data/dogfood/dogfood_ledger.json`）与 [`2026-12-03-r4-deregex-and-dogfood-sota-eval-report.md`](research/2026-12-03-r4-deregex-and-dogfood-sota-eval-report.md)。
-- **全量门禁与评测全绿**：`npm run test:sugent`（`104/104` 文件、`464/464` 用例）、`eval:sota -- --strict-target --write-report`（S1–S6 PASS、0 架构债）、`eval:dogfood`（GREEN `1/14 天`）、`eval:memory`、`eval:p10` 与 `verify:sugent` 全绿。
+- **Bento `6+1` 全景运行驾驶舱（[`jarvis-workbench.js`](ui/components/jarvis-workbench.js) + `GET /amb/api/steward/runtime-board`）**：移除冗余 `Vibe Coding` 与顶栏重复输入框，新增 L0 节点/Mac/红线脉冲条、毛玻璃双人气候胶囊弹窗、在途回合实时 `Stop`、Envoy 与信任阶梯、`R1–R4` 红线记分牌（含 R4 拦截持久化审计）与 14 天 Dogfood 徽章。
+- **Connected Folders 沙盒与休眠待醒队列（[`connected-folders.ts`](src/sugent/connected-folders.ts) + `EdgeTentacleRunner`）**：实现 `~/Projects` / `Lean-Digital` 父目录白名单扫描、仅文档直写带快照 1 键撤销、Git 代码修改自动转交 Antigravity，以及 `local-mac` 离线入队唤醒执行闭环。
+- **`/ops` 生命体征条与 60s 单次 SSO 跳板（[`ops-sso-ticket.ts`](src/sugent/ops-sso-ticket.ts) + `Andy-web`）**：`/ops` 顶栏新增实时体征徽标与一键跳转 `#/steward`，Sugent 公网首页新增暗黑玻璃 Auth Gate 与 `ops_ticket` 单次交换 Cookie。
 
 ## 在途
 
-- [观察窗·14天] 真实微信主小号与云边舰队日常实盘吃狗粮，结合 `npm run eval:dogfood` 与 `npm run eval:discover` 连续观测 14 天零越权与对话质感回归。
+- [观察窗·14天] 结合线上 Bento 驾驶舱观测日常微信/Envoy/Antigravity 运行与 14 天 Dogfooding 指标。
+- [AI] 等待主理人确认后将 `feat/bento-cockpit-and-connected-folders` 推送发版、同步上线 `Andy-web` 与 `sugent` GCE 中枢。
 
 ## 下一步
 
-1. [我] 审阅分支 `refactor/r3-host-and-scheduler-consolidation`（R3+R4）提交，确认后推送远端并合入 PR，开启 14 天真实日常实盘磨刀
-2. [AI] 在 14 天实盘观察窗内根据 Discovery `patterns.json` 异常样本持续微调 Prompt 与二元 Judge 校准
+1. [我] 审阅本地分支 `feat/bento-cockpit-and-connected-folders` 及 `Andy-web` 改动，确认后指令推送 PR 与部署上线
+2. [AI] 推送合并 PR 并部署新版镜像至 `gce-hub` 与 `Andy-web` Cloud Run / VPS，完成端到端线上体验验收
 
 ## 卡点
 

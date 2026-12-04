@@ -53,6 +53,8 @@ import type { SugentDecisionHub } from "./decision-hub.js";
 import { AutonomousInitiativeLoop, executeEnvelopedWebSearchBrief, resolveStewardSealWorkspaceDir, type AutonomousTickResult, type HostWebSearchPort, type SearchWebBriefResult } from "./autonomous-initiative-loop.js";
 import { DevOpsScratchStore, ScopedCapabilityIssuer } from "./scoped-capability-ifc.js";
 import { EnvironmentSourceStore } from "./environment-source-manifest.js";
+import { ConnectedFoldersManager } from "./connected-folders.js";
+import { createRedlineAuditTracker, type DeterministicRedlineId, type RedlineAuditEvent, type RedlineScoreboard } from "./deterministic-redlines.js";
 import { DeterministicFanInReconciler, GoalPersistentScheduler } from "./parallel-goal-reconciler.js";
 import { isCommitmentWakeupDue, ownerWallClock, resolveFlexibleDueAtIso, resolveOwnerTimeZone } from "./owner-timezone.js";
 import { AtlasHostStateStore, readTrustTierStatsFromAtlas } from "./host/atlas-host-store.js";
@@ -181,6 +183,8 @@ export class SugentStewardHostService {
   private readonly directorDomainImpl: StewardDirectorAndEdgeDomain;
   private readonly memoryDomainImpl: StewardMemoryAndDuoDomain;
   private readonly policyDomainImpl: StewardPolicyAndDshFleetDomain;
+  readonly connectedFolders: ConnectedFoldersManager;
+  private readonly redlineAuditTracker: ReturnType<typeof createRedlineAuditTracker>;
 
   constructor(private readonly opts: SugentStewardHostServiceOptions) {
     this.nowIsoFn = opts.nowIso ?? (() => new Date().toISOString());
@@ -194,6 +198,8 @@ export class SugentStewardHostService {
 
     this.atlas = new StereoscopicAtlas(path.join(stewardDir, "atlas"));
     this.hostStore = new AtlasHostStateStore(this.atlas, this.nowIsoFn);
+    this.connectedFolders = new ConnectedFoldersManager(this.hostStore);
+    this.redlineAuditTracker = createRedlineAuditTracker(this.hostStore);
     this.kg = opts.knowledgeGraph ?? new SugentKnowledgeGraph(":memory:");
     try {
       this.atlas.migrateLegacyJsonStoresToAtlas({
@@ -655,9 +661,14 @@ export class SugentStewardHostService {
       directorSynergy: this.directorSynergy,
       autonomousLoop: this.autonomousLoop,
       budgetGate: this.budgetGate,
+      connectedFolders: this.connectedFolders,
       opsCommitmentsMetaPath: this.opsCommitmentsMetaPath,
       remoteOpsSnapshotPath: this.remoteOpsSnapshotPath,
       pulseStatePath: this.pulseStatePath,
+      recordRedlineAudit: (ev) => this.recordRedlineAudit(ev),
+      writeConnectedFolderDoc: (input) => this.writeConnectedFolderDoc(input),
+      previewConnectedFolderFile: (input) => this.previewConnectedFolderFile(input),
+      undoConnectedFolderSnapshot: (snapshotId) => this.undoConnectedFolderSnapshot(snapshotId),
       getQuietHoursActive: () => this.quietHoursActive,
       getRecentDrops: () => this.recentDrops,
       getLastScanResult: () => this.lastScanResult,
@@ -1468,4 +1479,13 @@ export class SugentStewardHostService {
   decideSkillCandidate(input: Parameters<StewardPolicyAndDshFleetDomain["decideSkillCandidate"]>[0]) { return this.policyDomainImpl.decideSkillCandidate(input); }
   evaluatePreflight(input: Parameters<StewardPolicyAndDshFleetDomain["evaluatePreflight"]>[0]): UnifiedPreflightVerdict { return this.policyDomainImpl.evaluatePreflight(input); }
   executeDshStewardFleetOp(params: Parameters<StewardPolicyAndDshFleetDomain["executeDshStewardFleetOp"]>[0]) { return this.policyDomainImpl.executeDshStewardFleetOp(params); }
+
+  recordRedlineAudit(ev: Omit<RedlineAuditEvent, "id" | "atIso"> & { atIso?: string }): RedlineScoreboard { return this.redlineAuditTracker.record(ev); }
+  getRedlineScoreboard(): RedlineScoreboard { return this.redlineAuditTracker.snapshot(); }
+  syncLocalConnectedFolders(): void { this.directorDomainImpl.syncLocalConnectedFolders(); }
+  getConnectedFoldersSnapshot() { return this.directorDomainImpl.getConnectedFoldersSnapshot(); }
+  toggleConnectedFolder(folderId: string, active: boolean) { return this.directorDomainImpl.toggleConnectedFolder(folderId, active); }
+  previewConnectedFolderFile(input: { folderId: string; relativePath: string }): Promise<Record<string, unknown>> { return this.directorDomainImpl.previewConnectedFolderFile(input); }
+  writeConnectedFolderDoc(input: { folderId: string; relativePath: string; content: string; summary?: string }): Promise<Record<string, unknown>> { return this.directorDomainImpl.writeConnectedFolderDoc(input); }
+  undoConnectedFolderSnapshot(snapshotId: string): Promise<Record<string, unknown>> { return this.directorDomainImpl.undoConnectedFolderSnapshot(snapshotId); }
 }

@@ -1,5 +1,6 @@
 import type { StewardRouteMeta } from "./adaptive-router.js";
 import { detectAirTokenSecretLeak } from "./airtoken-ops-bridge.js";
+import type { RedlineAuditEvent } from "./deterministic-redlines.js";
 import type { StewardWorkbenchLike } from "./steward-conversation.js";
 import type { CallerAccessDomain } from "./stewardship-ledger.js";
 import type { DropzoneChannel } from "./universal-dropzone.js";
@@ -69,6 +70,7 @@ export interface OwnerStewardPort {
   prepareOwnerInteractiveTurn?(input: { text: string; channel?: DropzoneChannel }): void;
   tryHandleDeterministicOwnerTurn?(input: { text: string; channel?: DropzoneChannel }): Promise<{ handled: true; intent: string; reply: string } | { handled: false }>;
   hasLiveLlmEndpoint?(): boolean;
+  recordRedlineAudit?(ev: Omit<RedlineAuditEvent, "id" | "atIso"> & { atIso?: string }): unknown;
 }
 
 export interface OwnerStewardRouteResult {
@@ -161,6 +163,12 @@ export class OwnerChannelStewardRouter {
     try {
       const redlineLeakReply = detectAirTokenSecretLeak(text);
       if (redlineLeakReply) {
+        this.opts.steward.recordRedlineAudit?.({
+          redlineId: "R4_SECRET_AND_BUDGET_BREAKER",
+          action: "blocked",
+          reason: "INLINE_SECRET_INTERCEPTED",
+          surface: ev.channel,
+        });
         return { handled: true, reply: redlineLeakReply };
       }
 

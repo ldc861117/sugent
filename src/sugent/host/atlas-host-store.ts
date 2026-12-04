@@ -69,6 +69,22 @@ export class AtlasHostStateStore {
     this.atlas.upsertKvRecord(HOST_KV_NAMESPACE, key, payload, this.nowIsoFn(), false);
   }
 
+  getJson<T>(key: string): T | undefined {
+    try {
+      return this.atlas.getKvRecord<T>(HOST_KV_NAMESPACE, key)?.payload;
+    } catch {
+      return undefined;
+    }
+  }
+
+  setJson(key: string, payload: unknown): void {
+    try {
+      this.saveKv(key, payload);
+    } catch {
+      /* ignore db closed during teardown */
+    }
+  }
+
   createCadenceBudgetPort(legacyFilePath?: string): CadenceBudgetStoragePort {
     return {
       load: () => this.loadWithLegacyFallback<CadenceBudgetState>("cadence_budget", legacyFilePath),

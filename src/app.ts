@@ -88,6 +88,7 @@ import {
   selectLightweightEnvoyModel,
   type CustomOpenAIMediaProviderConfig,
   type GeminiWeb2ApiProbeResult,
+  type OpsStewardVitalSnapshot,
   type ProviderSyncResult,
   type PublicProviderItem,
   type StewardScheduleRulePort,
@@ -832,6 +833,18 @@ export class App {
     return Boolean(this.pulseScheduler?.isActive());
   }
 
+  getPulseSchedulerSnapshot() {
+    return (
+      this.pulseScheduler?.getStatusSnapshot() ?? {
+        running: false,
+        inFlight: false,
+        pendingReschedule: false,
+        intervalMs: 0,
+        lastTickAtMs: 0,
+      }
+    );
+  }
+
   weixinGuard(): WeixinSingleHolderVerdict {
     return evaluateWeixinSingleHolderGuard(this.opsEnv, this.opsBridge.nodeId);
   }
@@ -944,18 +957,27 @@ export class App {
       }
       const pendingCommitmentUpdates = this.stewardService.peekPendingOpsCommitmentUpdates();
       const pendingConfirmedProjects = this.stewardService.peekPendingConfirmedStatusProjects();
-      if (pendingCommitmentUpdates.length > 0 || pendingConfirmedProjects.length > 0) {
-        const syncRes = await this.opsBridge.stewardSync({
-          ...(pendingCommitmentUpdates.length > 0 ? { commitmentUpdates: pendingCommitmentUpdates } : {}),
-          ...(pendingConfirmedProjects.length > 0 ? { confirmedStatusProjects: pendingConfirmedProjects } : {}),
-        });
-        if (syncRes.ok) {
-          if (pendingCommitmentUpdates.length > 0) {
-            this.stewardService.ackOpsCommitmentUpdates(pendingCommitmentUpdates.map((u) => u.id));
-          }
-          if (pendingConfirmedProjects.length > 0) {
-            this.stewardService.ackConfirmedStatusProjects(pendingConfirmedProjects);
-          }
+      const stewardVital: OpsStewardVitalSnapshot = {
+        hubOnline: true,
+        updatedAtIso: new Date(nowMs).toISOString(),
+        weixinConnected: this.channelAccounts().some((a) => a.channel === "weixin" && a.status?.state === "connected"),
+        envoyConnected: this.stewardService.wechatEnvoyClient.isConfigured(),
+        inFlightTurns: this.agent.turnsInProgress.size,
+        pendingNeeds: this.attention.list().length,
+        redlineStatus: this.stewardService.getRedlineScoreboard().status,
+        ...(this.opsEnv.SUGENT_PUBLIC_URL ? { dashboardUrl: this.opsEnv.SUGENT_PUBLIC_URL } : {}),
+      };
+      const syncRes = await this.opsBridge.stewardSync({
+        stewardVital,
+        ...(pendingCommitmentUpdates.length > 0 ? { commitmentUpdates: pendingCommitmentUpdates } : {}),
+        ...(pendingConfirmedProjects.length > 0 ? { confirmedStatusProjects: pendingConfirmedProjects } : {}),
+      });
+      if (syncRes.ok) {
+        if (pendingCommitmentUpdates.length > 0) {
+          this.stewardService.ackOpsCommitmentUpdates(pendingCommitmentUpdates.map((u) => u.id));
+        }
+        if (pendingConfirmedProjects.length > 0) {
+          this.stewardService.ackConfirmedStatusProjects(pendingConfirmedProjects);
         }
       }
       if (localPulses.length > 0) {

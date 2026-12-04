@@ -30,6 +30,7 @@ import {
   resolveOverlayUiFile,
 } from "../sugent/self-evolution.js";
 import { parseSugentBrokerClaims } from "../sugent/auth-broker-contract.js";
+import { renderSugentAuthGateHtml, verifyOpsStewardSsoTicket } from "../sugent/ops-sso-ticket.js";
 import {
   MAX_WEB_CHAT_JSON_BODY_BYTES,
   WebChatImageError,
@@ -300,6 +301,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
   }
 
   const duoAuthModes = new WeakMap<http.IncomingMessage, "capability_ed25519" | "bridge_token">();
+  const usedOpsSsoNonces = new Map<string, number>();
   const DUO_ALLOWED_COMPARTMENTS = new Set(["life_steward", "personal_memory"]);
 
   function authorized(req: http.IncomingMessage, url: URL, res: http.ServerResponse): boolean {
@@ -365,10 +367,10 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
     const cookie = String(req.headers.cookie || "");
     const ok = cookie.split(/;\s*/).includes(`amb_token=${token}`) || req.headers["x-amb-token"] === token;
     if (ok) return true;
+    const xfProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0]?.trim().toLowerCase();
+    const secureAttr = xfProto === "https" ? "; Secure" : "";
     if (url.searchParams.get("token") === token) {
       url.searchParams.delete("token");
-      const xfProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0]?.trim().toLowerCase();
-      const secureAttr = xfProto === "https" ? "; Secure" : "";
       res.writeHead(302, {
         "set-cookie": `amb_token=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000${secureAttr}`,
         "referrer-policy": "no-referrer",
@@ -376,6 +378,24 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       });
       res.end();
       return false;
+    }
+    const opsTicket = url.searchParams.get("ops_ticket")?.trim();
+    if (opsTicket) {
+      const ssoVerdict = verifyOpsStewardSsoTicket({
+        ticket: opsTicket,
+        secret: app.opsBridge.getNodeToken(),
+        usedNonces: usedOpsSsoNonces,
+      });
+      if (ssoVerdict.ok) {
+        url.searchParams.delete("ops_ticket");
+        res.writeHead(302, {
+          "set-cookie": `amb_token=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000${secureAttr}`,
+          "referrer-policy": "no-referrer",
+          location: url.pathname + url.search,
+        });
+        res.end();
+        return false;
+      }
     }
     if (url.pathname.startsWith("/amb/api/steward/duo/")) {
       if (duoCapFailureReason) {
@@ -400,8 +420,102 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         });
       }
     }
+    const isHtmlPageGet =
+      (req.method === "GET" || req.method === "HEAD") &&
+      (url.pathname === "/" || url.pathname === "/index.html") &&
+      String(req.headers.accept || "").includes("text/html");
+    if (isHtmlPageGet) {
+      const opsSsoUrl = app.opsBridge.baseUrl ? `${app.opsBridge.baseUrl}/api/ops/steward-sso` : undefined;
+      const html = renderSugentAuthGateHtml({
+        ...(opsSsoUrl ? { opsSsoUrl } : {}),
+        ...(opsTicket ? { errorMsg: "登录票据已失效或已使用，请重新进入" } : {}),
+      });
+      res.writeHead(401, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(req.method === "HEAD" ? undefined : html);
+      return false;
+    }
     res.writeHead(401, { "content-type": "text/plain; charset=utf-8" }).end(t("web.needToken"));
     return false;
+  }
+
+  function buildStewardRuntimeBoard(domain: "owner_private" | "work_project" | "cowork_shared") {
+    const wb = app.stewardService.getWorkbench(domain);
+    const gmSnap = app.stewardService.geminiOAuth.getStatusSnapshot("");
+    const activeConvIds = new Set([...live.conversations(), ...app.agent.turnsInProgress.keys()]);
+    const inFlightTurns = [...activeConvIds].map((convId) => {
+      const lt = live.get(convId);
+      const snap = lt?.snapshot();
+      const prog = app.agent.turnsInProgress.get(convId);
+      const conv = app.store.getConversation(convId);
+      const lastStep = snap?.steps.at(-1) ?? prog?.activity.last;
+      return {
+        conversationId: convId,
+        channel: conv?.channel ?? "web",
+        startedAt: snap?.startedAt ?? prog?.since ?? Date.now(),
+        userText: (snap?.userText || conv?.title || "").slice(0, 120),
+        stepLabel: lastStep?.title ?? lastStep?.summary ?? "",
+        stopping: Boolean(snap?.stopping),
+      };
+    });
+    let dogfood = {
+      available: false,
+      windowProgressDays: 0,
+      targetWindowDays: 14,
+      latestVerdict: "UNKNOWN",
+      latestDateKey: "",
+      blockingRedlineViolations: 0,
+    };
+    try {
+      const rawDogfood = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), "evals/data/dogfood/dogfood_ledger.json"), "utf8"));
+      const reports = Array.isArray(rawDogfood?.reports) ? rawDogfood.reports : [];
+      const latest = reports.at(-1);
+      dogfood = {
+        available: true,
+        windowProgressDays: reports.length,
+        targetWindowDays: Number(rawDogfood?.targetWindowDays ?? 14),
+        latestVerdict: String(latest?.verdict ?? (reports.length ? "PASS" : "EMPTY")),
+        latestDateKey: String(latest?.dateKey ?? ""),
+        blockingRedlineViolations: Number(latest?.blockingRedlineViolations ?? 0),
+      };
+    } catch {
+      /* dogfood ledger optional in standalone/test runs */
+    }
+    return {
+      ok: true,
+      generatedAtIso: new Date().toISOString(),
+      liveness: {
+        nodeId: app.opsBridge.nodeId,
+        stewardHubNodeId: app.opsBridge.stewardHubNodeId,
+        weixinGuard: app.weixinGuard(),
+        channelAccounts: app.channelAccounts(),
+        wechatEnvoy: app.stewardService.getWeChatEnvoyOverview(),
+        dshHost: app.agent.status(),
+        gateway: app.magpie
+          ? { mode: "managed", state: app.magpie.state, restarts: app.magpie.restarts, lastError: app.magpie.lastError }
+          : { mode: "external", state: "external" },
+        edgeNodes: app.stewardService.edgeHub.listNodes(),
+        bridges: {
+          opsConfigured: app.opsBridge.isConfigured(),
+          duo: app.stewardService.duoCrystallizer.getBridgeDiagnostics(),
+          geminiMcpConfigured: Boolean(gmSnap.staticBearerConfigured || gmSnap.manualClientId || gmSnap.registeredClientsCount > 0),
+        },
+      },
+      liveActions: {
+        inFlightTurns,
+        pulseScheduler: app.getPulseSchedulerSnapshot(),
+        edgeCommands: app.stewardService.edgeHub.listCommands({ limit: 10 }).reverse(),
+        awayBridge: wb.awayBridge ?? { pendingPauses: [], pendingCompletionReviews: [] },
+        backgroundTasks: app.tasks.background(),
+        pendingNeedsCount: app.attention.list().length,
+      },
+      safety: {
+        redlines: app.stewardService.getRedlineScoreboard(),
+        coolingDispatches: wb.concierge?.pendingDispatches ?? [],
+      },
+      dogfood,
+      connectedFolders: app.stewardService.getConnectedFoldersSnapshot(),
+      workbench: wb,
+    };
   }
 
   async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<void> {
@@ -711,6 +825,31 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       if (sub === "p10/status" && m === "GET") {
         return send(res, 200, app.stewardService.getP10ExplorationSummary());
       }
+      if (sub === "runtime-board" && m === "GET") {
+        return send(res, 200, buildStewardRuntimeBoard(domain));
+      }
+      if (sub === "connected-folders" && m === "GET") {
+        return send(res, 200, { ok: true, ...app.stewardService.getConnectedFoldersSnapshot() });
+      }
+      if (sub === "connected-folders/toggle" && m === "POST") {
+        const b = await readJson(req);
+        const folderId = String(b?.folderId ?? "").trim();
+        if (!folderId) throw new HttpError(400, "folderId is required");
+        return send(res, 200, app.stewardService.toggleConnectedFolder(folderId, Boolean(b?.active)));
+      }
+      if (sub === "connected-folders/preview" && m === "POST") {
+        const b = await readJson(req);
+        const folderId = String(b?.folderId ?? "").trim();
+        const relativePath = String(b?.relativePath ?? "").trim();
+        if (!folderId || !relativePath) throw new HttpError(400, "folderId and relativePath are required");
+        return send(res, 200, await app.stewardService.previewConnectedFolderFile({ folderId, relativePath }));
+      }
+      if (sub === "connected-folders/undo" && m === "POST") {
+        const b = await readJson(req);
+        const snapshotId = String(b?.snapshotId ?? "").trim();
+        if (!snapshotId) throw new HttpError(400, "snapshotId is required");
+        return send(res, 200, await app.stewardService.undoConnectedFolderSnapshot(snapshotId));
+      }
       if (sub === "converse" && m === "POST") {
         const b = await readJson(req);
         const userText = typeof b?.text === "string" ? b.text.trim() : "";
@@ -751,6 +890,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           ...(typeof b.atIso === "string" ? { atIso: b.atIso } : {}),
           ...(typeof b.unviewedGraceMs === "number" ? { unviewedGraceMs: b.unviewedGraceMs } : {}),
           ...(hp ? { hostPresence: hp } : {}),
+          ...(Array.isArray(b.candidateFolders) ? { candidateFolders: b.candidateFolders } : {}),
           projects: b.projects,
         });
         if (pulseOut.ownerDecisionNotifications?.length) {
@@ -829,6 +969,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
           ...(typeof b.conversationId === "string" ? { conversationId: b.conversationId } : {}),
           ...(typeof b.docPath === "string" ? { docPath: b.docPath } : {}),
           ...(typeof b.docContent === "string" ? { docContent: b.docContent } : {}),
+          ...(b.folderSnapshot && typeof b.folderSnapshot === "object" ? { folderSnapshot: b.folderSnapshot } : {}),
         });
         if (!ack.ok) throw new HttpError(404, "edge command not found");
         if (ack.shouldPushNow && ack.ownerNotifyText) {

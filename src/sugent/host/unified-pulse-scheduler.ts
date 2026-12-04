@@ -27,6 +27,8 @@ export class UnifiedPulseScheduler {
   private inflight: Promise<void> | undefined;
   private pendingReschedule = false;
   private lastTickAtMs = 0;
+  private nextScheduledAtMs: number | undefined;
+  private nextScheduledReason: PulseRunReason | undefined;
 
   constructor(private readonly opts: UnifiedPulseSchedulerOptions) {
     this.intervalMs = Math.max(50, Math.trunc(opts.intervalMs));
@@ -41,6 +43,26 @@ export class UnifiedPulseScheduler {
 
   isBusy(): boolean {
     return Boolean(this.inflight);
+  }
+
+  getStatusSnapshot(): {
+    running: boolean;
+    inFlight: boolean;
+    pendingReschedule: boolean;
+    intervalMs: number;
+    lastTickAtMs: number;
+    nextWakeupAtMs?: number;
+    nextWakeupReason?: PulseRunReason;
+  } {
+    return {
+      running: this.running,
+      inFlight: Boolean(this.inflight),
+      pendingReschedule: this.pendingReschedule,
+      intervalMs: this.intervalMs,
+      lastTickAtMs: this.lastTickAtMs,
+      ...(this.nextScheduledAtMs !== undefined ? { nextWakeupAtMs: this.nextScheduledAtMs } : {}),
+      ...(this.nextScheduledReason ? { nextWakeupReason: this.nextScheduledReason } : {}),
+    };
   }
 
   start(): void {
@@ -61,6 +83,8 @@ export class UnifiedPulseScheduler {
   async stop(): Promise<void> {
     this.running = false;
     this.pendingReschedule = false;
+    this.nextScheduledAtMs = undefined;
+    this.nextScheduledReason = undefined;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = undefined;
@@ -94,10 +118,15 @@ export class UnifiedPulseScheduler {
       this.timer = undefined;
     }
     if (!this.running) return;
+    const clampedDelay = Math.max(0, Math.trunc(delayMs));
+    this.nextScheduledAtMs = this.nowMs() + clampedDelay;
+    this.nextScheduledReason = reason;
     this.timer = setTimeout(() => {
       this.timer = undefined;
+      this.nextScheduledAtMs = undefined;
+      this.nextScheduledReason = undefined;
       void this.executeTick(reason);
-    }, Math.max(0, Math.trunc(delayMs)));
+    }, clampedDelay);
     this.timer.unref?.();
   }
 
