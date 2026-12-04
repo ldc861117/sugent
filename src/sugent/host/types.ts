@@ -31,6 +31,8 @@ import type { DirectorSynergyOrchestrator, PendingCompletionReviewRecord, Pendin
 import type { DomainPackRegistry } from "../domain-packs.js";
 import type { DuoBridgeDiagnostics, DuoPocketPartnerSummary, DuoStewardCrystallizer } from "../duo-steward-crystallizer.js";
 import type { EdgeTentacleHub } from "../edge-tentacle-hub.js";
+import type { ConnectedFoldersManager } from "../connected-folders.js";
+import type { DeterministicRedlineId, RedlineAuditEvent } from "../deterministic-redlines.js";
 import type { EnvironmentSourceSummaryItem } from "../environment-source-manifest.js";
 import type { GroupChatScribe, GroupScribeDigestCard } from "../group-chat-scribe.js";
 import type { KGEdge, SkillCandidateSummary, SugentKnowledgeGraph } from "../knowledge-graph.js";
@@ -460,9 +462,14 @@ export interface StewardHostCoreContext {
   readonly directorSynergy: DirectorSynergyOrchestrator;
   readonly autonomousLoop: AutonomousInitiativeLoop;
   readonly budgetGate: ReturnType<typeof createAttentionBudgetGate>;
+  readonly connectedFolders: ConnectedFoldersManager;
   readonly opsCommitmentsMetaPath: string;
   readonly remoteOpsSnapshotPath: string;
   readonly pulseStatePath: string;
+  recordRedlineAudit(ev: Omit<RedlineAuditEvent, "id" | "atIso">): void;
+  writeConnectedFolderDoc(input: { folderId: string; relativePath: string; content: string; summary?: string }): Promise<Record<string, unknown>>;
+  previewConnectedFolderFile(input: { folderId: string; relativePath: string }): Promise<Record<string, unknown>>;
+  undoConnectedFolderSnapshot(snapshotId: string): Promise<Record<string, unknown>>;
   getQuietHoursActive(): boolean;
   getRecentDrops(): RecentDropRecord[];
   getLastScanResult(): AntigravityScanResult | undefined;

@@ -1,5 +1,15 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type { ArtifactComprehensionInput, ArtifactComprehensionResult } from "../antigravity-artifacts.js";
+import {
+  applyConnectedFolderDocWriteLocally,
+  classifyConnectedFolderWriteTarget,
+  listConnectedFolderFilesLocally,
+  readConnectedFolderFileLocally,
+  scanParentRootsForCandidateFolders,
+  undoConnectedFolderSnapshotLocally,
+} from "../connected-folders.js";
 import { resolveRemoteProjectBinding, type AntigravityDispatcher, type DispatchOutcome } from "../antigravity-dispatcher.js";
 import {
   auditMultiRepoCloseout,
@@ -143,6 +153,9 @@ export class StewardDirectorAndEdgeDomain {
 
   ingestEdgeNodePulse(input: EdgeIngestPulseInput & { unviewedGraceMs?: number }) {
     const res = this.ctx.edgeHub.ingestNodePulse(input);
+    if (Array.isArray(input.candidateFolders) && input.candidateFolders.length > 0) {
+      this.ctx.connectedFolders.ingestNodeFolders(input.nodeId, input.candidateFolders, input.atIso ?? this.ctx.nowIsoFn());
+    }
     const ambient = this.processAmbientSessionsAndNotify(input.nodeId, input.projects, {
       atIso: input.atIso,
       unviewedGraceMs: input.unviewedGraceMs,
@@ -443,6 +456,18 @@ export class StewardDirectorAndEdgeDomain {
     if (ack.command.conversationId) dispatched.add(ack.command.conversationId);
 
     const cmd = ack.command;
+    if (cmd.action === "write_connected_folder_doc") {
+      if (input.status === "completed" && input.folderSnapshot) {
+        this.ctx.connectedFolders.recordSnapshot(input.folderSnapshot);
+        this.ctx.connectedFolders.updatePendingWriteByCommandId(cmd.id, "completed");
+      } else if (input.status === "failed") {
+        this.ctx.connectedFolders.updatePendingWriteByCommandId(cmd.id, "failed");
+      }
+    } else if (cmd.action === "undo_connected_folder_snapshot") {
+      if (input.status === "completed" && cmd.snapshotId) {
+        this.ctx.connectedFolders.markSnapshotReverted(cmd.snapshotId, this.ctx.nowIsoFn());
+      }
+    }
     let finalNotifyText = ack.ownerNotifyText;
     let fallbackCommandId: string | undefined;
     let fallbackLaunched = false;
@@ -877,5 +902,152 @@ export class StewardDirectorAndEdgeDomain {
       return { ok: true, ...auditMultiRepoCloseout(repos as Parameters<typeof auditMultiRepoCloseout>[0]) };
     }
     return { ok: false, errorCode: `UNKNOWN_DIRECTOR_SUBACTION:${subAction}` };
+  }
+
+  private getAllowedConnectedParentRoots(): string[] {
+    const rawEnv = String(process.env.SUGENT_PROJECTS_DIRS ?? "")
+      .split(/[:,]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (rawEnv.length > 0) return rawEnv.map((p) => path.resolve(p));
+    return [path.join(this.ctx.homeDir, "Projects"), path.join(this.ctx.homeDir, "Documents", "Lean-Digital")];
+  }
+
+  syncLocalConnectedFolders(): void {
+    const nodeId = this.ctx.opts.nodeId ?? "local-mac";
+    const found = scanParentRootsForCandidateFolders(this.getAllowedConnectedParentRoots(), nodeId, this.ctx.nowIsoFn());
+    if (found.length > 0) {
+      this.ctx.connectedFolders.ingestNodeFolders(nodeId, found, this.ctx.nowIsoFn());
+    }
+  }
+
+  getConnectedFoldersSnapshot() {
+    this.syncLocalConnectedFolders();
+    return this.ctx.connectedFolders.getSnapshot();
+  }
+
+  toggleConnectedFolder(folderId: string, active: boolean) {
+    this.syncLocalConnectedFolders();
+    return this.ctx.connectedFolders.toggleFolder(folderId, active);
+  }
+
+  async previewConnectedFolderFile(input: { folderId: string; relativePath: string }): Promise<Record<string, unknown>> {
+    this.syncLocalConnectedFolders();
+    const folder = this.ctx.connectedFolders.getFolder(input.folderId);
+    if (!folder) return { ok: false, errorCode: "FOLDER_NOT_FOUND", message: "未找到该本地文件夹" };
+    if (!folder.active) return { ok: false, errorCode: "FOLDER_NOT_ACTIVE", message: "请先勾选激活该文件夹" };
+    if (folder.rootPath && fs.existsSync(folder.rootPath)) {
+      return readConnectedFolderFileLocally(folder.rootPath, input.relativePath);
+    }
+    const existing = this.ctx.edgeHub
+      .listCommands({ targetNodeId: folder.nodeId, limit: 30 })
+      .reverse()
+      .find((c) => c.action === "read_connected_folder_file" && c.folderId === folder.folderId && c.relativePath === input.relativePath && c.status === "completed" && typeof c.docContent === "string");
+    if (existing) {
+      return { ok: true, relativePath: input.relativePath, content: existing.docContent, truncated: false, cached: true };
+    }
+    const cmd = this.ctx.edgeHub.enqueueCommand({
+      targetNodeId: folder.nodeId,
+      action: "read_connected_folder_file",
+      title: `预览文件: ${input.relativePath}`,
+      folderId: folder.folderId,
+      relativePath: input.relativePath,
+    });
+    return { ok: false, queuedForEdge: true, commandId: cmd.id, errorCode: "PENDING_EDGE_FETCH", message: `已向 ${folder.nodeId} 发起读取，请约 15 秒后再次点开查看。` };
+  }
+
+  async writeConnectedFolderDoc(input: { folderId: string; relativePath: string; content: string; summary?: string }): Promise<Record<string, unknown>> {
+    this.syncLocalConnectedFolders();
+    const folder = this.ctx.connectedFolders.getFolder(input.folderId);
+    if (!folder) return { ok: false, errorCode: "FOLDER_NOT_FOUND", message: "未找到对应 Connected Folder" };
+    if (!folder.active) return { ok: false, errorCode: "FOLDER_NOT_ACTIVE", message: "请先在看板 Connected Folders 中激活该目录" };
+
+    const cls = classifyConnectedFolderWriteTarget(input.relativePath, folder.isGitRepo);
+    if (cls.policy === "deny_sensitive") {
+      this.ctx.recordRedlineAudit({ redlineId: "R1_ENVELOPE_0O400", action: "blocked", reason: cls.reason, surface: "connected_folders" });
+      return { ok: false, errorCode: cls.reason || "SENSITIVE_FILE_BLOCKED", message: "触发安全护栏：禁止直写敏感或脚本文件" };
+    }
+    if (cls.policy === "delegate_antigravity") {
+      const delegated = await this.dispatchDirectorCoding({
+        projectQuery: folder.displayName,
+        workspaceHint: folder.displayName,
+        targetNodeId: folder.nodeId,
+        title: input.summary || `按门禁修改 ${input.relativePath}`,
+        prompt: `请在目录 ${folder.relativeName} 中修改 ${input.relativePath} 并跑通校验：\n${input.summary || ""}\n\n期望更新内容参考：\n${input.content.slice(0, 6000)}`,
+      });
+      return { ok: Boolean(delegated.ok ?? true), delegatedToAntigravity: true, policyReason: cls.reason, delegated };
+    }
+
+    if (folder.rootPath && fs.existsSync(folder.rootPath)) {
+      const snapDir = path.join(this.ctx.stewardDir, "folder-snapshots");
+      const out = applyConnectedFolderDocWriteLocally({
+        folderRoot: folder.rootPath,
+        folderId: folder.folderId,
+        nodeId: folder.nodeId,
+        displayName: folder.displayName,
+        relativePath: input.relativePath,
+        content: input.content,
+        summary: input.summary,
+        snapshotDir: snapDir,
+        nowIso: this.ctx.nowIsoFn(),
+      });
+      if (!out.ok) return out;
+      this.ctx.connectedFolders.recordSnapshot(out.snapshot);
+      this.ctx.connectedFolders.ingestNodeFolders(folder.nodeId, [{ ...folder, sampleFiles: listConnectedFolderFilesLocally(folder.rootPath, 30) }], this.ctx.nowIsoFn());
+      return { ok: true, localImmediate: true, snapshot: out.snapshot };
+    }
+
+    const nodeOnline = this.ctx.edgeHub.listNodes().some((n) => n.nodeId === folder.nodeId && n.online);
+    const cmd = this.ctx.edgeHub.enqueueCommand({
+      targetNodeId: folder.nodeId,
+      action: "write_connected_folder_doc",
+      title: `修改文档: ${input.relativePath}`,
+      summary: input.summary || `修改 ${folder.displayName}/${input.relativePath}`,
+      folderId: folder.folderId,
+      relativePath: input.relativePath,
+      docContent: input.content,
+    });
+    this.ctx.connectedFolders.recordPendingWrite({
+      queueId: `pq-${cmd.id}`,
+      commandId: cmd.id,
+      folderId: folder.folderId,
+      nodeId: folder.nodeId,
+      relativePath: input.relativePath,
+      summary: input.summary || `修改 ${input.relativePath}`,
+      queuedAtIso: this.ctx.nowIsoFn(),
+      status: nodeOnline ? "dispatched" : "queued_offline",
+    });
+    return {
+      ok: true,
+      queuedForEdge: true,
+      nodeOnline,
+      commandId: cmd.id,
+      message: nodeOnline ? `已下发 ${folder.nodeId} 修改文档。` : `${folder.nodeId} 当前休眠/离线，已入待唤醒队列（开盖自动执行并回执）。`,
+    };
+  }
+
+  async undoConnectedFolderSnapshot(snapshotId: string): Promise<Record<string, unknown>> {
+    const snap = this.ctx.connectedFolders.getSnapshot().recentSnapshots.find((s) => s.snapshotId === snapshotId);
+    if (!snap) return { ok: false, errorCode: "SNAPSHOT_NOT_FOUND", message: "未找到可回滚快照" };
+    if (snap.revertedAtIso) return { ok: false, errorCode: "ALREADY_REVERTED", message: "该快照已回滚" };
+    const folder = this.ctx.connectedFolders.getFolder(snap.folderId);
+    if (folder?.rootPath && fs.existsSync(folder.rootPath)) {
+      const snapDir = path.join(this.ctx.stewardDir, "folder-snapshots");
+      const allowed = [...this.getAllowedConnectedParentRoots(), path.dirname(folder.rootPath)];
+      const res = undoConnectedFolderSnapshotLocally({ snapshotDir: snapDir, snapshotId, allowedRoots: allowed, nowIso: this.ctx.nowIsoFn() });
+      if (!res.ok) return res;
+      this.ctx.connectedFolders.markSnapshotReverted(snapshotId, res.snapshot.revertedAtIso);
+      this.ctx.connectedFolders.ingestNodeFolders(folder.nodeId, [{ ...folder, sampleFiles: listConnectedFolderFilesLocally(folder.rootPath, 30) }], this.ctx.nowIsoFn());
+      return { ok: true, localImmediate: true, snapshot: res.snapshot };
+    }
+    const cmd = this.ctx.edgeHub.enqueueCommand({
+      targetNodeId: snap.nodeId,
+      action: "undo_connected_folder_snapshot",
+      title: `回滚快照: ${snap.relativePath}`,
+      folderId: snap.folderId,
+      relativePath: snap.relativePath,
+      snapshotId,
+    });
+    return { ok: true, queuedForEdge: true, commandId: cmd.id, message: `已向 ${snap.nodeId} 下发一键回滚指令。` };
   }
 }

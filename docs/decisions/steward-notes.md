@@ -333,3 +333,11 @@
    - 保留边界兼顾真实生活习惯：在 `OwnerChannelStewardRouter` 入口无条件前置 `detectAirTokenSecretLeak`（`R4` 无论离线在线零放行），显式 `/airtoken`、`/done`、`/ok` 以及手机端无法输入斜杠的纯语音独立 `"同意。"`（且仅当 `stagedOpsInbox` 有单条常规批件时生效）继续保持 0-Token 秒回；含后置语义的自然语言句式（`"同意先按方案A推进"`）100% 透传模型，结合 [`buildOwnerAgentBrief`](../../src/sugent/host/memory-and-duo-domain.ts) 按需注入 `【当前待拍板事项】` 与 [`classifyDuoContextRelevance`](../../src/sugent/panoramic-confidant.ts) 场合纪律完成精准推理。
 2. **S6 黑盒验收 + 14 天 Dogfooding 台账闭环**：
    - 新增 [`S6_NATURAL_LANGUAGE_NO_REGEX_HIJACK`](../../evals/core/blackbox-runner.ts) 与 `evalNoHeuristicHijackAndRedlineIntact` 确定性评测，并在 [`dogfood-soak-tracker.ts`](../../evals/dogfood/dogfood-soak-tracker.ts) 建立 `npm run eval:dogfood` 每日巡检（联动 `S1–S6`、Rogan-Gladen Judge 校准、`eval:discover` `annotations.jsonl` / `patterns.json` 与四条红线一票否决机制），[`dogfood_ledger.json`](../../evals/data/dogfood/dogfood_ledger.json) 已记录第 `1/14` 天 `GREEN`。
+
+## 2026-12-04 · Bento `6+1` 在线运行驾驶舱、Connected Folders 沙盒与 `/ops` 60s SSO 单点桥接
+
+1. **为什么拆掉 Vibe Coding 绑定卡改用 `GET /amb/api/steward/runtime-board` + Connected Folders 写前快照撤销沙盒**：
+   - 原 `#/steward` 顶栏混杂了已归档的 `/steward/vibe/*`、`410` 占位的仓绑定卡片以及重复的对话输入框，且在线上看不到活体健康、正在跑的回合与四条红线是否真正拦截。现重构为「L0 顶栏脉冲条 + 6+1 Bento 驾驶舱」，通过单端点 `runtime-board` 聚合 `UnifiedPulseScheduler` 倒计时、`LiveTurn` / `edgeCommands` 在途动作（含实时 `Stop` 止损）、Envoy 与信任阶梯、`R1–R4` 红线审计记分牌及 14 天 Dogfood 徽章；双人空间默认收束为毛玻璃气候胶囊，点击弹窗查看详情。
+   - 本地文件关联采用 Gemini Task 风格的 [`connected-folders.ts`](../../src/sugent/connected-folders.ts)（父目录白名单扫描 + 禁止桌面/下载/密钥目录）：仅对安全纯文档（`.md`/`.txt`/`.yaml`/`.json` 等）提供原子写前备份与 1 键 `undoConnectedFolderSnapshot` 无损回滚，Git 仓内源码/配置自动转交 Antigravity；当 `local-mac` 合盖休眠时自动进入 `pendingWakeWrites` 待唤醒队列并在下一次 `EdgeTentacleRunner` 心跳执行回执。
+2. **为什么采用 `60s` 单次 HMAC `ops_ticket` + 暗黑玻璃 Auth Gate 替换裸 `401` 纯文本**：
+   - 复用 `/ops` 与 `gce-hub` 既有的 `OPS_NODE_TOKEN` 共享密钥（zero new secrets）：`/ops` 顶栏展示由 [`syncOpsBridgeTick`](../../src/app.ts) 实时推入的 `stewardVital` 摘要并经 `GET /api/ops/steward-sso` 签发 60 秒单次票据跳转 `#/steward` 交换 `HttpOnly; SameSite=Lax; Secure` 会话 Cookie；直接访问浏览器首页 `/` 返回暗黑玻璃 Auth Gate，而 `/amb/api/*` 严格维持 `401` 纯文本拦截。

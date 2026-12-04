@@ -389,6 +389,17 @@ export interface OpsStewardPendingSnapshot {
   stageGoals?: string[];
 }
 
+export interface OpsStewardVitalSnapshot {
+  hubOnline: boolean;
+  updatedAtIso: string;
+  weixinConnected: boolean;
+  envoyConnected: boolean;
+  inFlightTurns: number;
+  pendingNeeds: number;
+  redlineStatus: "GREEN" | "RED_VETO";
+  dashboardUrl?: string;
+}
+
 export interface OpsStewardSyncInput {
   stageGoals?: string[];
   weeklyFocus?: string[];
@@ -400,6 +411,7 @@ export interface OpsStewardSyncInput {
   confirmedStatusProjects?: string[];
   topicSparks?: OpsTopicSparkInput[];
   canonProposals?: OpsCanonProposalInput[];
+  stewardVital?: OpsStewardVitalSnapshot;
 }
 
 const JWT_RENEW_LEAD_MS = 5 * 60_000;
@@ -868,6 +880,10 @@ export class OpsBridgeClient {
 
   getBaseUrl(): string {
     return this.baseUrl;
+  }
+
+  getNodeToken(): string {
+    return this.nodeToken;
   }
 
   async submitTopicSpark(
