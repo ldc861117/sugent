@@ -98,3 +98,8 @@ export type { SourceAdapter } from "./sources.js";
 export type { SourceAdapter as EnvironmentSourceAdapter } from "./environment-source-manifest.js";
 export type { UpsertGoalInput } from "./stewardship-ledger.js";
 export type { UpsertGoalInput as AutonomousGoalUpsertInput } from "./parallel-goal-reconciler.js";
+export { toVoiceAndSheetPayload } from "./proactive-cadence.js";
+export { HotReflexCortex, TurnBurstAggregator, sanitizeStewardVoice } from "./reflex-cortex.js";
+export { MicroSheetService, renderOfflineTicketFallback } from "./micro-sheet-service.js";
+export { toMicroSheetSpec } from "./decision-hub.js";
+export { OpenLoopSupervisor } from "./open-loop-supervisor.js";

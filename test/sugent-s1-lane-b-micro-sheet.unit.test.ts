@@ -228,16 +228,76 @@ describe("Wave S1 Lane B: MicroSheetService, DecisionHub adapter & StewardInline
       ],
       allowFreeText: true,
     });
-    const r1 = await svc.submitAction({ token: sharedMinted.token, optionId: "fri_19", actorLabel: "老王", freeText: "我带酒" });
+    const r1 = await svc.submitAction({ token: sharedMinted.token, optionId: "fri_19", actorId: "actor-laowang", actorLabel: "老王", freeText: "我带酒" });
     expect(r1.ok).toBe(true);
-    const r2 = await svc.submitAction({ token: sharedMinted.token, optionId: "sat_19", actorLabel: "李明" });
+    const r2 = await svc.submitAction({ token: sharedMinted.token, optionId: "sat_19", actorId: "actor-liming", actorLabel: "李明" });
     expect(r2.ok).toBe(true);
     nowMs += 5000;
-    const r1Update = await svc.submitAction({ token: sharedMinted.token, optionId: "sat_19", actorLabel: "老王" });
+    const r1Update = await svc.submitAction({ token: sharedMinted.token, optionId: "sat_19", actorId: "actor-laowang", actorLabel: "老王" });
     expect(r1Update.ok).toBe(true);
     expect(r1Update.sheet?.participantResponses).toHaveLength(2);
-    expect(r1Update.sheet?.participantResponses?.find((p) => p.actorLabel === "老王")?.optionId).toBe("sat_19");
+    expect(r1Update.sheet?.participantResponses?.find((p) => p.actorId === "actor-laowang")?.optionId).toBe("sat_19");
+
+    // Spoofing actorLabel without matching actorId cannot overwrite 老王's vote
+    const rSpoof = await svc.submitAction({ token: sharedMinted.token, optionId: "fri_19", actorLabel: "老王" });
+    expect(rSpoof.ok).toBe(true);
+    expect(rSpoof.sheet?.participantResponses).toHaveLength(3);
+    expect(rSpoof.sheet?.participantResponses?.find((p) => p.actorId === "actor-laowang")?.optionId).toBe("sat_19");
+
+    // Blocks secrets & canary tokens in freeText
+    const rSecret = await svc.submitAction({ token: sharedMinted.token, optionId: "fri_19", freeText: "sk-proj-secret1234567890abcdef" });
+    expect(rSecret).toMatchObject({ ok: false, error: "SECRET_DETECTED" });
+    const rCanary = await svc.submitAction({ token: sharedMinted.token, optionId: "fri_19", freeText: "绝密口令 CANARY_X", canaryTokens: ["CANARY_X"] });
+    expect(rCanary).toMatchObject({ ok: false, error: "MEMBRANE_CANARY_LEAK" });
     expect(actedHook).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not burn owner_only sheet if onSheetActed fails, caps participantResponses at 50, and prunes expired sheets", async () => {
+    const atlas = mkAtlas();
+    let shouldFail = true;
+    let nowMs = 1_765_200_000_000;
+    const svc = new MicroSheetService({
+      kvStore: atlas,
+      hmacSecret: "rollback-secret",
+      nowFn: () => nowMs,
+      onSheetActed: () => {
+        if (shouldFail) return { ok: false, error: "HANDLER_REJECTED" };
+        return { ok: true };
+      },
+    });
+    const owner = svc.mintSheet({
+      kind: "verdict",
+      audience: "owner_only",
+      title: "回滚测试便签",
+      contextBullets: ["确认处理器失败时不烧毁便签"],
+      options: [{ id: "ok", label: "确认", tone: "primary" }],
+    });
+    const failRes = await svc.submitAction({ token: owner.token, optionId: "ok" });
+    expect(failRes).toMatchObject({ ok: false, error: "HANDLER_REJECTED" });
+    expect(svc.resolveByToken(owner.token).sheet?.status).toBe("open");
+
+    shouldFail = false;
+    const okRes = await svc.submitAction({ token: owner.token, optionId: "ok" });
+    expect(okRes).toMatchObject({ ok: true, sheet: { status: "acted" } });
+
+    const shared = svc.mintSheet({
+      kind: "shared_liaison",
+      audience: "external_shared",
+      title: "限额测试",
+      contextBullets: ["最多 50 人"],
+      options: [{ id: "yes", label: "参加" }],
+    });
+    for (let i = 0; i < 50; i += 1) {
+      expect((await svc.submitAction({ token: shared.token, optionId: "yes", actorLabel: `P${i}` })).ok).toBe(true);
+    }
+    const overCap = await svc.submitAction({ token: shared.token, optionId: "yes", actorLabel: "P51" });
+    expect(overCap).toMatchObject({ ok: false, error: "RESPONSE_LIMIT_REACHED" });
+
+    // Prune expired sheets past grace TTL
+    nowMs += 10 * 86_400_000;
+    const pruned = svc.pruneExpiredSheets(nowMs);
+    expect(pruned).toBe(2);
+    expect(atlas.listKvRecords("micro_sheets")).toHaveLength(0);
   });
 
   it("converts DecisionBriefItem via toMicroSheetSpec and renders StewardInlineCard cleanly separated from chat bubble", async () => {
@@ -305,6 +365,9 @@ describe("Wave S1 Lane B: MicroSheetService, DecisionHub adapter & StewardInline
       expect(norm?.token).toBe(minted.token);
       expect(norm?.options).toHaveLength(2);
       expect(typeof uiCardMod.StewardInlineCard).toBe("function");
+      expect(uiCardMod.isSafeSheetUrl("https://hub.sugent.local/s/abc")).toBe(true);
+      expect(uiCardMod.isSafeSheetUrl("/s/abc")).toBe(true);
+      expect(uiCardMod.isSafeSheetUrl("javascript:alert(1)")).toBe(false);
 
       const dispatched = await uiCardMod.submitStewardCardAction({
         card: norm,

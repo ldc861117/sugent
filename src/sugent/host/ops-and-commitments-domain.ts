@@ -44,24 +44,55 @@ export class StewardOpsAndCommitmentsDomain {
     private readonly s1Deps?: OpsOpenLoopDeps,
   ) {}
 
-  async handleMicroSheetActed(evt: MicroSheetActedEvent): Promise<void> {
-    if (
-      evt.sheet.linkedLoopId &&
-      (evt.optionId === "approve_send_or_close" || evt.optionId === "move_to_icebox" || evt.optionId === "defer_polite_notice")
-    ) {
-      this.s1Deps?.openLoopSupervisor?.resolveLoop(evt.sheet.linkedLoopId, evt.atMs);
-      this.ctx.opts.onWakeupScheduleChanged?.();
+  async handleMicroSheetActed(evt: MicroSheetActedEvent): Promise<{ ok: boolean; error?: string }> {
+    let handledSomething = false;
+    const nowIso = new Date(evt.atMs).toISOString();
+    if (evt.sheet.linkedLoopId) {
+      const supervisor = this.s1Deps?.openLoopSupervisor;
+      const applied = supervisor?.applySheetAction(evt.sheet.linkedLoopId, evt.optionId, evt.atMs, evt.freeText);
+      if (applied?.handled) {
+        handledSomething = true;
+        if (applied.outcome === "icebox" && applied.record?.targetRefId) {
+          const hasCmt = this.ctx.ledger.snapshotForCaller("owner_private").commitments.some((c) => c.id === applied.record!.targetRefId);
+          if (hasCmt) {
+            try { this.ctx.ledger.updateCommitmentStatus(applied.record.targetRefId, "snoozed", nowIso); } catch { /* ignore */ }
+          }
+        }
+        this.ctx.opts.onWakeupScheduleChanged?.();
+      } else if (applied?.record) {
+        return { ok: false, error: `UNHANDLED_LOOP_OPTION:${evt.optionId}` };
+      } else {
+        const cmt = this.ctx.ledger.snapshotForCaller("owner_private").commitments.find((c) => c.id === evt.sheet.linkedLoopId || `loop:${c.id}` === evt.sheet.linkedLoopId);
+        if (cmt) {
+          const nextSt =
+            evt.optionId === "approve_send_or_close" || evt.optionId === "confirm_primary"
+              ? "closed"
+              : evt.optionId === "defer_polite_notice" || evt.optionId === "defer_or_adjust" || evt.optionId === "snooze_topic" || evt.optionId === "move_to_icebox"
+                ? "snoozed"
+                : evt.optionId === "keep_active"
+                  ? "open"
+                  : undefined;
+          if (!nextSt) return { ok: false, error: `UNHANDLED_COMMITMENT_OPTION:${evt.optionId}` };
+          this.ctx.ledger.updateCommitmentStatus(cmt.id, nextSt, nowIso);
+          this.ctx.opts.onWakeupScheduleChanged?.();
+          handledSomething = true;
+        }
+      }
     }
     const hub = this.ctx.getDecisionHub();
     if (evt.sheet.linkedDecisionId && hub) {
-      await hub
-        .act(evt.sheet.linkedDecisionId, {
-          actionId: evt.optionId,
-          ...(evt.freeText ? { text: evt.freeText } : {}),
-          by: evt.actorLabel,
-        })
-        .catch(() => undefined);
+      const res = await hub.act(evt.sheet.linkedDecisionId, {
+        actionId: evt.optionId,
+        ...(evt.freeText ? { text: evt.freeText } : {}),
+        by: evt.actorLabel,
+      });
+      if (!res.ok) return { ok: false, error: res.error || "DECISION_ACT_FAILED" };
+      handledSomething = true;
     }
+    if (evt.sheet.linkedDecisionId && !hub && !handledSomething) {
+      return { ok: false, error: "DECISION_HUB_UNAVAILABLE" };
+    }
+    return { ok: true };
   }
 
   setRemoteOpsSnapshot(snapshot: OpsStewardPendingSnapshot | undefined): void {

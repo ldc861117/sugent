@@ -522,6 +522,15 @@ export function ChatScreen({ bot, isPrimaryBot = false, threadId = "console", mo
           },
           microSheet: (d) => patchLive(liveId, (it) => ({ ...it, microSheet: d })),
           stewardCard: (d) => patchLive(liveId, (it) => ({ ...it, stewardCard: d })),
+          done: (d) => {
+            if (d?.microSheet || d?.stewardCard) {
+              patchLive(liveId, (it) => ({
+                ...it,
+                ...(d.microSheet ? { microSheet: d.microSheet } : {}),
+                ...(d.stewardCard ? { stewardCard: d.stewardCard } : {}),
+              }));
+            }
+          },
           text: (d) => {
             stallReattachCount.current = 0;
             finalText = d.text;

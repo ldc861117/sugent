@@ -412,4 +412,54 @@ describe("Wave S1 Lane C — OpenLoopSupervisor & Dual-Track Escalations", () =>
     expect(supervisor.nextWakeupAtMs(quietMs + 10 * HOUR_MS)).toBeUndefined();
     atlas.close();
   });
+
+  it("handles applySheetAction (defer_polite_notice snoozes instead of closing, edit_draft, keep_active, move_to_icebox) and prunes closed loops", async () => {
+    const atlas = new StereoscopicAtlas(":memory:");
+    const supervisor = new OpenLoopSupervisor({ kv: atlas, timeZone: "Asia/Shanghai" });
+    const t0 = Date.parse("2026-12-06T03:00:00.000Z"); // 11:00 Asia/Shanghai
+    const ledger = makeLedger({
+      commitments: [
+        {
+          id: "c-act-1",
+          partition: "work_project",
+          direction: "i_owe",
+          status: "open",
+          summary: "发送项目排期表",
+          counterpartyOrRef: "李总",
+          dueAt: new Date(t0 + 12 * HOUR_MS).toISOString(),
+          updatedAt: new Date(t0).toISOString(),
+        },
+      ],
+    });
+    const tick1 = await supervisor.evaluateTick({ nowMs: t0, ledger, quietHoursActive: false, duoProtectedWindowActive: false });
+    expect(tick1.actions).toHaveLength(1);
+    const loopId = tick1.actions[0]!.loopId;
+
+    const deferred = supervisor.applySheetAction(loopId, "defer_polite_notice", t0 + 1000);
+    expect(deferred.handled).toBe(true);
+    expect(deferred.outcome).toBe("snoozed");
+    expect(deferred.record?.status).toBe("prep_drafting");
+    expect(deferred.record?.snoozedUntilMs).toBeGreaterThan(t0 + 1000);
+
+    // Tick before snoozedUntilMs remains silent
+    const tickSnoozed = await supervisor.evaluateTick({ nowMs: t0 + 2 * HOUR_MS, ledger, quietHoursActive: false });
+    expect(tickSnoozed.actions).toHaveLength(0);
+
+    const edited = supervisor.applySheetAction(loopId, "edit_draft", t0 + 3 * HOUR_MS, "改版后的排期文案");
+    expect(edited.outcome).toBe("edited");
+    expect(edited.record?.preparedDraftBody).toBe("改版后的排期文案");
+    expect(edited.record?.status).toBe("nudged_work_hours");
+
+    const kept = supervisor.applySheetAction(loopId, "keep_active", t0 + 4 * HOUR_MS);
+    expect(kept.outcome).toBe("kept_active");
+    expect(kept.record?.status).toBe("prep_drafting");
+
+    const iceboxed = supervisor.applySheetAction(loopId, "move_to_icebox", t0 + 5 * HOUR_MS);
+    expect(iceboxed.outcome).toBe("icebox");
+    expect(iceboxed.record?.status).toBe("closed");
+
+    expect(supervisor.pruneClosedLoops(t0 + 20 * DAY_MS)).toBe(1);
+    expect(supervisor.listLoops()).toHaveLength(0);
+    atlas.close();
+  });
 });

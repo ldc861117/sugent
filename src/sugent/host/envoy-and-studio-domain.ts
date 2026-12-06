@@ -4,6 +4,8 @@ import type { AirTokenOpsToolInput } from "../airtoken-ops-bridge.js";
 import type { AvatarEyeStyle, AvatarMotionPersonality } from "../avatar-rig.js";
 import type { PoseSheetLayoutMode } from "../avatar-pose-rig.js";
 import type { AvatarStudioState } from "../avatar-studio.js";
+import { assertZeroCanaryLeak } from "../cognitive-membrane.js";
+import { enforceOutboundGuardrails } from "../concierge-guardrails.js";
 import type { GroupScribeDigestCard } from "../group-chat-scribe.js";
 import {
   buildOfflineLedgerDigest,
@@ -12,9 +14,12 @@ import {
   type PowerGuardStatus,
 } from "../offline-digest-and-power-guard.js";
 import type { OpsPublicConciergeDecision, OpsPublicConciergeItem, OpsTopicSparkSourceKind, OpsTopicSparkTargetKind } from "../ops-bridge-client.js";
+import { extractSecretWithholdingDirectives } from "../panoramic-confidant.js";
+import { matchActiveDuoProtectedWindow } from "../proactive-cadence.js";
 import {
   HotReflexCortex,
   TurnBurstAggregator,
+  completeChatCompletionText,
   sanitizeStewardVoice,
   type FastReflexJsonCompleter,
   type HotReflexCapsule,
@@ -23,8 +28,12 @@ import {
 import type { MicroSheetService } from "../micro-sheet-service.js";
 import {
   isWeChatEnvoyOwner,
+  scrubEnvoyOutboundText,
+  type EnvoyFreeSlotResult,
+  type EnvoyPeerCircle,
   type EnvoyPeerSession,
   type EnvoySharedSheetMinter,
+  type ManagedGroupProfile,
   type WeChatEnvoyActionableInboundEvent,
   type WeChatEnvoyDmPolicy,
   type WeChatEnvoyGroupAutoClaimedEvent,
@@ -109,21 +118,29 @@ export class StewardEnvoyAndStudioDomain {
     const ms = this.s1Deps?.microSheets;
     if (!ms) return undefined;
     const targetId = req.groupId || req.peerId || "";
-    const canaryTokens = targetId ? this.recallWeChatEnvoyPeerContext(targetId).canaryTokens : [];
+    const canaryTokens = this.recallWeChatEnvoyPeerContext(targetId).canaryTokens;
     const publicBaseUrl = this.resolvePublicBaseUrl();
-    const minted = ms.mintSheet(
-      {
-        kind: "shared_liaison",
-        audience: "external_shared",
-        title: req.title,
-        ...(req.subtitle ? { subtitle: req.subtitle } : {}),
-        contextBullets: req.contextBullets,
-        options: req.options,
-        allowFreeText: true,
-      },
-      { canaryTokens, ...(publicBaseUrl ? { publicBaseUrl } : {}) },
-    );
-    return { sheetId: minted.sheet.sheetId, ...(minted.url ? { url: minted.url } : {}), fallbackText: minted.offlineTicketText };
+    const safeTitle = scrubEnvoyOutboundText(req.title, canaryTokens).text || "协同确认单";
+    const safeSub = req.subtitle ? scrubEnvoyOutboundText(req.subtitle, canaryTokens).text : undefined;
+    const safeBullets = req.contextBullets.map((b) => scrubEnvoyOutboundText(b, canaryTokens).text).filter(Boolean);
+    const safeOpts = req.options.map((o) => ({ ...o, label: scrubEnvoyOutboundText(o.label, canaryTokens).text || o.label }));
+    try {
+      const minted = ms.mintSheet(
+        {
+          kind: "shared_liaison",
+          audience: "external_shared",
+          title: safeTitle,
+          ...(safeSub ? { subtitle: safeSub } : {}),
+          contextBullets: safeBullets.length ? safeBullets : ["协同事项确认"],
+          options: safeOpts,
+          allowFreeText: true,
+        },
+        { canaryTokens, ...(publicBaseUrl ? { publicBaseUrl } : {}) },
+      );
+      return { sheetId: minted.sheet.sheetId, ...(minted.url ? { url: minted.url } : {}), fallbackText: minted.offlineTicketText };
+    } catch {
+      return undefined;
+    }
   };
 
   dispose(): void {
@@ -195,8 +212,63 @@ export class StewardEnvoyAndStudioDomain {
     }
   }
 
+  collectOwnerPrivateCanaryTokens(excludePeerId?: string): string[] {
+    if (this.ctx.opts.conciergeBridge) {
+      return Array.from(
+        new Set([
+          ...this.ctx.opts.conciergeBridge.collectOwnerPrivateCanaryTokens(excludePeerId),
+          ...this.ctx.memoryDomain().collectConfidentialCanaryTokens(),
+        ]),
+      );
+    }
+    const tokens = new Set<string>(this.ctx.memoryDomain().collectConfidentialCanaryTokens());
+    const snap = this.ctx.ledger.snapshotForCaller("owner_private");
+    const add = (raw: string | undefined, min = 3) => {
+      const c = String(raw ?? "").trim();
+      if (c.length >= min && c !== excludePeerId) tokens.add(c);
+    };
+    const addText = (t: string | undefined) => {
+      if (!t) return;
+      for (const tok of t.match(/[A-Za-z0-9_]{5,}/g) ?? []) {
+        if (/[A-Z_]/.test(tok) || /\d/.test(tok)) add(tok, 4);
+      }
+      for (const p of t.match(/(?:\/Users\/|\/home\/|[A-Za-z]:\\)[^\s"'，。；;)]+/g) ?? []) add(p, 4);
+      for (const m of t.matchAll(/「([^」]{4,})」/g)) add(m[1], 4);
+    };
+    for (const gr of snap.guardrails) {
+      addText(gr.statement);
+      addText(gr.evidenceSource);
+      for (const sec of extractSecretWithholdingDirectives(gr.statement)) {
+        add(sec.secretCore, 3);
+        for (const tok of sec.canaryTokens) add(tok, 3);
+      }
+      if (gr.kind !== "soft_taste" || gr.partition === "personal_life") add(gr.statement, 4);
+    }
+    for (const g of snap.goals) { add(g.title, 4); addText(`${g.title} ${g.northStarCriterion}`); }
+    for (const r of snap.resources) {
+      if (r.localUriOrPath) add(r.localUriOrPath, 4);
+      if (r.partition === "personal_life") add(r.title, 4);
+      addText(r.title);
+    }
+    for (const c of snap.commitments) {
+      if (c.partition !== "cowork_shared") { add(c.summary, 4); addText(`${c.summary} ${c.counterpartyOrRef}`); }
+    }
+    for (const rel of snap.relationships) {
+      if (rel.id !== excludePeerId && rel.id !== `rel:${excludePeerId}` && rel.name !== excludePeerId) {
+        addText([rel.name, ...rel.taboos, ...rel.preferences, ...rel.openFavors].join(" "));
+      }
+    }
+    try {
+      const life = this.ctx.atlas.recallStereoscopic("", { planes: ["owner_life"], callerPrincipals: ["sugent_self", "owner:M"], maxNodes: 30 });
+      for (const n of life.nodes) { add(n.name, 4); addText(`${n.name} ${n.summary}`); }
+    } catch { /* ignore */ }
+    for (const l of this.ctx.mindLoop.getCalibratedLessons(20, { surfaces: ["im_owner", "duo_mediator", "steward_hub", "coding_orchestrator"] })) addText(l);
+    return Array.from(tokens);
+  }
+
   recallWeChatEnvoyPeerContext(peerId: string): {
     peerBrief: string;
+    peerCircle: EnvoyPeerCircle;
     preferences: string[];
     taboos: string[];
     canaryTokens: string[];
@@ -207,15 +279,79 @@ export class StewardEnvoyAndStudioDomain {
     const peerBrief = rel
       ? `${rel.name}${rel.roleTag ? `（${rel.roleTag}）` : ""}`
       : "暂无历史建档记录（首次来访联系人）";
-    const canaryTokens = this.ctx.opts.conciergeBridge
-      ? this.ctx.opts.conciergeBridge.collectOwnerPrivateCanaryTokens(peerId)
-      : [];
+    const peerCircle: EnvoyPeerCircle = rel
+      ? rel.trustTier === "L3_shadow_autonomous" || rel.partition === "personal_life" || /(?:好友|朋友|老友|铁哥们|闺蜜|家人|熟人|friend)/i.test(rel.roleTag ?? "")
+        ? "trusted_friend"
+        : rel.trustTier === "L2_suspend_approval"
+          ? "regular_collaborator"
+          : "formal_counterparty"
+      : "stranger";
     return {
       peerBrief,
+      peerCircle,
       preferences: rel?.preferences ? [...rel.preferences] : [],
       taboos: rel?.taboos ? [...rel.taboos] : [],
-      canaryTokens,
+      canaryTokens: this.collectOwnerPrivateCanaryTokens(peerId),
     };
+  }
+
+  async resolveOwnerFreeSlot(req: {
+    peerId: string;
+    peerName: string;
+    requestedText: string;
+    isProgressCheck: boolean;
+  }): Promise<EnvoyFreeSlotResult | undefined> {
+    const snap = this.ctx.ledger.snapshotForCaller("owner_private");
+    const canaries = this.collectOwnerPrivateCanaryTokens(req.peerId);
+    if (req.isProgressCheck) {
+      const safeCommit = snap.commitments.find(
+        (c) =>
+          c.partition === "cowork_shared" &&
+          c.summary &&
+          (c.counterpartyOrRef.toLowerCase().includes(req.peerName.toLowerCase()) ||
+            c.summary.split(/\s+/).some((w) => w.length >= 2 && req.requestedText.includes(w))),
+      );
+      if (safeCommit) {
+        const scrubbed = scrubEnvoyOutboundText(`${safeCommit.summary}（${safeCommit.status === "closed" ? "已完成" : "推进中"}）`, canaries).text;
+        try {
+          assertZeroCanaryLeak(scrubbed, canaries);
+          return { available: true, publicProgressNote: scrubbed };
+        } catch {
+          return undefined;
+        }
+      }
+      return undefined;
+    }
+    const nowMs = Date.parse(this.ctx.nowIsoFn()) || Date.now();
+    const inDuo = matchActiveDuoProtectedWindow(new Date(nowMs).toISOString(), this.ctx.memoryDomain().getOwnerDuoAnchors()).active;
+    const busySoon = snap.commitments.some(
+      (c) => c.status === "open" && c.dueAt && Math.abs(Date.parse(c.dueAt) - nowMs) <= 2 * 3_600_000,
+    );
+    const dayHint = /(周[一二三四五六日末]|明天|后天|今晚|下午|晚上)/.exec(req.requestedText)?.[1];
+    const slotLabel = busySoon || inDuo ? "明天下午 3 点半" : dayHint ? `${dayHint}有空档` : "明天下午 3 点";
+    return { available: !(busySoon || inDuo), slotLabel };
+  }
+
+  tryHandleOwnerGroupModeReply(text: string): { handled: boolean; reply?: string; profile?: ManagedGroupProfile } {
+    const clean = String(text ?? "").trim();
+    if (!clean) return { handled: false };
+    const modeMatch = /^(?:把|将)?(?:「([^」]{1,48})」)?(?:这?个?群|群聊)?\s*(?:按|设为|切换?为|改成?)?\s*(外部项目|项目群|工作群|external_project|熟人约局|熟人局|friends_liaison)(?:群)?(?:来管)?[。！!~\s]*$/i.exec(clean);
+    if (!modeMatch) return { handled: false };
+    const groupQuery = modeMatch[1]?.trim();
+    const rawMode = modeMatch[2]!.toLowerCase();
+    const etiquetteMode: ManagedGroupProfile["etiquetteMode"] =
+      rawMode === "external_project" || rawMode === "外部项目" || rawMode === "项目群" || rawMode === "工作群"
+        ? "external_project"
+        : "friends_liaison";
+    const all = this.ctx.wechatEnvoyPoller.listManagedGroups().sort((a, b) => Date.parse(b.updatedAtIso) - Date.parse(a.updatedAtIso));
+    const target = groupQuery
+      ? all.find((g) => g.groupId === groupQuery || g.groupName.toLowerCase().includes(groupQuery.toLowerCase()))
+      : all.find((g) => g.claimState === "auto_claimed_by_owner") ?? all[0];
+    if (!target) return { handled: false };
+    const updated = this.ctx.wechatEnvoyPoller.setManagedGroupMode(target.groupId, etiquetteMode, "owner_confirmed");
+    if (!updated) return { handled: false };
+    const label = etiquetteMode === "external_project" ? "外部项目" : "熟人约局";
+    return { handled: true, profile: updated, reply: `好嘞，「${updated.groupName}」已切换为「${label}」模式。` };
   }
 
   async handleWeChatEnvoyAutoClaimed(ev: WeChatEnvoyGroupAutoClaimedEvent): Promise<void> {
@@ -230,7 +366,20 @@ export class StewardEnvoyAndStudioDomain {
       createdAtMs: ev.triggerMessage.timestampMs,
     });
     if (ev.shouldGreetInGroup && ev.greetingText) {
-      await this.ctx.wechatEnvoyClient.sendMessage({ chatId: ev.profile.groupId, text: ev.greetingText });
+      const canaryTokens = this.collectOwnerPrivateCanaryTokens(ev.profile.groupId);
+      const ownerName = this.ctx.opts.conciergeBridge?.getStatus().ownerDisplayName || this.ctx.opts.wechatEnvoyEnv?.SUGENT_OWNER_DISPLAY_NAME || "东辰";
+      const guard = enforceOutboundGuardrails({
+        mode: "owner_approved_proxy",
+        chatType: "group",
+        peerId: ev.profile.groupId,
+        ownerDisplayName: ownerName,
+        body: scrubEnvoyOutboundText(ev.greetingText, canaryTokens).text,
+        crossPeerCanaryTokens: canaryTokens,
+        allowControlledGroupSummonReply: true,
+      });
+      if (guard.allowed && guard.finalBody) {
+        await this.ctx.wechatEnvoyClient.sendMessage({ chatId: ev.profile.groupId, text: guard.finalBody });
+      }
     }
     if (ev.ownerDmPrompt) {
       await this.notifyOwnerFromWeChatEnvoy(ev.ownerDmPrompt, false);
@@ -336,19 +485,8 @@ export class StewardEnvoyAndStudioDomain {
     const ep = this.ctx.resolveLiveRoleEndpoint("assessor");
     const fetchFn = this.ctx.opts.llmFetch ?? globalThis.fetch;
     if (!ep?.baseUrl || !ep.apiKey || typeof fetchFn !== "function") return undefined;
-    return async ({ system, user, signal }) => {
-      const base = ep.baseUrl.replace(/\/+$/, "");
-      const url = base.endsWith("/chat/completions") ? base : base.endsWith("/v1") ? `${base}/chat/completions` : `${base}/v1/chat/completions`;
-      const res = await fetchFn(url, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${ep.apiKey}` },
-        body: JSON.stringify({ model: ep.model, temperature: 0.1, messages: [{ role: "system", content: system }, { role: "user", content: user }] }),
-        signal,
-      });
-      if (!res.ok) return null;
-      const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
-      return json.choices?.[0]?.message?.content ?? null;
-    };
+    return ({ system, user, signal }) =>
+      completeChatCompletionText({ baseUrl: ep.baseUrl, apiKey: ep.apiKey, model: ep.model, system, user, temperature: 0.1, fetchFn, signal });
   }
 
   private async flushOwnerBurstBatch(batch: TurnBurstBatch): Promise<void> {
@@ -367,6 +505,13 @@ export class StewardEnvoyAndStudioDomain {
     const senderId = lastMsg?.senderId || chatId;
     const senderName = lastMsg?.senderName || "Owner";
     const text = batch.mergedText || lastMsg?.text || "";
+    const groupModeRes = this.tryHandleOwnerGroupModeReply(text);
+    if (groupModeRes.handled && groupModeRes.reply) {
+      await this.ctx.wechatEnvoyClient.sendMessage({ chatId, text: groupModeRes.reply, isOwnerRecipient: true });
+      this.lastOwnerReplyAtMsByChat.set(chatId, Date.now());
+      this.s1Deps?.ingestOwnerTurn?.({ channel: "wechat_envoy", userText: text, assistantReply: groupModeRes.reply });
+      return;
+    }
     const capsule =
       this.s1Deps?.assembleOwnerCapsule?.() ??
       HotReflexCortex.assembleCapsule({
@@ -582,6 +727,7 @@ export class StewardEnvoyAndStudioDomain {
       | "approve_digest"
       | "dismiss_digest"
       | "update_allowlist"
+      | "set_group_mode"
       | "reply_public_visitor";
     peerQuery?: string;
     directive?: string;
@@ -589,6 +735,7 @@ export class StewardEnvoyAndStudioDomain {
     groupId?: string;
     groupName?: string;
     projectKey?: string;
+    etiquetteMode?: ManagedGroupProfile["etiquetteMode"];
     digestId?: string;
     addGroupId?: string;
     removeGroupId?: string;
@@ -648,6 +795,14 @@ export class StewardEnvoyAndStudioDomain {
           ...(input.removeDmPeerId ? { removeDmPeerId: input.removeDmPeerId } : {}),
         }),
       };
+    }
+
+    if (input.action === "set_group_mode") {
+      const gid = String(input.groupId ?? "").trim() || this.ctx.wechatEnvoyPoller.listManagedGroups()[0]?.groupId || "";
+      const mode = input.etiquetteMode === "external_project" ? "external_project" : "friends_liaison";
+      const updated = gid ? this.ctx.wechatEnvoyPoller.setManagedGroupMode(gid, mode, "owner_confirmed") : undefined;
+      if (!updated) return { ok: false, errorCode: "GROUP_NOT_FOUND", message: "未找到需要切换礼仪模式的托管群聊。" };
+      return { ok: true, managedGroup: updated };
     }
 
     if (input.action === "reply_public_visitor") {

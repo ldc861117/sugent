@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { enforceOutboundGuardrails } from "../src/sugent/concierge-guardrails.js";
 import { GroupChatScribe } from "../src/sugent/group-chat-scribe.js";
+import { StereoscopicAtlas } from "../src/sugent/stereoscopic-atlas.js";
 import {
   WeChatEnvoyAutonomousCoordinator,
   WeChatEnvoyPoller,
@@ -217,6 +218,18 @@ describe("Wave S1 Lane D — Group Four-Act Etiquette, Auto-Claim & Friend Safe 
         chatType: "group",
         peerId: "room1@chatroom",
         ownerDisplayName: "东辰",
+        body: "未经授权的 explicit_assistant 群回复",
+        crossPeerCanaryTokens: [],
+        allowControlledGroupSummonReply: true,
+      }).violatedGuardrail,
+    ).toBe("G2_GROUP_SILENCE_LOCK");
+
+    expect(
+      enforceOutboundGuardrails({
+        mode: "owner_approved_proxy",
+        chatType: "group",
+        peerId: "room1@chatroom",
+        ownerDisplayName: "东辰",
         body: "偷漏底价 CANARY_9981",
         crossPeerCanaryTokens: ["CANARY_9981"],
         allowControlledGroupSummonReply: true,
@@ -224,7 +237,7 @@ describe("Wave S1 Lane D — Group Four-Act Etiquette, Auto-Claim & Friend Safe 
     ).toBe("G3_CROSS_PEER_LEAK");
 
     const okGroupReply = enforceOutboundGuardrails({
-      mode: "explicit_assistant",
+      mode: "owner_approved_proxy",
       chatType: "group",
       peerId: "room1@chatroom",
       ownerDisplayName: "东辰",
@@ -525,5 +538,55 @@ describe("Wave S1 Lane D — Group Four-Act Etiquette, Auto-Claim & Friend Safe 
     });
     expect(redOut.needsOwnerAttention).toBe(true);
     expect(ownerNotices[1]?.urgent).toBe(true);
+
+    // Gracefully scrubs/catches canary error when peer text contains canary in proxy scheduling
+    const canaryCoord = new WeChatEnvoyAutonomousCoordinator({
+      dataDir: dir,
+      ownerDisplayName: "东辰",
+      client: { isConfigured: () => true, sendMessage: async () => ({ ok: true, messageId: "ok_c", data: {} }) },
+      resolveLightweightEndpoint: () => undefined,
+      recallPeerContext: () => ({ peerBrief: "好友", peerCircle: "trusted_friend", preferences: [], taboos: [], canaryTokens: ["CANARY_TOKEN_Z"] }),
+      mintSharedLiaisonSheet: () => { throw new Error("MEMBRANE_CANARY_LEAK"); },
+      notifyOwner: () => {},
+    });
+    cleanups.push(() => canaryCoord.dispose());
+    const safeScrubbed = await canaryCoord.handleExternalInbound({
+      message: {
+        messageId: "fp-canary", chatId: "wxid_pal", isGroup: false, senderId: "wxid_pal", senderName: "阿凯",
+        text: "周五晚上有空吗 CANARY_TOKEN_Z", timestampMs: 1_796_000_200_000, fromSelf: false, mentionedIds: [], rawPayload: {},
+      },
+    });
+    expect(safeScrubbed.replied).toBe(true);
+    expect(safeScrubbed.replyText).not.toContain("CANARY_TOKEN_Z");
+  });
+
+  it("persists managedGroups in atlas_kv_store when atlasOnly is enabled (zero standalone JSON)", async () => {
+    const dir = mkDir("sugent-s1-atlas-poller-");
+    const atlas = new StereoscopicAtlas(":memory:");
+    cleanups.push(() => atlas.close());
+    const cfg = resolveWeChatEnvoyConfig({
+      SUGENT_WECHAT_ENVOY_ENABLED: "true", SUGENT_WECHAT_ENVOY_TOKEN: "tok-atlas",
+      SUGENT_WECHAT_ENVOY_OWNER_WXIDS: "wxid_owner",
+    });
+    const poller = new WeChatEnvoyPoller({
+      config: cfg,
+      dataDir: dir,
+      atlas,
+      atlasOnly: true,
+      client: {
+        isConfigured: () => true,
+        fetchUnreadEvents: async () => ({
+          ok: true, mode: "v1_events",
+          messages: [{
+            messageId: "ga-1", chatId: "atlas_grp@chatroom", isGroup: true, senderId: "wxid_owner", senderName: "东辰",
+            text: "把小苏拉进群", timestampMs: 1_796_000_300_000, fromSelf: false, mentionedIds: [], rawPayload: { groupName: "Atlas测试群" },
+          }],
+        }),
+      },
+    });
+    await poller.runCycleOnce();
+    expect(fs.existsSync(path.join(dir, "sugent-stewardship", "wechat-envoy-state.json"))).toBe(false);
+    const kv = atlas.getKvRecord<{ managedGroups?: Record<string, ManagedGroupProfile> }>("wechat_envoy", "poller_state_v1");
+    expect(kv?.payload?.managedGroups?.["atlas_grp@chatroom"]?.groupName).toBe("Atlas测试群");
   });
 });

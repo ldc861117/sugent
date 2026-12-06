@@ -4,46 +4,14 @@
  * and deterministic voice sanitization separating spoken bubbles from structured cards.
  */
 
-export type SpeakerScope = "owner_dm" | "external_peer_dm" | "managed_group";
+import type {
+  HotReflexCapsule,
+  ReflexDecision,
+  SpeakerScope,
+  TurnBurstBatch,
+} from "./silicon-partner-contracts.js";
 
-export interface HotReflexCapsule {
-  scope: SpeakerScope;
-  selfGut: {
-    personaStamp: string;
-    localTimeLabel: string;
-    activeInflightHint?: string;
-    topOpenLoopHint?: string;
-  };
-  speakerGut: {
-    displayName: string;
-    roleOrCircle: string;
-    tasteOrTaboos: string[];
-    activeTopicHints: string[];
-    contactQuickIndex?: string[];
-    standingDirective?: string;
-    groupAirSummary?: string;
-  };
-  immediateEcho: Array<{ role: "user" | "assistant" | "peer"; speaker?: string; text: string }>;
-  tokenEstimate: number;
-}
-
-export interface ReflexDecision {
-  mode: "reflex_done" | "handoff_slow" | "silent_ack";
-  utterance?: string;
-  slowBrainFocus?: string;
-  latencyMs: number;
-  usedFallback?: boolean;
-}
-
-export interface TurnBurstBatch {
-  sessionKey: string;
-  channel: string;
-  peerId: string;
-  isGroup: boolean;
-  messages: Array<{ id: string; senderId: string; senderName: string; text: string; atMs: number }>;
-  mergedText: string;
-  flushReason: "debounce_timeout" | "immediate_media_or_forward" | "max_batch";
-}
+export type { HotReflexCapsule, ReflexDecision, SpeakerScope, TurnBurstBatch };
 
 export interface TurnBurstMessageInput {
   sessionKey: string;
@@ -184,7 +152,7 @@ export function sanitizeStewardVoice(text: string): string {
   let out = String(text ?? "").trim();
   if (!out) return "";
 
-  out = out.replace(/^[ \t]*【[^】]{1,32}】[ \t]*(?:\r?\n)?/gm, "");
+  out = out.replace(/【[^】]{1,32}】[ \t]*(?:\r?\n)?/g, "");
   out = out.replace(
     /(?:\r?\n|\s)+1[.)、]\s+[\s\S]*?(?:[｜|]\s*)?(?:请?直接)?回(?:复)?\s*1\s*[/／、]\s*2(?:\s*[/／、]\s*\d+)?[^\n]*$/m,
     "",
@@ -193,13 +161,17 @@ export function sanitizeStewardVoice(text: string): string {
     /(?:\r?\n[ \t]*\d+[.)、]\s+[^\n]+){2,}(?:\r?\n[ \t]*(?:[｜|]\s*)?(?:请?直接)?回(?:复)?[^\n]*)?\s*$/,
     "",
   );
-  out = out.replace(/[｜|]\s*(?:请?直接)?回(?:复)?\s*\d+(?:\s*[/／、]\s*\d+)*\s*$/gm, "");
+  out = out.replace(/(?:^|\n)[ \t]*[1-3]\.\s*/g, " ");
+  out = out.replace(/[｜|]?\s*(?:请?直接)?回(?:复)?\s*\d+(?:\s*[/／、]\s*\d+)*\s*$/gm, "");
+  out = out.replace(/\b[1-3]\s*[/／]\s*[1-3](?:\s*[/／]\s*[1-3])?\b/g, "");
   out = out.replace(
-    /\b(?:pauseId|releaseId|approvalId|decisionId|loopId|sheetId)\s*=\s*['"]?[A-Za-z0-9_.-]+['"]?/gi,
+    /\b(?:pauseId|releaseId|approvalId|decisionId|loopId|sheetId)(?:\s*[=:]\s*['"]?[A-Za-z0-9_.-]+['"]?)?/gi,
     "",
   );
   out = out.replace(/\b(?:ecmd|dpause|drev)-[A-Za-z0-9_-]+\b/g, "");
+  out = out.replace(/\b(?:aesc_[A-Za-z0-9_-]+|loop:[A-Za-z0-9_:-]+)\b/g, "");
   out = out
+    .replace(/[【】]/g, "")
     .replace(/[（(]\s*[·|]?\s*[）)]/g, "")
     .replace(/[ \t]{2,}/g, " ")
     .replace(/[ \t]+([，。！？；：、])/g, "$1")
@@ -207,6 +179,45 @@ export function sanitizeStewardVoice(text: string): string {
     .replace(/\n{3,}/g, "\n\n")
     .trim();
   return out;
+}
+
+export function normalizeChatCompletionsUrl(baseUrl: string): string {
+  const base = baseUrl.replace(/\/+$/, "");
+  if (base.endsWith("/chat/completions")) return base;
+  return base.endsWith("/v1") ? `${base}/chat/completions` : `${base}/v1/chat/completions`;
+}
+
+export async function completeChatCompletionText(params: {
+  baseUrl: string;
+  apiKey?: string;
+  model: string;
+  system: string;
+  user: string;
+  temperature?: number;
+  fetchFn?: typeof fetch;
+  signal?: AbortSignal;
+}): Promise<string | null> {
+  const fetchFn = params.fetchFn ?? globalThis.fetch;
+  if (!params.baseUrl || typeof fetchFn !== "function") return null;
+  const res = await fetchFn(normalizeChatCompletionsUrl(params.baseUrl), {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(params.apiKey ? { authorization: `Bearer ${params.apiKey}` } : {}),
+    },
+    body: JSON.stringify({
+      model: params.model,
+      temperature: params.temperature ?? 0.1,
+      messages: [
+        { role: "system", content: params.system },
+        { role: "user", content: params.user },
+      ],
+    }),
+    signal: params.signal,
+  });
+  if (!res.ok) return null;
+  const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  return typeof json.choices?.[0]?.message?.content === "string" ? json.choices[0].message.content : null;
 }
 
 function countEstimatedTokens(text: string): number {

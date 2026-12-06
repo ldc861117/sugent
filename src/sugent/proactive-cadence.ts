@@ -7,6 +7,14 @@
  * - 时间判断统一消费调用方传入的 ISO 时间戳与 dateKey，持久化经由外部注入 Port。
  */
 import type { LedgerSnapshot } from "./stewardship-ledger.js";
+import { sanitizeStewardVoice } from "./reflex-cortex.js";
+import type {
+  DualTrackSheetOption,
+  DualTrackSheetPayload,
+  DualTrackVoiceAndSheetPayload,
+} from "./silicon-partner-contracts.js";
+
+export type { DualTrackSheetOption, DualTrackSheetPayload, DualTrackVoiceAndSheetPayload };
 
 /** 每日常规主动发起的默认软上限（0 表示不按固定总次数限流，改由心流边界与同题去重/冷却门控） */
 export const DEFAULT_DAILY_NON_URGENT_QUOTA = 0;
@@ -1024,30 +1032,6 @@ export function collectGoalStagnationUnblock(
   return results;
 }
 
-export interface DualTrackSheetOption {
-  id: string;
-  label: string;
-  tone?: "primary" | "default" | "danger";
-  consequenceHint?: string;
-}
-
-export interface DualTrackSheetPayload {
-  kind: "verdict" | "draft_review" | "digest";
-  audience: "owner_only";
-  title: string;
-  subtitle?: string;
-  contextBullets: string[];
-  options: DualTrackSheetOption[];
-  allowFreeText?: boolean;
-  linkedLoopId?: string;
-  linkedDecisionId?: string;
-}
-
-export interface DualTrackVoiceAndSheetPayload {
-  voiceText: string;
-  sheet: DualTrackSheetPayload;
-}
-
 export interface EscalationDualTrackInput {
   gateId?: string;
   headerTag?: string;
@@ -1058,13 +1042,7 @@ export interface EscalationDualTrackInput {
 }
 
 function stripVoiceArtifacts(raw: string | undefined): string {
-  return String(raw ?? "")
-    .replace(/【[^】]{1,32}】\s*/g, "")
-    .replace(/(?:^|\n)\s*[1-3]\.\s*/g, " ")
-    .replace(/(?:[|｜]\s*)?(?:直接)?回复?\s*1\s*\/\s*2\s*\/\s*3/g, "")
-    .replace(/\b(?:pauseId|ecmd-[a-zA-Z0-9_-]+|loop:[a-zA-Z0-9_:-]+|aesc_[a-zA-Z0-9_-]+)\b/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  return sanitizeStewardVoice(raw ?? "").replace(/\s+/g, " ").trim();
 }
 
 function extractOptionsFromCadenceLine(candidate: ProactiveCandidate): DualTrackSheetOption[] {

@@ -1,64 +1,28 @@
 import crypto from "node:crypto";
+import { redactTranscriptSecrets } from "./chat-transcript-recall.js";
 import { assertZeroCanaryLeak } from "./cognitive-membrane.js";
+import { containsHighCoverageSecret } from "./policy-and-preflight-kernel.js";
+import { sanitizeStewardVoice } from "./reflex-cortex.js";
+import type {
+  MicroSheetAudience,
+  MicroSheetKind,
+  MicroSheetMintInput,
+  MicroSheetOption,
+  MicroSheetParticipantResponse,
+  MicroSheetSpec,
+  MintedMicroSheet,
+} from "./silicon-partner-contracts.js";
 import type { AtlasKvStorePort } from "./stereoscopic-atlas.js";
 
-export type MicroSheetKind = "verdict" | "draft_review" | "shared_liaison" | "digest";
-export type MicroSheetAudience = "owner_only" | "external_shared";
-
-export interface MicroSheetOption {
-  id: string;
-  label: string;
-  tone?: "primary" | "default" | "danger";
-  consequenceHint?: string;
-}
-
-export interface MicroSheetParticipantResponse {
-  actorLabel: string;
-  optionId: string;
-  freeText?: string;
-  atMs: number;
-}
-
-export interface MicroSheetSpec {
-  sheetId: string;
-  kind: MicroSheetKind;
-  audience: MicroSheetAudience;
-  title: string;
-  subtitle?: string;
-  contextBullets: string[];
-  draftOrDiffBody?: string;
-  options: MicroSheetOption[];
-  allowFreeText?: boolean;
-  linkedLoopId?: string;
-  linkedDecisionId?: string;
-  createdAtMs: number;
-  expiresAtMs: number;
-  status: "open" | "acted" | "expired";
-  actedOptionId?: string;
-  actedText?: string;
-  participantResponses?: MicroSheetParticipantResponse[];
-}
-
-export interface MicroSheetMintInput {
-  sheetId?: string;
-  kind: MicroSheetKind;
-  audience: MicroSheetAudience;
-  title: string;
-  subtitle?: string;
-  contextBullets: string[];
-  draftOrDiffBody?: string;
-  options: MicroSheetOption[];
-  allowFreeText?: boolean;
-  linkedLoopId?: string;
-  linkedDecisionId?: string;
-}
-
-export interface MintedMicroSheet {
-  sheet: MicroSheetSpec;
-  token: string;
-  url?: string;
-  offlineTicketText: string;
-}
+export type {
+  MicroSheetAudience,
+  MicroSheetKind,
+  MicroSheetMintInput,
+  MicroSheetOption,
+  MicroSheetParticipantResponse,
+  MicroSheetSpec,
+  MintedMicroSheet,
+};
 
 export type MicroSheetResolveError = "INVALID_TOKEN" | "EXPIRED" | "NOT_FOUND";
 
@@ -72,6 +36,8 @@ export const MICRO_SHEET_KV_NAMESPACE = "micro_sheets";
 const MICRO_SHEET_META_NS = "micro_sheets_meta";
 const DEFAULT_OWNER_TTL_MS = 24 * 3_600_000;
 const DEFAULT_SHARED_TTL_MS = 72 * 3_600_000;
+const DEFAULT_EXPIRED_GRACE_MS = 7 * 86_400_000;
+const MAX_PARTICIPANT_RESPONSES = 50;
 
 function escapeHtml(raw: unknown): string {
   return String(raw ?? "")
@@ -91,10 +57,7 @@ function clipLine(raw: unknown, maxLen: number): string {
 }
 
 function stripRoboticDecorators(raw: string): string {
-  return raw
-    .replace(/[【】]/g, "")
-    .replace(/\b[1-3]\s*\/\s*[1-3](?:\s*\/\s*[1-3])?\b/g, "")
-    .trim();
+  return sanitizeStewardVoice(raw).replace(/\s+/g, " ").trim();
 }
 
 /**
@@ -139,11 +102,14 @@ export interface MicroSheetActedEvent {
   atMs: number;
 }
 
+export type MicroSheetActedHookResult = void | boolean | { ok: boolean; error?: string };
+
 export interface MicroSheetServiceDeps {
   kvStore: AtlasKvStorePort;
   hmacSecret?: string;
   nowFn?: () => number;
-  onSheetActed?: (evt: MicroSheetActedEvent) => void | Promise<void>;
+  onSheetActed?: (evt: MicroSheetActedEvent) => MicroSheetActedHookResult | Promise<MicroSheetActedHookResult>;
+  getCanaryTokens?: (sheet: MicroSheetSpec) => readonly string[];
 }
 
 /**
@@ -154,13 +120,50 @@ export class MicroSheetService {
   private readonly kvStore: AtlasKvStorePort;
   private readonly hmacSecret: string;
   private readonly nowFn: () => number;
-  private readonly onSheetActed?: (evt: MicroSheetActedEvent) => void | Promise<void>;
+  private readonly onSheetActed?: MicroSheetServiceDeps["onSheetActed"];
+  private readonly getCanaryTokens?: MicroSheetServiceDeps["getCanaryTokens"];
+  private readonly inflightSheetIds = new Set<string>();
 
   constructor(deps: MicroSheetServiceDeps) {
     this.kvStore = deps.kvStore;
     this.hmacSecret = resolveOrInitHmacSecret(deps.kvStore, deps.hmacSecret);
     this.nowFn = deps.nowFn ?? (() => Date.now());
     this.onSheetActed = deps.onSheetActed;
+    this.getCanaryTokens = deps.getCanaryTokens;
+  }
+
+  pruneExpiredSheets(nowMs = this.nowFn(), graceMs = DEFAULT_EXPIRED_GRACE_MS): number {
+    let deleted = 0;
+    const records = this.kvStore.listKvRecords<MicroSheetSpec>(MICRO_SHEET_KV_NAMESPACE);
+    for (const rec of records) {
+      const exp = rec.payload?.expiresAtMs;
+      if (typeof exp !== "number" || !Number.isFinite(exp) || nowMs >= exp + Math.max(0, graceMs)) {
+        if (this.kvStore.deleteKvRecord(MICRO_SHEET_KV_NAMESPACE, rec.key)) deleted += 1;
+      }
+    }
+    return deleted;
+  }
+
+  getCardPayload(sheetId: string, publicBaseUrl?: string): MintedMicroSheet | undefined {
+    const rec = this.kvStore.getKvRecord<MicroSheetSpec>(MICRO_SHEET_KV_NAMESPACE, sheetId);
+    if (!rec?.payload) return undefined;
+    const sheet = rec.payload;
+    const token = this.signToken(sheet.sheetId, sheet.expiresAtMs);
+    const base = String(publicBaseUrl ?? "").trim().replace(/\/+$/, "");
+    const url = base ? `${base}/s/${token}` : undefined;
+    return {
+      sheet,
+      token,
+      ...(url ? { url } : {}),
+      offlineTicketText: renderOfflineTicketFallback(sheet),
+    };
+  }
+
+  listOpenSheets(nowMs = this.nowFn()): MicroSheetSpec[] {
+    return this.kvStore
+      .listKvRecords<MicroSheetSpec>(MICRO_SHEET_KV_NAMESPACE)
+      .map((r) => r.payload)
+      .filter((s): s is MicroSheetSpec => Boolean(s && s.sheetId && s.status === "open" && nowMs < s.expiresAtMs));
   }
 
   private signToken(sheetId: string, expiresAtMs: number): string {
@@ -179,6 +182,7 @@ export class MicroSheetService {
     },
   ): MintedMicroSheet {
     const nowMs = Number.isFinite(opts?.nowMs) ? Number(opts!.nowMs) : this.nowFn();
+    this.pruneExpiredSheets(nowMs);
     const defaultTtl = input.audience === "external_shared" ? DEFAULT_SHARED_TTL_MS : DEFAULT_OWNER_TTL_MS;
     const ttlMs = Math.max(1000, Number(opts?.ttlMs ?? defaultTtl));
     const expiresAtMs = Math.floor(nowMs + ttlMs);
@@ -275,6 +279,8 @@ export class MicroSheetService {
     optionId: string;
     freeText?: string;
     actorLabel?: string;
+    actorId?: string;
+    canaryTokens?: readonly string[];
     nowMs?: number;
   }): Promise<{ ok: boolean; error?: string; alreadyActed?: boolean; sheet?: MicroSheetSpec }> {
     const now = Number.isFinite(params.nowMs) ? Number(params.nowMs) : this.nowFn();
@@ -285,7 +291,22 @@ export class MicroSheetService {
 
     const sheet = resolved.sheet;
     const optionId = String(params.optionId ?? "").trim();
-    const freeText = String(params.freeText ?? "").trim() || undefined;
+    const rawFreeText = String(params.freeText ?? "").trim();
+    if (rawFreeText && containsHighCoverageSecret(rawFreeText)) {
+      return { ok: false, error: "SECRET_DETECTED", sheet };
+    }
+    const canaries = params.canaryTokens ?? (sheet.audience === "external_shared" ? this.getCanaryTokens?.(sheet) : undefined) ?? [];
+    if (rawFreeText && canaries.length > 0) {
+      try {
+        assertZeroCanaryLeak(rawFreeText, canaries);
+      } catch {
+        return { ok: false, error: "MEMBRANE_CANARY_LEAK", sheet };
+      }
+    }
+    const freeText = rawFreeText
+      ? redactTranscriptSecrets(rawFreeText.replace(/(?:\/Users\/|\/home\/|[A-Za-z]:\\)[^\s"'，。；;)]+/g, "[已脱敏]")).slice(0, 500).trim() || undefined
+      : undefined;
+
     const hasOption = sheet.options.some((o) => o.id === optionId);
     const allowCustom = Boolean(sheet.allowFreeText && freeText && (optionId === "custom" || !optionId));
     if (!hasOption && !allowCustom) {
@@ -300,27 +321,47 @@ export class MicroSheetService {
         }
         return { ok: false, alreadyActed: true, error: "ALREADY_ACTED", sheet };
       }
+      if (this.inflightSheetIds.has(sheet.sheetId)) {
+        return { ok: false, error: "ACTION_IN_FLIGHT", sheet };
+      }
       const updated: MicroSheetSpec = {
         ...sheet,
         status: "acted",
         actedOptionId: finalOptionId,
         ...(freeText ? { actedText: freeText } : {}),
       };
+      this.inflightSheetIds.add(sheet.sheetId);
+      try {
+        const hookRes = await this.onSheetActed?.({
+          sheet: updated,
+          optionId: finalOptionId,
+          ...(freeText ? { freeText } : {}),
+          actorLabel: String(params.actorLabel ?? "").trim() || "owner",
+          atMs: now,
+        });
+        if (hookRes === false || (hookRes && typeof hookRes === "object" && hookRes.ok === false)) {
+          const errMsg = hookRes && typeof hookRes === "object" && hookRes.error ? hookRes.error : "ACTION_FAILED";
+          return { ok: false, error: errMsg, sheet };
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : "ACTION_FAILED", sheet };
+      } finally {
+        this.inflightSheetIds.delete(sheet.sheetId);
+      }
       this.kvStore.upsertKvRecord(MICRO_SHEET_KV_NAMESPACE, sheet.sheetId, updated, new Date(now).toISOString(), false);
-      await this.onSheetActed?.({
-        sheet: updated,
-        optionId: finalOptionId,
-        ...(freeText ? { freeText } : {}),
-        actorLabel: String(params.actorLabel ?? "").trim() || "owner",
-        atMs: now,
-      });
       return { ok: true, alreadyActed: false, sheet: updated };
     }
 
     const actorLabel = String(params.actorLabel ?? "").trim().slice(0, 48) || "参与者";
+    const actorId = String(params.actorId ?? "").trim().slice(0, 64) || undefined;
     const responses = [...(sheet.participantResponses ?? [])];
-    const idx = responses.findIndex((r) => r.actorLabel === actorLabel);
+    const idx = actorId ? responses.findIndex((r) => r.actorId && r.actorId === actorId) : -1;
+    if (idx < 0 && responses.length >= MAX_PARTICIPANT_RESPONSES) {
+      return { ok: false, error: "RESPONSE_LIMIT_REACHED", sheet };
+    }
     const entry: MicroSheetParticipantResponse = {
+      ...(actorId ? { actorId } : {}),
+      submissionId: `sub_${now.toString(36)}_${crypto.randomBytes(4).toString("hex")}`,
       actorLabel,
       optionId: finalOptionId,
       ...(freeText ? { freeText } : {}),
@@ -385,11 +426,11 @@ export class MicroSheetService {
       ? `<textarea id="free" class="field" rows="2" maxlength="500" placeholder="补充说明（选填）"></textarea>`
       : "";
     const respHtml = (sheet.participantResponses ?? []).length > 0
-      ? `<div class="resp">${sheet.participantResponses!.slice(-12).map((r) => `<div>${escapeHtml(r.actorLabel)}：${escapeHtml(sheet.options.find((o) => o.id === r.optionId)?.label || r.optionId)}${r.freeText ? `（${escapeHtml(r.freeText)}）` : ""}</div>`).join("")}</div>`
+      ? `<div class="resp">${sheet.participantResponses!.slice(-12).map((r) => `<div>${escapeHtml(r.actorLabel)}：${escapeHtml(sheet.options.find((o) => o.id === r.optionId)?.label || r.optionId)}${r.freeText ? `（${escapeHtml(redactTranscriptSecrets(r.freeText))}）` : ""}</div>`).join("")}</div>`
       : "";
     const statusLine = acted ? `<p id="st" class="msg">已确认：${escapeHtml(sheet.options.find((o) => o.id === sheet.actedOptionId)?.label || sheet.actedOptionId || "")}</p>` : `<p id="st" class="msg"></p>`;
     const safeTokenJson = JSON.stringify(token).replace(/</g, "\\u003c");
-    const script = `<script>(function(){var TOKEN=${safeTokenJson};var st=document.getElementById('st');document.querySelectorAll('[data-opt]').forEach(function(b){b.addEventListener('click',function(){var oid=b.getAttribute('data-opt');var ft=(document.getElementById('free')||{}).value||'';var ac=(document.getElementById('actor')||{}).value||'';document.querySelectorAll('[data-opt]').forEach(function(x){x.disabled=true;});st.className='msg';st.textContent='提交中…';fetch('/s/' + encodeURIComponent(TOKEN) + '/act',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({optionId:oid,freeText:ft,actorLabel:ac})}).then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d};});}).then(function(res){if(!res.ok||!res.d.ok)throw new Error((res.d&&res.d.error)||'提交失败');st.textContent='已记录：'+b.textContent.trim();}).catch(function(e){st.className='msg err';st.textContent=e.message||'提交失败';document.querySelectorAll('[data-opt]').forEach(function(x){x.disabled=false;});});});});})();</script>`;
+    const script = `<script>(function(){var TOKEN=${safeTokenJson};var aid='';try{var k='sg_aid_'+TOKEN.slice(0,16);aid=localStorage.getItem(k)||'';if(!aid){aid=Math.random().toString(36).slice(2)+Date.now().toString(36);localStorage.setItem(k,aid);}}catch(e){}var st=document.getElementById('st');document.querySelectorAll('[data-opt]').forEach(function(b){b.addEventListener('click',function(){var oid=b.getAttribute('data-opt');var ft=(document.getElementById('free')||{}).value||'';var ac=(document.getElementById('actor')||{}).value||'';document.querySelectorAll('[data-opt]').forEach(function(x){x.disabled=true;});st.className='msg';st.textContent='提交中…';fetch('/s/' + encodeURIComponent(TOKEN) + '/act',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({optionId:oid,freeText:ft,actorLabel:ac,actorId:aid})}).then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d};});}).then(function(res){if(!res.ok||!res.d.ok)throw new Error((res.d&&res.d.error)||'提交失败');st.textContent='已记录：'+b.textContent.trim();}).catch(function(e){st.className='msg err';st.textContent=e.message||'提交失败';document.querySelectorAll('[data-opt]').forEach(function(x){x.disabled=false;});});});});})();</script>`;
 
     const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta property="og:title" content="${ogTitle}"><meta name="description" content="${ogDesc}"><title>${ogTitle}</title><style>${css}</style></head><body><main class="card"><span class="pill">${escapeHtml(sheet.kind)}</span><h1>${escapeHtml(sheet.title)}</h1>${sheet.subtitle ? `<p class="sub">${escapeHtml(sheet.subtitle)}</p>` : ""}${bulletsHtml ? `<ul>${bulletsHtml}</ul>` : ""}${draftHtml}${actorInput}${freeInput}<div class="opts">${optsHtml}</div>${statusLine}${respHtml}</main>${script}</body></html>`;
     return { status: 200, html };

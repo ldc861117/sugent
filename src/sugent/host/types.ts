@@ -67,7 +67,13 @@ import type { CallerAccessDomain, CommitmentItem, ContextPartition, GoalNorthSta
 import type { ThinkTankSparksService } from "../think-tank-canon-bridge.js";
 import type { SugentGatewayConfig } from "../types.js";
 import type { DropzoneChannel, DropzoneOutcome } from "../universal-dropzone.js";
-import type { WeChatEnvoyAutonomousCoordinator, WeChatEnvoyPoller, WeChatEnvoySidecarClient, EnvoyPeerSession } from "../wechat-envoy-sidecar.js";
+import type {
+  EnvoyPeerCircle,
+  EnvoyPeerSession,
+  WeChatEnvoyAutonomousCoordinator,
+  WeChatEnvoyPoller,
+  WeChatEnvoySidecarClient,
+} from "../wechat-envoy-sidecar.js";
 import type { AtlasHostStateStore, OpsCommitmentMetaEntry } from "./atlas-host-store.js";
 
 export type { OpsCommitmentMetaEntry };
@@ -539,7 +545,7 @@ export interface StewardEnvoyPort {
   notifyOwnerViaWeChatEnvoy(text: string): Promise<boolean>;
   notifyOwnerFromWeChatEnvoy(text: string, urgent: boolean): Promise<void>;
   autoDistillGroupScribeTick(opts?: { minUnarchivedCount?: number; maxAgeMs?: number; nowMs?: number }): Promise<GroupScribeDigestCard[]>;
-  recallWeChatEnvoyPeerContext(peerId: string): { peerBrief: string; preferences: string[]; taboos: string[]; canaryTokens: string[] };
+  recallWeChatEnvoyPeerContext(peerId: string): { peerBrief: string; peerCircle?: EnvoyPeerCircle; preferences: string[]; taboos: string[]; canaryTokens: string[] };
   executeWeChatEnvoyToolAction(input: Record<string, unknown>): Promise<Record<string, unknown>>;
   executeAvatarStudioOp(params: { botId?: string; subAction?: string; args?: Record<string, unknown> }): Promise<Record<string, unknown>>;
   executeThinkTankOp(subAction: string, args?: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -559,6 +565,7 @@ export interface StewardMemoryPort {
   runGardener(partial?: Record<string, unknown>): GardenerCycleOutput;
   runGardenerAsync(partial?: Record<string, unknown>): Promise<GardenerCycleOutput>;
   getOwnerDuoAnchors(spaceId?: string): OwnerDuoAnchor[];
+  collectConfidentialCanaryTokens(partnerLabels?: { M?: string; W?: string }): string[];
   getDuoWeatherCapsule(spaceId?: string): PartnerWeatherCapsule;
   getOwnerDuoPanoramicView(spaceId?: string): DuoOwnerPanoramicView;
   syncDuoMembraneToAtlas(spaceId?: string): { anchors: OwnerDuoAnchor[]; heuristicsCount: number; ownerPanoramicNodes: number };

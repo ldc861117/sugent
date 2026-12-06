@@ -54,8 +54,9 @@ import { AutonomousInitiativeLoop, executeEnvelopedWebSearchBrief, resolveStewar
 import { DevOpsScratchStore, ScopedCapabilityIssuer } from "./scoped-capability-ifc.js";
 import { EnvironmentSourceStore } from "./environment-source-manifest.js";
 import { ConnectedFoldersManager } from "./connected-folders.js";
-import { MicroSheetService } from "./micro-sheet-service.js";
+import { MicroSheetService, type MicroSheetMintInput, type MintedMicroSheet } from "./micro-sheet-service.js";
 import { OpenLoopSupervisor } from "./open-loop-supervisor.js";
+import { completeChatCompletionText, sanitizeStewardVoice } from "./reflex-cortex.js";
 import { createRedlineAuditTracker, type DeterministicRedlineId, type RedlineAuditEvent, type RedlineScoreboard } from "./deterministic-redlines.js";
 import { DeterministicFanInReconciler, GoalPersistentScheduler } from "./parallel-goal-reconciler.js";
 import { isCommitmentWakeupDue, ownerWallClock, resolveFlexibleDueAtIso, resolveOwnerTimeZone } from "./owner-timezone.js";
@@ -199,6 +200,8 @@ export class SugentStewardHostService {
       kvStore: this.atlas,
       nowFn: () => Date.parse(this.nowIsoFn()) || Date.now(),
       onSheetActed: (evt) => this.opsDomainImpl.handleMicroSheetActed(evt),
+      getCanaryTokens: (sheet) =>
+        sheet.audience === "external_shared" ? this.envoyDomainImpl.collectOwnerPrivateCanaryTokens() : [],
     });
     this.kg = opts.knowledgeGraph ?? new SugentKnowledgeGraph(":memory:");
     try {
@@ -357,6 +360,7 @@ export class SugentStewardHostService {
       recallPeerContext: (peerId) => this.recallWeChatEnvoyPeerContext(peerId),
       notifyOwner: (text, urgent) => this.notifyOwnerFromWeChatEnvoy(text, urgent),
       getSelfAliases: () => this.wechatEnvoyPoller.getConfig().selfAliases,
+      resolveOwnerFreeSlot: (req) => this.envoyDomainImpl.resolveOwnerFreeSlot(req),
       mintSharedLiaisonSheet: (req) => this.envoyDomainImpl.mintSharedLiaisonSheet(req),
       ...(opts.llmFetch ? { fetchFn: opts.llmFetch } : {}),
       ...(opts.wechatEnvoyBriefingCoalesceMs !== undefined ? { briefingCoalesceMs: opts.wechatEnvoyBriefingCoalesceMs } : {}),
@@ -371,10 +375,15 @@ export class SugentStewardHostService {
       config: wechatEnvoyCfg,
       client: this.wechatEnvoyClient,
       dataDir: opts.dataDir,
+      atlas: this.atlas,
+      atlasOnly: true,
       onGroupAutoClaimed: (ev) => this.envoyDomainImpl.handleWeChatEnvoyAutoClaimed(ev),
       onGroupSilentMessage: (m) => this.envoyDomainImpl.handleWeChatEnvoySilentGroupMessage(m),
       onActionableInbound: (ev) => this.envoyDomainImpl.dispatchWeChatEnvoyPollerInbound(ev),
     });
+    for (const mg of this.wechatEnvoyPoller.listManagedGroups()) {
+      this.groupScribe.allowGroup(mg.groupId);
+    }
     this.capabilityAwareness = new CapabilityAwarenessEngine({
       dataDir: opts.dataDir,
       manifestPath: opts.manifestPath,
@@ -524,6 +533,14 @@ export class SugentStewardHostService {
         return fn ? fn(system, user) : Promise.resolve("");
       },
       ...(opts.notifyOwner ? { notifyOwner: opts.notifyOwner } : {}),
+      notifyOwnerSheet: async (payload) => {
+        if (!opts.notifyOwner) return;
+        const publicBaseUrl = this.resolvePublicBaseUrl();
+        const minted = this.microSheets.mintSheet(payload.sheet, { ...(publicBaseUrl ? { publicBaseUrl } : {}) });
+        const voice = sanitizeStewardVoice(payload.voiceText);
+        const outbound = minted.url ? `${voice}\n${minted.url}` : minted.offlineTicketText;
+        await Promise.resolve(opts.notifyOwner(outbound, { urgency: "normal", title: payload.sheet.title })).catch(() => undefined);
+      },
     });
     this.postTurnDigester = new PostTurnDigester({
       knowledgeGraph: this.kg,
@@ -752,20 +769,18 @@ export class SugentStewardHostService {
     if (!ep && !this.opts.stewardCompleteFn) return undefined;
     return async (system: string, user: string): Promise<string> => {
       if (ep?.baseUrl && ep.apiKey && typeof fetchFn === "function") {
-        const base = ep.baseUrl.replace(/\/+$/, "");
-        const url = base.endsWith("/chat/completions") ? base : base.endsWith("/v1") ? `${base}/chat/completions` : `${base}/v1/chat/completions`;
         try {
-          const res = await fetchFn(url, {
-            method: "POST",
-            headers: { "content-type": "application/json", authorization: `Bearer ${ep.apiKey}` },
-            body: JSON.stringify({ model: ep.model, temperature: 0.1, messages: [{ role: "system", content: system }, { role: "user", content: user }] }),
+          const text = await completeChatCompletionText({
+            baseUrl: ep.baseUrl,
+            apiKey: ep.apiKey,
+            model: ep.model,
+            system,
+            user,
+            temperature: 0.1,
+            fetchFn,
             signal: AbortSignal.timeout(30_000),
           });
-          if (res.ok) {
-            const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
-            const text = String(json.choices?.[0]?.message?.content ?? "").trim();
-            if (text) return text;
-          }
+          if (text?.trim()) return text.trim();
         } catch { /* fallback */ }
       }
       return this.opts.stewardCompleteFn ? this.opts.stewardCompleteFn(system, user) : "";
@@ -894,6 +909,10 @@ export class SugentStewardHostService {
     this.goalScheduler.preemptForInteractiveTurn();
     this.lastOwnerActivityMs = Date.parse(this.nowIsoFn()) || Date.now();
     const trimmedTurn = input.text.trim();
+    const groupModeRes = this.envoyDomainImpl.tryHandleOwnerGroupModeReply(trimmedTurn);
+    if (groupModeRes.handled && groupModeRes.reply) {
+      return { handled: true, intent: "wechat_envoy_group_mode", reply: groupModeRes.reply };
+    }
     if (/^(?:深挖|继续深挖|\/deepdive)(?:\s+[\s\S]+)?$/i.test(trimmedTurn)) {
       const deepRes = await this.autonomousLoop.triggerDeepDiveFromWhisper({ replyText: trimmedTurn, nowIso: this.nowIsoFn() });
       if (deepRes.ok) return { handled: true, intent: "curiosity_deep_dive", reply: deepRes.replyMarkdown };
@@ -1394,6 +1413,10 @@ export class SugentStewardHostService {
   ingestExternalOwnerTurn(turn: { channel: string; userText: string; assistantReply: string }): void { this.memoryDomainImpl.ingestExternalOwnerTurn(turn); }
   setPublicBaseUrl(url: string | undefined): void { this.envoyDomainImpl.setPublicBaseUrl(url); }
   resolvePublicBaseUrl(): string | undefined { return this.envoyDomainImpl.resolvePublicBaseUrl(); }
+  mintOwnerSheet(spec: MicroSheetMintInput): MintedMicroSheet {
+    const publicBaseUrl = this.resolvePublicBaseUrl();
+    return this.microSheets.mintSheet(spec, { ...(publicBaseUrl ? { publicBaseUrl } : {}) });
+  }
   setWeixinRemainingQuotaProvider(fn: (() => number | undefined) | undefined): void { this.envoyDomainImpl.setWeixinRemainingQuotaProvider(fn); }
   buildOwnerAgentBrief(conversationId?: string, userText?: string, handoff?: { alreadySaidUtterance?: string; slowBrainFocus?: string }): string {
     return this.memoryDomainImpl.buildOwnerAgentBrief(conversationId, userText, handoff ?? this.envoyDomainImpl.getSlowBrainHandoff(conversationId));

@@ -773,13 +773,14 @@ export class AutonomousInitiativeLoop {
     this.saveState(params.nowIso);
     if (this.opts.notifyOwnerSheet) {
       void Promise.resolve(this.opts.notifyOwnerSheet(voiceAndSheet)).catch(() => undefined);
+    } else {
+      void Promise.resolve(
+        this.opts.notifyOwner?.(renderedWeChatCard, {
+          urgency: "normal",
+          title: `自驱请示 · ${params.headerTag}`,
+        }),
+      ).catch(() => undefined);
     }
-    void Promise.resolve(
-      this.opts.notifyOwner?.(renderedWeChatCard, {
-        urgency: "normal",
-        title: `自驱请示 · ${params.headerTag}`,
-      }),
-    ).catch(() => undefined);
     return payload;
   }
 

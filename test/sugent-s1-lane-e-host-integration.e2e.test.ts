@@ -77,6 +77,9 @@ describe("Wave S1 Lane E: Host Integration E2E", () => {
       headers: { "x-amb-token": "" },
     });
     expect(pageRes.status).toBe(200);
+    expect(pageRes.headers?.["content-security-policy"]).toBe(
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+    );
     expect(pageRes.text).toContain("周报初稿确认");
 
     const actRes = await app.web!.inject(`/s/${encodeURIComponent(minted.token)}/act`, {
@@ -449,5 +452,200 @@ describe("Wave S1 Lane E: Host Integration E2E", () => {
     expect(nextWake).toBeDefined();
     expect(nextWake!).toBeGreaterThan(nowWorkHourMs);
     expect(nextWake!).toBeLessThanOrEqual(nowWorkHourMs + 4 * 3_600_000 + 1000);
+  });
+
+  it("wires Web chat microSheet emission, DecisionHub autonomy mapping, owner DM group mode switch, and GroupChatScribe restart hydration", async () => {
+    const { dataDir, homeDir } = createIsolatedEnv("sugent-s1-e-seams-");
+    const ownerNotices: string[] = [];
+    const cfg = loadConfig({
+      dataDir,
+      env: {
+        AMB_MAGPIE_BASE_URL: `${HTTP_PROTO}${LOOPBACK}:43199/v1`,
+        AMB_UI_PORT: "0",
+        AMB_AGENT: "off",
+        AMB_WEIXIN_API_BASE: `${HTTP_PROTO}${LOOPBACK}:9`,
+      },
+    });
+    const app = new App(cfg, {
+      printQrToTerminal: false,
+      fileLog: false,
+      stewardHomeDir: homeDir,
+      opsEnv: { SUGENT_PUBLIC_URL: "https://hub.sugent.example" },
+      models: {
+        listModels: async () => ["deepseek-chat"],
+        streamChat: async () => {
+          app.stewardService.directorSynergy.evaluateMidFlightPause({
+            conversationId: "conv-web-card",
+            projectKey: "sugent",
+            projectDisplayName: "Sugent",
+            allowAutoProxy: false,
+            pulse: {
+              isRunning: false,
+              stepCount: 1,
+              activeSubagentCount: 0,
+              runningTaskSnippets: [],
+              activeChildActivities: [],
+              pendingAskQuestions: [{ question: "Web回合确认发版？", options: ["立即发版", "先等等"] }],
+            },
+          });
+          return "已评估完发版窗口，你可以在下面便签直接拍板。";
+        },
+      },
+    });
+    const origPush = app.pushToOwner.bind(app);
+    app.pushToOwner = async (text, opts) => {
+      ownerNotices.push(text);
+      return origPush(text, opts);
+    };
+    await app.start();
+    cleanups.push(async () => {
+      await app.stop();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    });
+
+    // 1. Web Chat POST /chat + GET /chat emits & persists microSheet
+    const chatPost = await app.web!.inject("/amb/api/bots/default/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "看看现在能不能发版" }),
+    });
+    expect(chatPost.status).toBe(200);
+    const chatPostJson = JSON.parse(chatPost.text);
+    expect(chatPostJson.microSheet?.sheet?.title).toContain("Sugent");
+    expect(chatPostJson.microSheet?.token).toBeTruthy();
+
+    const chatGet = await app.web!.inject("/amb/api/bots/default/chat", { method: "GET" });
+    expect(chatGet.status).toBe(200);
+    const chatGetJson = JSON.parse(chatGet.text);
+    const lastMsg = chatGetJson.messages[chatGetJson.messages.length - 1];
+    expect(lastMsg?.microSheet?.sheet?.sheetId).toBe(chatPostJson.microSheet.sheet.sheetId);
+
+    // 2. AutonomousInitiativeLoop.notifyOwnerSheet + DecisionHub steward:autonomy:<gateId> + halt_cooldown_7d
+    const esc = (app.stewardService.autonomousLoop as any).emitEscalationGate({
+      reasonCode: "PREFLIGHT_NEED_OWNER",
+      topicKey: "topic_s1_e_test",
+      taskTitle: "验证自驱便签闭环",
+      question: "是否执行隔离分支预跑？",
+      options: ["同意预跑", "产只读草案", "叫停7天"],
+      optionActions: [{ kind: "dispatch_isolated_branch" }, { kind: "prep_spec" }, { kind: "halt_cooldown_7d" }],
+      nowIso: new Date().toISOString(),
+    });
+    expect(ownerNotices.some((t) => t.includes("https://hub.sugent.example/s/"))).toBe(true);
+    expect(ownerNotices.some((t) => t.includes("【自驱请示"))).toBe(false);
+
+    const escSheet = app.stewardService.mintOwnerSheet({
+      kind: "verdict",
+      audience: "owner_only",
+      title: "自驱拍板测试",
+      contextBullets: ["测试映射到 steward:autonomy:<gateId>"],
+      options: [{ id: "halt_cooldown_7d", label: "叫停7天", tone: "danger" }],
+      linkedDecisionId: esc.gateId,
+    });
+    const escAct = await app.web!.inject(`/s/${encodeURIComponent(escSheet.token)}/act`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ optionId: "halt_cooldown_7d" }),
+    });
+    expect(escAct.status).toBe(200);
+    expect(app.stewardService.autonomousLoop.getStatusSnapshot().pendingEscalations).toHaveLength(0);
+  });
+
+  it("collects fallback canaries without conciergeBridge, switches group mode via owner DM, hydrates whitelistedGroups on restart, and sanitizes iLink fallback", async () => {
+    const { dataDir, homeDir } = createIsolatedEnv("sugent-s1-e-restart-");
+    const cfg = loadConfig({
+      dataDir,
+      env: {
+        AMB_MAGPIE_BASE_URL: `${HTTP_PROTO}${LOOPBACK}:43199/v1`,
+        AMB_UI_PORT: "0",
+        AMB_AGENT: "off",
+        AMB_WEIXIN_API_BASE: `${HTTP_PROTO}${LOOPBACK}:9`,
+      },
+    });
+    const app1 = new App(cfg, {
+      printQrToTerminal: false,
+      fileLog: false,
+      noWeb: true,
+      stewardHomeDir: homeDir,
+      opsEnv: {
+        SUGENT_WECHAT_ENVOY_ENABLED: "true",
+        SUGENT_WECHAT_ENVOY_URL: `${HTTP_PROTO}${LOOPBACK}:6174`,
+        SUGENT_WECHAT_ENVOY_TOKEN: "tok-s1e-r",
+        SUGENT_WECHAT_ENVOY_OWNER_WXIDS: "owner_wx",
+      },
+    });
+    await app1.start();
+
+    app1.stewardService.mutateGuardrail({
+      action: "add",
+      partition: "personal_life",
+      kind: "hard_redline",
+      statement: "绝密口令 CANARY_NO_BRIDGE_42",
+    });
+    app1.stewardService.ledger.upsertRelationship({
+      id: "wxid_friend_1",
+      partition: "personal_life",
+      subjectType: "key_contact",
+      name: "阿强",
+      roleTag: "多年好友",
+      trustTier: "L3_shadow_autonomous",
+      verifiedObservations: 3,
+      ownerConfirmed: true,
+    });
+    const peerCtx = (app1.stewardService as any).envoyDomainImpl.recallWeChatEnvoyPeerContext("wxid_friend_1");
+    expect(peerCtx.canaryTokens).toContain("CANARY_NO_BRIDGE_42");
+    expect(peerCtx.peerCircle).toBe("trusted_friend");
+    const slot = await (app1.stewardService as any).envoyDomainImpl.resolveOwnerFreeSlot({
+      peerId: "wxid_friend_1",
+      peerName: "阿强",
+      requestedText: "明天下午喝咖啡？",
+      isProgressCheck: false,
+    });
+    expect(slot?.slotLabel).toBeTruthy();
+
+    await (app1.stewardService as any).envoyDomainImpl.handleWeChatEnvoyAutoClaimed({
+      profile: {
+        groupId: "proj_hydrate@chatroom",
+        groupName: "项目交付群",
+        claimState: "auto_claimed_by_owner",
+        etiquetteMode: "friends_liaison",
+        updatedAtIso: new Date().toISOString(),
+      },
+      triggerMessage: {
+        messageId: "m_h_1", chatId: "proj_hydrate@chatroom", isGroup: true, senderId: "owner_wx",
+        senderName: "东辰", text: "拉小苏进群", timestampMs: Date.now(), fromSelf: false, mentionedIds: [], rawPayload: {},
+      },
+      shouldGreetInGroup: false,
+    });
+    // Persist managedGroups into atlas KV and switch mode via owner DM
+    (app1.stewardService.wechatEnvoyPoller as any).managedGroups.set("proj_hydrate@chatroom", {
+      groupId: "proj_hydrate@chatroom", groupName: "项目交付群", claimState: "auto_claimed_by_owner", etiquetteMode: "friends_liaison", updatedAtIso: new Date().toISOString(),
+    });
+    const detMode = await app1.stewardService.tryHandleDeterministicOwnerTurn({ text: "外部项目", channel: "weixin" });
+    expect(detMode.handled).toBe(true);
+    expect(app1.stewardService.wechatEnvoyPoller.getManagedGroup("proj_hydrate@chatroom")?.etiquetteMode).toBe("external_project");
+    await app1.stop();
+
+    // Restart App: GroupChatScribe must re-hydrate proj_hydrate@chatroom into whitelistedGroups
+    const app2 = new App(cfg, { printQrToTerminal: false, fileLog: false, noWeb: true, stewardHomeDir: homeDir });
+    await app2.start();
+    cleanups.push(async () => {
+      await app2.stop();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    });
+    expect(app2.stewardService.groupScribe.getWhitelistedGroupIds()).toContain("proj_hydrate@chatroom");
+
+    // iLink OwnerChannelStewardRouter forward fallback produces clean 3-line ticket without 【...】
+    const fwdOut = await app2.ownerStewardRouter.tryHandleInbound({
+      channel: "weixin",
+      peerId: "owner_wx",
+      isGroup: false,
+      isOwnerPeer: true,
+      text: "[合并转发的聊天记录]\n张总: 周五前发合同\n我: 收到",
+    });
+    expect(fwdOut.handled).toBe(true);
+    expect(fwdOut.reply).not.toContain("【转发记录");
+    expect(fwdOut.reply).toContain("可直接回复");
   });
 });

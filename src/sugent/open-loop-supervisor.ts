@@ -3,71 +3,39 @@ import {
   matchActiveDuoProtectedWindow,
   type DuoProtectedWindowAnchor,
 } from "./proactive-cadence.js";
+import { sanitizeStewardVoice } from "./reflex-cortex.js";
+import type {
+  OpenLoopKind,
+  OpenLoopRecord,
+  OpenLoopStatus,
+  SupervisorOutboundAction,
+  SupervisorSheetOption,
+  SupervisorSheetPayload,
+} from "./silicon-partner-contracts.js";
 import type { AtlasKvStorePort } from "./stereoscopic-atlas.js";
 import type { CommitmentItem, GoalNorthStar, LedgerSnapshot } from "./stewardship-ledger.js";
+
+export type {
+  OpenLoopKind,
+  OpenLoopRecord,
+  OpenLoopStatus,
+  SupervisorOutboundAction,
+  SupervisorSheetOption,
+  SupervisorSheetPayload,
+};
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const STAGNATION_STOP_LOSS_MS = 5 * DAY_MS;
 const SECOND_PING_DELAY_MS = 4 * HOUR_MS;
 const DRAFT_LEAD_WINDOW_MS = 24 * HOUR_MS;
+const CLOSED_LOOP_RETENTION_MS = 14 * DAY_MS;
 export const OPEN_LOOPS_KV_NAMESPACE = "open_loops";
-
-export type OpenLoopKind = "owner_commitment" | "owner_verdict_wait" | "external_envoy_followup";
-export type OpenLoopStatus =
-  | "prep_drafting"
-  | "nudged_work_hours"
-  | "escalated_second_ping"
-  | "icebox_suggested"
-  | "closed";
-
-export interface OpenLoopRecord {
-  loopId: string;
-  kind: OpenLoopKind;
-  targetRefId: string;
-  title: string;
-  dueAtMs?: number;
-  status: OpenLoopStatus;
-  prepSheetId?: string;
-  preparedDraftBody?: string;
-  nudgeCount: number;
-  lastNudgedAtMs?: number;
-  nextWakeupAtMs: number;
-  createdAtMs: number;
-  updatedAtMs: number;
-  preparedSummaryBullets?: string[];
-  preparedRecommendedActionLabel?: string;
-}
 
 export interface PreparedDraftArtifact {
   summaryBullets: string[];
   draftBody: string;
   recommendedActionLabel: string;
-}
-
-export interface SupervisorSheetOption {
-  id: string;
-  label: string;
-  tone?: "primary" | "default" | "danger";
-  consequenceHint?: string;
-}
-
-export interface SupervisorSheetPayload {
-  kind: "draft_review" | "verdict";
-  audience: "owner_only";
-  title: string;
-  subtitle?: string;
-  contextBullets: string[];
-  draftOrDiffBody?: string;
-  options: SupervisorSheetOption[];
-  allowFreeText?: boolean;
-  linkedLoopId: string;
-}
-
-export interface SupervisorOutboundAction {
-  loopId: string;
-  voiceText: string;
-  sheet: SupervisorSheetPayload;
 }
 
 export interface PrepareDraftInput {
@@ -134,13 +102,7 @@ export interface SupervisorTickResult {
 }
 
 function sanitizeVoice(raw: string): string {
-  return String(raw ?? "")
-    .replace(/【[^】]{1,32}】\s*/g, "")
-    .replace(/(?:^|\n)\s*[1-3]\.\s*/g, " ")
-    .replace(/(?:[|｜]\s*)?(?:直接)?回复?\s*1\s*\/\s*2\s*\/\s*3/g, "")
-    .replace(/\b(?:pauseId|ecmd-[a-zA-Z0-9_-]+|loop:[a-zA-Z0-9_:-]+|aesc_[a-zA-Z0-9_-]+)\b/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  return sanitizeStewardVoice(raw).replace(/\s+/g, " ").trim();
 }
 
 function clip(text: string | undefined, maxLen: number): string {
@@ -361,9 +323,83 @@ export class OpenLoopSupervisor {
     if (!existing) return undefined;
     if (existing.status === "closed") return existing;
     return this.saveLoop(
-      { ...existing, status: "closed", nextWakeupAtMs: 0 },
+      { ...existing, status: "closed", snoozedUntilMs: undefined, nextWakeupAtMs: 0 },
       nowMs,
     );
+  }
+
+  pruneClosedLoops(nowMs = Date.now(), retentionMs = CLOSED_LOOP_RETENTION_MS): number {
+    let deleted = 0;
+    for (const rec of this.listLoops()) {
+      if (rec.status !== "closed") continue;
+      if (nowMs - rec.updatedAtMs >= Math.max(0, retentionMs)) {
+        if (this.kv.deleteKvRecord(OPEN_LOOPS_KV_NAMESPACE, rec.loopId)) deleted += 1;
+      }
+    }
+    return deleted;
+  }
+
+  applySheetAction(
+    loopIdOrTargetRef: string,
+    optionId: string,
+    nowMs = Date.now(),
+    freeText?: string,
+  ): {
+    handled: boolean;
+    outcome?: "closed" | "snoozed" | "icebox" | "edited" | "kept_active";
+    record?: OpenLoopRecord;
+  } {
+    const existing = this.getLoop(loopIdOrTargetRef);
+    if (!existing) return { handled: false };
+    const opt = String(optionId ?? "").trim();
+    if (opt === "approve_send_or_close" || opt === "confirm_primary" || opt === "deep_dive") {
+      return { handled: true, outcome: "closed", record: this.resolveLoop(existing.loopId, nowMs) };
+    }
+    if (opt === "move_to_icebox" || opt === "dismiss_whisper") {
+      return { handled: true, outcome: "icebox", record: this.resolveLoop(existing.loopId, nowMs) };
+    }
+    if (opt === "defer_polite_notice" || opt === "defer_or_adjust" || opt === "snooze_topic") {
+      const nextMorningMs = computeNextOpenWindowMs(nowMs, true, false, undefined, this.opts.timeZone);
+      const record = this.saveLoop(
+        {
+          ...existing,
+          status: "prep_drafting",
+          lastNudgedAtMs: nowMs,
+          snoozedUntilMs: nextMorningMs,
+          nextWakeupAtMs: nextMorningMs,
+        },
+        nowMs,
+      );
+      return { handled: true, outcome: "snoozed", record };
+    }
+    if (opt === "edit_draft" || (opt === "custom" && Boolean(freeText?.trim()))) {
+      const nextDraft = freeText?.trim() ? freeText.trim() : existing.preparedDraftBody;
+      const record = this.saveLoop(
+        {
+          ...existing,
+          status: "nudged_work_hours",
+          ...(nextDraft ? { preparedDraftBody: nextDraft } : {}),
+          snoozedUntilMs: nowMs + HOUR_MS,
+          nextWakeupAtMs: nowMs + HOUR_MS,
+        },
+        nowMs,
+      );
+      return { handled: true, outcome: "edited", record };
+    }
+    if (opt === "keep_active") {
+      const record = this.saveLoop(
+        {
+          ...existing,
+          status: "prep_drafting",
+          lastNudgedAtMs: nowMs,
+          snoozedUntilMs: undefined,
+          nextWakeupAtMs: nowMs + STAGNATION_STOP_LOSS_MS,
+        },
+        nowMs,
+      );
+      return { handled: true, outcome: "kept_active", record };
+    }
+    return { handled: false, record: existing };
   }
 
   nextWakeupAtMs(_nowMs = Date.now()): number | undefined {
@@ -393,6 +429,7 @@ export class OpenLoopSupervisor {
 
   async evaluateTick(ctx: SupervisorTickContext): Promise<SupervisorTickResult> {
     const nowMs = ctx.nowMs ?? Date.now();
+    this.pruneClosedLoops(nowMs);
     const tz = ctx.timeZone ?? this.opts.timeZone;
     const inDuoWindow =
       Boolean(ctx.duoProtectedWindowActive) ||
@@ -499,6 +536,12 @@ export class OpenLoopSupervisor {
   }> {
     const { item, existing, nowMs, inWorkHours, nextOpenWindowMs, prepareDraft, mintPrepSheet } = params;
     if (existing && (existing.status === "closed" || existing.status === "icebox_suggested")) {
+      return {};
+    }
+    if (existing?.snoozedUntilMs && nowMs < existing.snoozedUntilMs) {
+      if (existing.nextWakeupAtMs !== existing.snoozedUntilMs) {
+        this.saveLoop({ ...existing, nextWakeupAtMs: existing.snoozedUntilMs }, nowMs);
+      }
       return {};
     }
 

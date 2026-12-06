@@ -76,6 +76,10 @@ export async function submitStewardCardAction({ card, optionId, freeText = "", o
   return { ok: true, localOnly: true };
 }
 
+export function isSafeSheetUrl(url) {
+  return /^(?:\/s\/|https?:\/\/)/i.test(String(url || "").trim());
+}
+
 export function StewardInlineCard({ card: rawCard, onAction, onActed }) {
   const initial = normalizeStewardCard(rawCard);
   const [override, setOverride] = useState(null);
@@ -87,6 +91,7 @@ export function StewardInlineCard({ card: rawCard, onAction, onActed }) {
 
   const isOpen = current.status === "open";
   const kindLabel = KIND_LABELS[current.kind] || "幕僚便签";
+  const safeUrl = isSafeSheetUrl(current.url) ? current.url : "";
 
   const act = async (optionId) => {
     if (!isOpen || busy) return;
@@ -113,7 +118,7 @@ export function StewardInlineCard({ card: rawCard, onAction, onActed }) {
     <div class="meta">
       <span>${kindLabel}${current.subtitle ? ` · ${current.subtitle}` : ""}</span>
       ${!isOpen && html`<${Badge} s=${current.status} />`}
-      ${current.url && html`<a class="text" href=${current.url} target="_blank" rel="noopener">轻便签</a>`}
+      ${safeUrl && html`<a class="text" href=${safeUrl} target="_blank" rel="noopener noreferrer">轻便签</a>`}
     </div>
     <div class="q">${current.title}</div>
     ${current.contextBullets.length > 0 && html`<ul class="q-detail">${current.contextBullets.map((b, i) => html`<li key=${i}>${b}</li>`)}</ul>`}

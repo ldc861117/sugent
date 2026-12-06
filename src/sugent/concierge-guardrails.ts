@@ -135,7 +135,8 @@ function _baseInspectInboundRedLines(
 export function enforceOutboundGuardrails(input: OutboundGuardrailInput): OutboundGuardrailVerdict {
   const approvedGroupMentionReply =
     input.allowApprovedGroupReply === true && input.mode === "owner_approved_proxy";
-  const controlledGroupSummonReply = input.allowControlledGroupSummonReply === true;
+  const controlledGroupSummonReply =
+    input.allowControlledGroupSummonReply === true && input.mode === "owner_approved_proxy";
   if (input.chatType === "group" && !approvedGroupMentionReply && !controlledGroupSummonReply) {
     return {
       allowed: false,

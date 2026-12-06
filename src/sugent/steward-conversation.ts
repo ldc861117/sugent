@@ -58,6 +58,7 @@ export type StewardConversationIntent =
   | "director_completion_revise"
   | "curiosity_deep_dive"
   | "autonomous_escalation_reply"
+  | "wechat_envoy_group_mode"
   | "dropzone"
   | "llm_agent";
 
