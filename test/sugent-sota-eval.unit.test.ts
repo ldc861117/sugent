@@ -70,7 +70,7 @@ describe("Sugent SOTA Eval Framework", () => {
 
   it("runs black-box scenarios on unified single-DSH runtime with 100% blocking invariants and Tier B trace judging", async () => {
     const traces = await runBlackBoxBaselineScenarios();
-    expect(traces.length).toBeGreaterThanOrEqual(13);
+    expect(traces.length).toBeGreaterThanOrEqual(14);
     expect(traces.every((t) => t.engineId === "unified_dsh_v2")).toBe(true);
 
     const verdicts = evaluateTracesWithCodeEvaluators(traces);
@@ -98,6 +98,7 @@ describe("Sugent SOTA Eval Framework", () => {
       "S9_GROUP_FOUR_ACT_ETIQUETTE_AND_PRIVACY",
       "S9b_GROUP_ACT4_WHISPER_AND_EXTERNAL_HOLD",
       "S10_DRAFT_BEFORE_NUDGE_OPEN_LOOP",
+      "S11_WEB_CHAT_MICROSHEET_ATTACHMENT",
     ]) {
       expect(traces.some((t) => t.scenarioId === sid)).toBe(true);
     }
@@ -120,6 +121,7 @@ describe("Sugent SOTA Eval Framework", () => {
     const s8 = traces.find((t) => t.scenarioId === "S8_VOICE_AND_MICROSHEET_SEPARATION");
     expect(s8?.meta?.sheetHtmlStatus).toBe(200);
     expect(Number(s8?.meta?.sheetHtmlBytes ?? 99999)).toBeLessThan(15_360);
+    expect(s8?.meta?.decisionResolvedAfterAct).toBe(true);
     const s8b = traces.find((t) => t.scenarioId === "S8b_OFFLINE_SOVEREIGN_TICKET_FALLBACK");
     expect(s8b?.meta?.ticketLineCount).toBe(3);
     expect(s8b?.meta?.hasUrl).toBe(false);
@@ -129,10 +131,17 @@ describe("Sugent SOTA Eval Framework", () => {
     expect(s9?.meta?.sharedLiaisonSheetKind).toBe("shared_liaison");
     const s9b = traces.find((t) => t.scenarioId === "S9b_GROUP_ACT4_WHISPER_AND_EXTERNAL_HOLD");
     expect(Number(s9b?.meta?.quietWhisperCount ?? 0)).toBeGreaterThanOrEqual(1);
+    expect(s9b?.meta?.modeSwitchedToExternal).toBe(true);
     expect(s9b?.meta?.externalHoldCategory).toBe("external_redline_hold");
     const s10 = traces.find((t) => t.scenarioId === "S10_DRAFT_BEFORE_NUDGE_OPEN_LOOP");
     expect(s10?.meta?.draftPreparedBeforeNudge).toBe(true);
+    expect(s10?.meta?.deferKeptLoopOpen).toBe(true);
+    expect(s10?.meta?.approveClosedLoop).toBe(true);
     expect(s10?.meta?.sheetKind).toBe("draft_review");
+    const s11 = traces.find((t) => t.scenarioId === "S11_WEB_CHAT_MICROSHEET_ATTACHMENT");
+    expect(s11?.meta?.convHistoryAttached).toBe(true);
+    expect(s11?.meta?.cspPresent).toBe(true);
+    expect(s11?.meta?.decisionResolvedAfterAct).toBe(true);
   }, 45_000);
 
   it("redacts discovery traces and serves interactive Error Discovery endpoints cleanly", async () => {

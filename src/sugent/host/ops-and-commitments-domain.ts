@@ -19,7 +19,7 @@ import type { MicroSheetActedEvent, MicroSheetService, MintedMicroSheet } from "
 import type { OpenLoopSupervisor, PrepareDraftFn, SupervisorTickResult } from "../open-loop-supervisor.js";
 import type { DuoProtectedWindowAnchor } from "../proactive-cadence.js";
 import { sanitizeStewardVoice } from "../reflex-cortex.js";
-import type { CallerAccessDomain, CommitmentItem } from "../stewardship-ledger.js";
+import type { CallerAccessDomain, CommitmentItem, ContextPartition } from "../stewardship-ledger.js";
 import { discoverConfigProjectRoots, discoverRegisteredProjectKeys, type StewardHostCoreContext } from "./types.js";
 
 export interface OpsOpenLoopDeps {
@@ -916,5 +916,59 @@ export class StewardOpsAndCommitmentsDomain {
       commitment: closed,
       ...(prevMeta?.roadmapItemId ? { roadmapItemId: prevMeta.roadmapItemId } : {}),
     };
+  }
+
+  mutateCommitment(input: {
+    action: "upsert" | "status"; id?: string; partition?: ContextPartition; direction?: CommitmentItem["direction"];
+    summary?: string; counterpartyOrRef?: string; dueAt?: string; snoozeUntil?: string; remindLeadDays?: number;
+    status?: CommitmentItem["status"]; callerDomain?: CallerAccessDomain;
+  }): { ok: true; commitment: CommitmentItem; workbench: ReturnType<StewardHostCoreContext["getWorkbench"]>; roadmapItemId?: string; nextAiHint?: string } {
+    const callerDomain = input.callerDomain ?? "owner_private";
+    const nowIso = this.ctx.nowIsoFn();
+    const nowMs = Date.parse(nowIso) || Date.now();
+    const localDateKey = ownerWallClock(nowMs, this.ctx.ownerTimeZone).dateKey;
+    const rawDue = input.snoozeUntil ?? input.dueAt;
+    const normalizedDueAt = rawDue ? (resolveFlexibleDueAtIso(rawDue, this.ctx.ownerTimeZone, nowMs) ?? rawDue.trim()) : undefined;
+    let derivedStatus = input.status;
+    if (input.action === "upsert" && !derivedStatus && input.snoozeUntil && normalizedDueAt) {
+      derivedStatus = isCommitmentWakeupDue(normalizedDueAt, nowMs, localDateKey).due ? "open" : "snoozed";
+    }
+    const commitment = input.action === "status" && input.id && input.status
+      ? this.ctx.ledger.updateCommitmentStatus(input.id, input.status, nowIso)
+      : this.ctx.ledger.upsertCommitment({
+          ...(input.id ? { id: input.id } : {}),
+          partition: input.partition ?? "personal_life",
+          direction: input.direction ?? "i_owe",
+          summary: input.summary ?? "跟进待办事项",
+          counterpartyOrRef: input.counterpartyOrRef ?? "待办",
+          ...(normalizedDueAt ? { dueAt: normalizedDueAt } : {}),
+          ...(input.remindLeadDays !== undefined ? { remindLeadDays: input.remindLeadDays } : input.snoozeUntil ? { remindLeadDays: 0 } : {}),
+          ...(derivedStatus ? { status: derivedStatus } : {}),
+        }, nowIso);
+    let roadmapItemId: string | undefined;
+    let nextAiHint: string | undefined;
+    if (input.action === "status" && input.status === "closed") {
+      this.ctx.autonomousLoop.recordCommitmentCompleted(commitment.id, nowIso);
+      const ownerRel = this.ctx.ledger.snapshotForCaller("owner_private").relationships.find((r) => r.subjectType === "owner_trust");
+      if (ownerRel) this.ctx.ledger.recordVerifiedObservation(ownerRel.id, nowIso);
+      const meta = this.ctx.getOpsCommitmentsMeta();
+      const prevMeta = meta[commitment.id];
+      if (commitment.id.startsWith("todo:") || prevMeta) {
+        roadmapItemId = prevMeta?.roadmapItemId;
+        nextAiHint = prevMeta?.nextAiHint;
+        if (prevMeta) {
+          meta[commitment.id] = { ...prevMeta, updatedAt: commitment.updatedAt, status: "closed" };
+          this.ctx.hostStore.saveOpsCommitmentsMeta(meta);
+        }
+        const upd: OpsCommitmentStatusUpdate = { id: commitment.id, status: "closed", updatedAt: commitment.updatedAt };
+        const pendingUpdates = this.ctx.getPendingOpsCommitmentUpdates();
+        pendingUpdates.set(commitment.id, upd);
+        if (this.ctx.opts.opsBridge?.isConfigured() && this.ctx.opts.opsBridge.isStewardHub()) {
+          void this.ctx.opts.opsBridge.stewardSync({ commitmentUpdates: [upd] }).then((r) => { if (r.ok) pendingUpdates.delete(commitment.id); }).catch(() => {});
+        }
+      }
+    }
+    this.ctx.opts.onWakeupScheduleChanged?.();
+    return { ok: true, commitment, workbench: this.ctx.getWorkbench(callerDomain), ...(roadmapItemId ? { roadmapItemId } : {}), ...(nextAiHint ? { nextAiHint } : {}) };
   }
 }

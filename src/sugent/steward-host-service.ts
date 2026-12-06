@@ -59,7 +59,7 @@ import { OpenLoopSupervisor } from "./open-loop-supervisor.js";
 import { completeChatCompletionText, sanitizeStewardVoice } from "./reflex-cortex.js";
 import { createRedlineAuditTracker, type DeterministicRedlineId, type RedlineAuditEvent, type RedlineScoreboard } from "./deterministic-redlines.js";
 import { DeterministicFanInReconciler, GoalPersistentScheduler } from "./parallel-goal-reconciler.js";
-import { isCommitmentWakeupDue, ownerWallClock, resolveFlexibleDueAtIso, resolveOwnerTimeZone } from "./owner-timezone.js";
+import { ownerWallClock, resolveOwnerTimeZone } from "./owner-timezone.js";
 import { AtlasHostStateStore, readTrustTierStatsFromAtlas } from "./host/atlas-host-store.js";
 import { StewardDirectorAndEdgeDomain } from "./host/director-and-edge-domain.js";
 import { StewardEnvoyAndStudioDomain } from "./host/envoy-and-studio-domain.js";
@@ -1338,56 +1338,8 @@ export class SugentStewardHostService {
     }
   }
 
-  mutateCommitment(input: {
-    action: "upsert" | "status"; id?: string; partition?: ContextPartition; direction?: CommitmentItem["direction"];
-    summary?: string; counterpartyOrRef?: string; dueAt?: string; snoozeUntil?: string; remindLeadDays?: number;
-    status?: CommitmentItem["status"]; callerDomain?: CallerAccessDomain;
-  }): { ok: true; commitment: CommitmentItem; workbench: StewardWorkbenchSnapshot; roadmapItemId?: string; nextAiHint?: string } {
-    const callerDomain = input.callerDomain ?? "owner_private";
-    const nowIso = this.nowIsoFn();
-    const nowMs = Date.parse(nowIso) || Date.now();
-    const localDateKey = ownerWallClock(nowMs, this.ownerTimeZone).dateKey;
-    const rawDue = input.snoozeUntil ?? input.dueAt;
-    const normalizedDueAt = rawDue ? (resolveFlexibleDueAtIso(rawDue, this.ownerTimeZone, nowMs) ?? rawDue.trim()) : undefined;
-    let derivedStatus = input.status;
-    if (input.action === "upsert" && !derivedStatus && input.snoozeUntil && normalizedDueAt) {
-      derivedStatus = isCommitmentWakeupDue(normalizedDueAt, nowMs, localDateKey).due ? "open" : "snoozed";
-    }
-    const commitment = input.action === "status" && input.id && input.status
-      ? this.ledger.updateCommitmentStatus(input.id, input.status, nowIso)
-      : this.ledger.upsertCommitment({
-          ...(input.id ? { id: input.id } : {}),
-          partition: input.partition ?? "personal_life",
-          direction: input.direction ?? "i_owe",
-          summary: input.summary ?? "跟进待办事项",
-          counterpartyOrRef: input.counterpartyOrRef ?? "待办",
-          ...(normalizedDueAt ? { dueAt: normalizedDueAt } : {}),
-          ...(input.remindLeadDays !== undefined ? { remindLeadDays: input.remindLeadDays } : input.snoozeUntil ? { remindLeadDays: 0 } : {}),
-          ...(derivedStatus ? { status: derivedStatus } : {}),
-        }, nowIso);
-    let roadmapItemId: string | undefined;
-    let nextAiHint: string | undefined;
-    if (input.action === "status" && input.status === "closed") {
-      this.autonomousLoop.recordCommitmentCompleted(commitment.id, nowIso);
-      const ownerRel = this.ledger.snapshotForCaller("owner_private").relationships.find((r) => r.subjectType === "owner_trust");
-      if (ownerRel) this.ledger.recordVerifiedObservation(ownerRel.id, nowIso);
-      const prevMeta = this.opsCommitmentsMeta[commitment.id];
-      if (commitment.id.startsWith("todo:") || prevMeta) {
-        roadmapItemId = prevMeta?.roadmapItemId;
-        nextAiHint = prevMeta?.nextAiHint;
-        if (prevMeta) {
-          this.opsCommitmentsMeta[commitment.id] = { ...prevMeta, updatedAt: commitment.updatedAt, status: "closed" };
-          this.hostStore.saveOpsCommitmentsMeta(this.opsCommitmentsMeta);
-        }
-        const upd: OpsCommitmentStatusUpdate = { id: commitment.id, status: "closed", updatedAt: commitment.updatedAt };
-        this.pendingOpsCommitmentUpdates.set(commitment.id, upd);
-        if (this.opts.opsBridge?.isConfigured() && this.opts.opsBridge.isStewardHub()) {
-          void this.opts.opsBridge.stewardSync({ commitmentUpdates: [upd] }).then((r) => { if (r.ok) this.pendingOpsCommitmentUpdates.delete(commitment.id); }).catch(() => {});
-        }
-      }
-    }
-    this.opts.onWakeupScheduleChanged?.();
-    return { ok: true, commitment, workbench: this.getWorkbench(callerDomain), ...(roadmapItemId ? { roadmapItemId } : {}), ...(nextAiHint ? { nextAiHint } : {}) };
+  mutateCommitment(input: Parameters<StewardOpsAndCommitmentsDomain["mutateCommitment"]>[0]): ReturnType<StewardOpsAndCommitmentsDomain["mutateCommitment"]> {
+    return this.opsDomainImpl.mutateCommitment(input);
   }
 
   importGeminiTakeout(input: Parameters<StewardMemoryAndDuoDomain["importGeminiTakeout"]>[0]): ImportGeminiTakeoutResult { return this.memoryDomainImpl.importGeminiTakeout(input); }

@@ -3,19 +3,19 @@ status_version: 1
 project: sugent
 review_state: pending_review
 updated_by: agent@local-mac
-updated_at: "2026-12-06T12:37:13+08:00"
+updated_at: "2026-12-06T13:11:35+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
 
 ## 阶段目标
 
-完成 Wave S1 快慢双脑、轻便签与群社交本地交付待审
+完成 Wave S1 及 S1.1 审查加固与四维评测收口待审
 
 ## 最近完成
 
-- **Wave S1 全量交付与宿主集成（[`reflex-cortex.ts`](src/sugent/reflex-cortex.ts)、[`micro-sheet-service.ts`](src/sugent/micro-sheet-service.ts)、[`open-loop-supervisor.ts`](src/sugent/open-loop-supervisor.ts)、[`wechat-envoy-sidecar.ts`](src/sugent/wechat-envoy-sidecar.ts)）**：落地 `TurnBurstAggregator` + `HotReflexCortex` 2s 聚合与 `<500` token 快路、`/s/:token` HMAC `<15KB` 轻便签（人卡分轨与离线小票降级）、`OpenLoopSupervisor` 先备 80% `draft_review` 底稿再工作时段督办，以及 `@chatroom` 自动认领与四幕群社交礼仪。
-- **Wave S1 黑盒评测 `S7–S10` 与全量门禁通过（[`s1-scenarios.ts`](evals/core/s1-scenarios.ts)、[`code-evaluators.ts`](evals/evaluators/code-evaluators.ts)）**：本地实跑 `npm run typecheck`、`npm run test:sugent`（110/110 文件、494/494 用例）、`npm run eval:sota -- --strict-target`（S1–S10 全绿、0 架构债）、`npm run verify:sugent`、`npm run eval:memory` 与 `npm run eval:p10` 全部通过。
+- **Wave S1 全量落地与 S1.1 审查加固（[`silicon-partner-contracts.ts`](src/sugent/silicon-partner-contracts.ts)、[`envoy-group-etiquette.ts`](src/sugent/envoy-group-etiquette.ts)、[`steward-host-service.ts`](src/sugent/steward-host-service.ts)）**：完成 `TurnBurstAggregator` + `HotReflexCortex` 快慢双脑、`/s/:token` HMAC 轻便签（含严苛 CSP 与 `R2` 金丝雀零盲区拦截）、`OpenLoopSupervisor` 80% 底稿先行与工作时段督办、`@chatroom` 持久化认领及 `external_project` 切换，以及 Web Chat `microSheet` 全链路挂载与 iLink 人声去方括号收口。
+- **4 维 Judge SOTA 评测与跨接缝全量验证（[`s1-scenarios.ts`](evals/core/s1-scenarios.ts)、[`calibration.ts`](evals/judges/calibration.ts)、[`code-evaluators.ts`](evals/evaluators/code-evaluators.ts)）**：升级至 4 维正交二元 Judge（每维 20 条 `test` 零泄漏切分，`TPR=1.00`、`TNR>=0.90`）与 `S1–S11`（14 场景）黑盒闭环，全量通过 `typecheck`、`test:sugent`（110 文件 / 499 用例）、`eval:sota -- --strict-target`（14/14）、`eval:dogfood`（GREEN）与 `verify:sugent`。
 
 ## 在途
 
