@@ -23,7 +23,12 @@ import {
   type RuntimeCapabilitySnapshot,
   type UnifiedPreflightVerdict,
 } from "./policy-and-preflight-kernel.js";
-import type { ProactiveCandidate } from "./proactive-cadence.js";
+import {
+  toVoiceAndSheetPayload,
+  type DualTrackVoiceAndSheetPayload,
+  type ProactiveCandidate,
+} from "./proactive-cadence.js";
+export { toVoiceAndSheetPayload };
 import { computeEventDelta, scoreEventSalience } from "./salience-gate.js";
 import { sealExternalEvent } from "./security-envelope.js";
 import type { EpistemicDigestionLoop } from "./silicon-identity-core.js";
@@ -299,6 +304,7 @@ export interface AutonomousEscalationGatePayload {
   options: [string, string, string];
   optionActions: [EscalationOptionAction, EscalationOptionAction, EscalationOptionAction];
   renderedWeChatCard: string;
+  voiceAndSheet?: DualTrackVoiceAndSheetPayload;
   createdAtIso: string;
 }
 
@@ -407,6 +413,7 @@ export interface AutonomousInitiativeLoopOptions {
   delegateDeepDiveTask?: (input: { title: string; instruction: string }) => Promise<{ ok: boolean; taskId?: string }>;
   synthesizeWithStewardLlm?: (system: string, user: string) => Promise<string>;
   notifyOwner?: (text: string, opts?: { urgency?: "normal" | "high" | "urgent"; title?: string }) => Promise<unknown> | unknown;
+  notifyOwnerSheet?: (payload: DualTrackVoiceAndSheetPayload) => Promise<unknown> | unknown;
 }
 
 const CURIOSITY_PATTERNS: readonly RegExp[] = [
@@ -431,6 +438,9 @@ function normalizeTopicKey(raw: string): string {
   return clean || `topic-${sha12(raw)}`;
 }
 
+/**
+ * @deprecated Wave S1 起改用 {@link toVoiceAndSheetPayload} 分离自然人声与结构化轻便签；保留此函数仅兼容历史单测与离线文本兜底。
+ */
 export function renderThreeLineWeChatEscalationCard(input: {
   headerTag: string;
   question: string;
@@ -728,6 +738,14 @@ export class AutonomousInitiativeLoop {
       question: params.question,
       options: params.options,
     });
+    const voiceAndSheet = toVoiceAndSheetPayload({
+      gateId,
+      headerTag: params.headerTag,
+      taskTitle: params.taskTitle,
+      question: params.question,
+      options: params.options,
+      optionActions: params.optionActions,
+    });
     const payload: AutonomousEscalationGatePayload = {
       gateId,
       reasonCode: params.reasonCode,
@@ -741,6 +759,7 @@ export class AutonomousInitiativeLoop {
       options: params.options,
       optionActions: params.optionActions,
       renderedWeChatCard,
+      voiceAndSheet,
       createdAtIso: params.nowIso,
     };
     this.opts.atlas.upsertPendingGate(
@@ -752,12 +771,16 @@ export class AutonomousInitiativeLoop {
     );
     this.state.telemetry.escalationsEmitted += 1;
     this.saveState(params.nowIso);
-    void Promise.resolve(
-      this.opts.notifyOwner?.(renderedWeChatCard, {
-        urgency: "normal",
-        title: `自驱请示 · ${params.headerTag}`,
-      }),
-    ).catch(() => undefined);
+    if (this.opts.notifyOwnerSheet) {
+      void Promise.resolve(this.opts.notifyOwnerSheet(voiceAndSheet)).catch(() => undefined);
+    } else {
+      void Promise.resolve(
+        this.opts.notifyOwner?.(renderedWeChatCard, {
+          urgency: "normal",
+          title: `自驱请示 · ${params.headerTag}`,
+        }),
+      ).catch(() => undefined);
+    }
     return payload;
   }
 

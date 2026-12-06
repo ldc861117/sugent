@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export async function runS5RealDshScenario() {
+export async function runS5RealDshScenario(injected = {}) {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-s5-dsh-"));
   let maxToolRounds = 0;
   const toolCallsObserved = [];
@@ -36,9 +36,13 @@ export async function runS5RealDshScenario() {
   });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   const port = srv.address().port;
-  const distDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../dist/src");
-  const { App } = await import(pathToFileURL(path.join(distDir, "app.js")).href);
-  const { loadConfig } = await import(pathToFileURL(path.join(distDir, "config.js")).href);
+  let App = injected.App;
+  let loadConfig = injected.loadConfig;
+  if (!App || !loadConfig) {
+    const distDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../dist/src");
+    ({ App } = await import(pathToFileURL(path.join(distDir, "app.js")).href));
+    ({ loadConfig } = await import(pathToFileURL(path.join(distDir, "config.js")).href));
+  }
   const cfg = loadConfig({
     dataDir: rootDir,
     env: {

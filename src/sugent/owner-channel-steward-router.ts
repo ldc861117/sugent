@@ -1,6 +1,12 @@
 import type { StewardRouteMeta } from "./adaptive-router.js";
 import { detectAirTokenSecretLeak } from "./airtoken-ops-bridge.js";
 import type { RedlineAuditEvent } from "./deterministic-redlines.js";
+import {
+  renderOfflineTicketFallback,
+  type MicroSheetMintInput,
+  type MintedMicroSheet,
+} from "./micro-sheet-service.js";
+import { sanitizeStewardVoice } from "./reflex-cortex.js";
 import type { StewardWorkbenchLike } from "./steward-conversation.js";
 import type { CallerAccessDomain } from "./stewardship-ledger.js";
 import type { DropzoneChannel } from "./universal-dropzone.js";
@@ -70,6 +76,7 @@ export interface OwnerStewardPort {
   prepareOwnerInteractiveTurn?(input: { text: string; channel?: DropzoneChannel }): void;
   tryHandleDeterministicOwnerTurn?(input: { text: string; channel?: DropzoneChannel }): Promise<{ handled: true; intent: string; reply: string } | { handled: false }>;
   hasLiveLlmEndpoint?(): boolean;
+  mintOwnerSheet?(spec: MicroSheetMintInput): MintedMicroSheet;
   recordRedlineAudit?(ev: Omit<RedlineAuditEvent, "id" | "atIso"> & { atIso?: string }): unknown;
 }
 
@@ -133,6 +140,41 @@ export class OwnerChannelStewardRouter {
       : [];
     this.historyByPeer.set(key, hydrated);
     return hydrated;
+  }
+
+  private formatVoiceReply(raw: string): string {
+    return sanitizeStewardVoice(raw) || String(raw ?? "").trim();
+  }
+
+  private buildForwardedTicketReply(
+    pre: NonNullable<ReturnType<NonNullable<OwnerStewardPort["ingestForwardedWeixinChat"]>>>,
+  ): string {
+    const b = pre.briefing;
+    const spec: MicroSheetMintInput = {
+      kind: "digest",
+      audience: "owner_only",
+      title: "转发记录参谋简报",
+      contextBullets: [...b.threeLineSummary, `已归档待办：${pre.recordedCommitments.length} 项`],
+      draftOrDiffBody: `稳健回复：${b.copyableDrafts.firmBoundary}\n折中回复：${b.copyableDrafts.collaborativeTradeoff}`,
+      options: [
+        { id: "copy_firm", label: "用稳健口径回复", tone: "primary" },
+        { id: "copy_collab", label: "用折中口径回复", tone: "default" },
+      ],
+      allowFreeText: true,
+    };
+    const voice = this.formatVoiceReply(b.threeLineSummary[0] || "刚帮你理清了这份转发记录。");
+    if (this.opts.steward.mintOwnerSheet) {
+      const minted = this.opts.steward.mintOwnerSheet(spec);
+      return minted.url ? `${voice}\n${minted.url}` : `${voice}\n${minted.offlineTicketText}`;
+    }
+    const ticket = renderOfflineTicketFallback({
+      ...spec,
+      sheetId: "fwd_offline",
+      createdAtMs: 0,
+      expiresAtMs: 0,
+      status: "open",
+    });
+    return `${voice}\n${ticket}`;
   }
 
   clearSessionHistory(channel: string, peerId: string): void {
@@ -237,14 +279,15 @@ export class OwnerChannelStewardRouter {
       if (RETRY_STRONGER_RE.test(text) && this.opts.steward.retryLastTurnStronger) {
         const retried = await this.opts.steward.retryLastTurnStronger("owner_private");
         if (!retried.ok || !retried.reply.trim()) return { handled: false };
+        const cleanReply = this.formatVoiceReply(retried.reply);
         const hist = this.ensurePeerHistory(ev.channel, ev.peerId, maxMessages);
         if (hist.length >= 2 && hist[hist.length - 1]?.role === "assistant") {
-          const replaced = [...hist.slice(0, -1), { role: "assistant" as const, content: retried.reply }].slice(-maxMessages);
+          const replaced = [...hist.slice(0, -1), { role: "assistant" as const, content: cleanReply }].slice(-maxMessages);
           this.historyByPeer.set(key, replaced);
         }
         return {
           handled: true,
-          reply: retried.reply,
+          reply: cleanReply,
           ...(retried.modelUsed ? { modelUsed: retried.modelUsed } : {}),
           ...(retried.routeMeta ? { routeMeta: retried.routeMeta } : {}),
         };
@@ -265,22 +308,12 @@ export class OwnerChannelStewardRouter {
       const channel = normalizeDropzoneChannel(ev.channel);
       const det = await this.opts.steward.tryHandleDeterministicOwnerTurn?.({ text, channel });
       if (det?.handled) {
-        return { handled: true, reply: det.reply };
+        return { handled: true, reply: this.formatVoiceReply(det.reply) };
       }
       this.opts.steward.prepareOwnerInteractiveTurn?.({ text, channel });
       if (this.opts.passThroughToUnifiedAgent) {
         if (preIngestedForward && this.opts.steward.hasLiveLlmEndpoint && !this.opts.steward.hasLiveLlmEndpoint()) {
-          const b = preIngestedForward.briefing;
-          return {
-            handled: true,
-            reply: [
-              "【转发记录 3 秒参谋简报】",
-              ...b.threeLineSummary,
-              `已归档待办：${preIngestedForward.recordedCommitments.length} 项`,
-              `话术A（守底线）：${b.copyableDrafts.firmBoundary}`,
-              `话术B（谈折中）：${b.copyableDrafts.collaborativeTradeoff}`,
-            ].join("\n"),
-          };
+          return { handled: true, reply: this.buildForwardedTicketReply(preIngestedForward) };
         }
         return { handled: false };
       }
@@ -293,28 +326,21 @@ export class OwnerChannelStewardRouter {
 
       if (!out.ok || !String(out.reply ?? "").trim()) {
         if (preIngestedForward) {
-          const b = preIngestedForward.briefing;
-          const fallbackReply = [
-            "【转发记录 3 秒参谋简报】",
-            ...b.threeLineSummary,
-            `已归档待办：${preIngestedForward.recordedCommitments.length} 项`,
-            `话术A（守底线）：${b.copyableDrafts.firmBoundary}`,
-            `话术B（谈折中）：${b.copyableDrafts.collaborativeTradeoff}`,
-          ].join("\n");
-          return { handled: true, reply: fallbackReply };
+          return { handled: true, reply: this.buildForwardedTicketReply(preIngestedForward) };
         }
         return { handled: false };
       }
 
+      const cleanReply = this.formatVoiceReply(out.reply);
       const latest = this.ensurePeerHistory(ev.channel, ev.peerId, maxMessages);
-      const nextHist = [...latest, { role: "user" as const, content: text }, { role: "assistant" as const, content: out.reply }].slice(
+      const nextHist = [...latest, { role: "user" as const, content: text }, { role: "assistant" as const, content: cleanReply }].slice(
         -maxMessages,
       );
       this.historyByPeer.set(key, nextHist);
 
       return {
         handled: true,
-        reply: out.reply,
+        reply: cleanReply,
         ...(out.modelUsed ? { modelUsed: out.modelUsed } : {}),
         ...(out.routeMeta ? { routeMeta: out.routeMeta } : {}),
       };

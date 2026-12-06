@@ -54,9 +54,12 @@ import { AutonomousInitiativeLoop, executeEnvelopedWebSearchBrief, resolveStewar
 import { DevOpsScratchStore, ScopedCapabilityIssuer } from "./scoped-capability-ifc.js";
 import { EnvironmentSourceStore } from "./environment-source-manifest.js";
 import { ConnectedFoldersManager } from "./connected-folders.js";
+import { MicroSheetService, type MicroSheetMintInput, type MintedMicroSheet } from "./micro-sheet-service.js";
+import { OpenLoopSupervisor } from "./open-loop-supervisor.js";
+import { completeChatCompletionText, sanitizeStewardVoice } from "./reflex-cortex.js";
 import { createRedlineAuditTracker, type DeterministicRedlineId, type RedlineAuditEvent, type RedlineScoreboard } from "./deterministic-redlines.js";
 import { DeterministicFanInReconciler, GoalPersistentScheduler } from "./parallel-goal-reconciler.js";
-import { isCommitmentWakeupDue, ownerWallClock, resolveFlexibleDueAtIso, resolveOwnerTimeZone } from "./owner-timezone.js";
+import { ownerWallClock, resolveOwnerTimeZone } from "./owner-timezone.js";
 import { AtlasHostStateStore, readTrustTierStatsFromAtlas } from "./host/atlas-host-store.js";
 import { StewardDirectorAndEdgeDomain } from "./host/director-and-edge-domain.js";
 import { StewardEnvoyAndStudioDomain } from "./host/envoy-and-studio-domain.js";
@@ -81,17 +84,7 @@ import {
   type SugentStewardHostServiceOptions,
 } from "./host/types.js";
 
-export type {
-  LocalTaskDelegationInput,
-  LocalTaskDelegationResult,
-  P10ExplorationGoalSummary,
-  P10ExplorationSummary,
-  ProjectPrivacyView,
-  RecentDropRecord,
-  StewardScheduleRulePort,
-  StewardWorkbenchSnapshot,
-  SugentStewardHostServiceOptions,
-};
+export type { LocalTaskDelegationInput, LocalTaskDelegationResult, P10ExplorationGoalSummary, P10ExplorationSummary, ProjectPrivacyView, RecentDropRecord, StewardScheduleRulePort, StewardWorkbenchSnapshot, SugentStewardHostServiceOptions };
 
 export class SugentStewardHostService {
   readonly ledger: StewardshipLedger;
@@ -184,6 +177,8 @@ export class SugentStewardHostService {
   private readonly memoryDomainImpl: StewardMemoryAndDuoDomain;
   private readonly policyDomainImpl: StewardPolicyAndDshFleetDomain;
   readonly connectedFolders: ConnectedFoldersManager;
+  readonly microSheets: MicroSheetService;
+  readonly openLoopSupervisor: OpenLoopSupervisor;
   private readonly redlineAuditTracker: ReturnType<typeof createRedlineAuditTracker>;
 
   constructor(private readonly opts: SugentStewardHostServiceOptions) {
@@ -200,6 +195,14 @@ export class SugentStewardHostService {
     this.hostStore = new AtlasHostStateStore(this.atlas, this.nowIsoFn);
     this.connectedFolders = new ConnectedFoldersManager(this.hostStore);
     this.redlineAuditTracker = createRedlineAuditTracker(this.hostStore);
+    this.openLoopSupervisor = new OpenLoopSupervisor({ kv: this.atlas, timeZone: this.ownerTimeZone });
+    this.microSheets = new MicroSheetService({
+      kvStore: this.atlas,
+      nowFn: () => Date.parse(this.nowIsoFn()) || Date.now(),
+      onSheetActed: (evt) => this.opsDomainImpl.handleMicroSheetActed(evt),
+      getCanaryTokens: (sheet) =>
+        sheet.audience === "external_shared" ? this.envoyDomainImpl.collectOwnerPrivateCanaryTokens() : [],
+    });
     this.kg = opts.knowledgeGraph ?? new SugentKnowledgeGraph(":memory:");
     try {
       this.atlas.migrateLegacyJsonStoresToAtlas({
@@ -357,6 +360,8 @@ export class SugentStewardHostService {
       recallPeerContext: (peerId) => this.recallWeChatEnvoyPeerContext(peerId),
       notifyOwner: (text, urgent) => this.notifyOwnerFromWeChatEnvoy(text, urgent),
       getSelfAliases: () => this.wechatEnvoyPoller.getConfig().selfAliases,
+      resolveOwnerFreeSlot: (req) => this.envoyDomainImpl.resolveOwnerFreeSlot(req),
+      mintSharedLiaisonSheet: (req) => this.envoyDomainImpl.mintSharedLiaisonSheet(req),
       ...(opts.llmFetch ? { fetchFn: opts.llmFetch } : {}),
       ...(opts.wechatEnvoyBriefingCoalesceMs !== undefined ? { briefingCoalesceMs: opts.wechatEnvoyBriefingCoalesceMs } : {}),
     });
@@ -370,20 +375,15 @@ export class SugentStewardHostService {
       config: wechatEnvoyCfg,
       client: this.wechatEnvoyClient,
       dataDir: opts.dataDir,
-      onGroupSilentMessage: (m) => {
-        this.groupScribe.recordGroupMessage({
-          groupId: m.chatId,
-          messageId: m.messageId,
-          senderId: m.senderId,
-          senderName: m.senderName,
-          content: m.text,
-          createdAtMs: m.timestampMs,
-        });
-      },
-      onActionableInbound: async (ev) => {
-        await this.handleWeChatEnvoyInbound(ev);
-      },
+      atlas: this.atlas,
+      atlasOnly: true,
+      onGroupAutoClaimed: (ev) => this.envoyDomainImpl.handleWeChatEnvoyAutoClaimed(ev),
+      onGroupSilentMessage: (m) => this.envoyDomainImpl.handleWeChatEnvoySilentGroupMessage(m),
+      onActionableInbound: (ev) => this.envoyDomainImpl.dispatchWeChatEnvoyPollerInbound(ev),
     });
+    for (const mg of this.wechatEnvoyPoller.listManagedGroups()) {
+      this.groupScribe.allowGroup(mg.groupId);
+    }
     this.capabilityAwareness = new CapabilityAwarenessEngine({
       dataDir: opts.dataDir,
       manifestPath: opts.manifestPath,
@@ -533,6 +533,14 @@ export class SugentStewardHostService {
         return fn ? fn(system, user) : Promise.resolve("");
       },
       ...(opts.notifyOwner ? { notifyOwner: opts.notifyOwner } : {}),
+      notifyOwnerSheet: async (payload) => {
+        if (!opts.notifyOwner) return;
+        const publicBaseUrl = this.resolvePublicBaseUrl();
+        const minted = this.microSheets.mintSheet(payload.sheet, { ...(publicBaseUrl ? { publicBaseUrl } : {}) });
+        const voice = sanitizeStewardVoice(payload.voiceText);
+        const outbound = minted.url ? `${voice}\n${minted.url}` : minted.offlineTicketText;
+        await Promise.resolve(opts.notifyOwner(outbound, { urgency: "normal", title: payload.sheet.title })).catch(() => undefined);
+      },
     });
     this.postTurnDigester = new PostTurnDigester({
       knowledgeGraph: this.kg,
@@ -715,8 +723,8 @@ export class SugentStewardHostService {
       memoryDomain: () => this.memoryDomainImpl,
       policyDomain: () => this.policyDomainImpl,
     };
-    this.opsDomainImpl = new StewardOpsAndCommitmentsDomain(ctx);
-    this.envoyDomainImpl = new StewardEnvoyAndStudioDomain(ctx);
+    this.opsDomainImpl = new StewardOpsAndCommitmentsDomain(ctx, { openLoopSupervisor: this.openLoopSupervisor, microSheets: this.microSheets, resolvePublicBaseUrl: () => this.resolvePublicBaseUrl(), getOwnerDuoAnchors: () => this.getOwnerDuoAnchors() });
+    this.envoyDomainImpl = new StewardEnvoyAndStudioDomain(ctx, { microSheets: this.microSheets, assembleOwnerCapsule: (o) => this.memoryDomainImpl.assembleOwnerHotReflexCapsule(o), recordOwnerStewardTurn: (t) => this.chatRecall.recordDirectStewardTurn(t), ingestOwnerTurn: (t) => this.ingestExternalOwnerTurn(t) });
     this.directorDomainImpl = new StewardDirectorAndEdgeDomain(ctx);
     this.memoryDomainImpl = new StewardMemoryAndDuoDomain(ctx);
     this.policyDomainImpl = new StewardPolicyAndDshFleetDomain(ctx);
@@ -743,6 +751,7 @@ export class SugentStewardHostService {
 
   dispose(): void {
     this.unsubscribeKgDelta();
+    this.envoyDomainImpl.dispose();
     this.wechatEnvoyCoordinator.dispose();
     this.postTurnDigester.dispose();
     this.duoCrystallizer.dispose();
@@ -760,20 +769,18 @@ export class SugentStewardHostService {
     if (!ep && !this.opts.stewardCompleteFn) return undefined;
     return async (system: string, user: string): Promise<string> => {
       if (ep?.baseUrl && ep.apiKey && typeof fetchFn === "function") {
-        const base = ep.baseUrl.replace(/\/+$/, "");
-        const url = base.endsWith("/chat/completions") ? base : base.endsWith("/v1") ? `${base}/chat/completions` : `${base}/v1/chat/completions`;
         try {
-          const res = await fetchFn(url, {
-            method: "POST",
-            headers: { "content-type": "application/json", authorization: `Bearer ${ep.apiKey}` },
-            body: JSON.stringify({ model: ep.model, temperature: 0.1, messages: [{ role: "system", content: system }, { role: "user", content: user }] }),
+          const text = await completeChatCompletionText({
+            baseUrl: ep.baseUrl,
+            apiKey: ep.apiKey,
+            model: ep.model,
+            system,
+            user,
+            temperature: 0.1,
+            fetchFn,
             signal: AbortSignal.timeout(30_000),
           });
-          if (res.ok) {
-            const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
-            const text = String(json.choices?.[0]?.message?.content ?? "").trim();
-            if (text) return text;
-          }
+          if (text?.trim()) return text.trim();
         } catch { /* fallback */ }
       }
       return this.opts.stewardCompleteFn ? this.opts.stewardCompleteFn(system, user) : "";
@@ -902,6 +909,10 @@ export class SugentStewardHostService {
     this.goalScheduler.preemptForInteractiveTurn();
     this.lastOwnerActivityMs = Date.parse(this.nowIsoFn()) || Date.now();
     const trimmedTurn = input.text.trim();
+    const groupModeRes = this.envoyDomainImpl.tryHandleOwnerGroupModeReply(trimmedTurn);
+    if (groupModeRes.handled && groupModeRes.reply) {
+      return { handled: true, intent: "wechat_envoy_group_mode", reply: groupModeRes.reply };
+    }
     if (/^(?:深挖|继续深挖|\/deepdive)(?:\s+[\s\S]+)?$/i.test(trimmedTurn)) {
       const deepRes = await this.autonomousLoop.triggerDeepDiveFromWhisper({ replyText: trimmedTurn, nowIso: this.nowIsoFn() });
       if (deepRes.ok) return { handled: true, intent: "curiosity_deep_dive", reply: deepRes.replyMarkdown };
@@ -1327,56 +1338,8 @@ export class SugentStewardHostService {
     }
   }
 
-  mutateCommitment(input: {
-    action: "upsert" | "status"; id?: string; partition?: ContextPartition; direction?: CommitmentItem["direction"];
-    summary?: string; counterpartyOrRef?: string; dueAt?: string; snoozeUntil?: string; remindLeadDays?: number;
-    status?: CommitmentItem["status"]; callerDomain?: CallerAccessDomain;
-  }): { ok: true; commitment: CommitmentItem; workbench: StewardWorkbenchSnapshot; roadmapItemId?: string; nextAiHint?: string } {
-    const callerDomain = input.callerDomain ?? "owner_private";
-    const nowIso = this.nowIsoFn();
-    const nowMs = Date.parse(nowIso) || Date.now();
-    const localDateKey = ownerWallClock(nowMs, this.ownerTimeZone).dateKey;
-    const rawDue = input.snoozeUntil ?? input.dueAt;
-    const normalizedDueAt = rawDue ? (resolveFlexibleDueAtIso(rawDue, this.ownerTimeZone, nowMs) ?? rawDue.trim()) : undefined;
-    let derivedStatus = input.status;
-    if (input.action === "upsert" && !derivedStatus && input.snoozeUntil && normalizedDueAt) {
-      derivedStatus = isCommitmentWakeupDue(normalizedDueAt, nowMs, localDateKey).due ? "open" : "snoozed";
-    }
-    const commitment = input.action === "status" && input.id && input.status
-      ? this.ledger.updateCommitmentStatus(input.id, input.status, nowIso)
-      : this.ledger.upsertCommitment({
-          ...(input.id ? { id: input.id } : {}),
-          partition: input.partition ?? "personal_life",
-          direction: input.direction ?? "i_owe",
-          summary: input.summary ?? "跟进待办事项",
-          counterpartyOrRef: input.counterpartyOrRef ?? "待办",
-          ...(normalizedDueAt ? { dueAt: normalizedDueAt } : {}),
-          ...(input.remindLeadDays !== undefined ? { remindLeadDays: input.remindLeadDays } : input.snoozeUntil ? { remindLeadDays: 0 } : {}),
-          ...(derivedStatus ? { status: derivedStatus } : {}),
-        }, nowIso);
-    let roadmapItemId: string | undefined;
-    let nextAiHint: string | undefined;
-    if (input.action === "status" && input.status === "closed") {
-      this.autonomousLoop.recordCommitmentCompleted(commitment.id, nowIso);
-      const ownerRel = this.ledger.snapshotForCaller("owner_private").relationships.find((r) => r.subjectType === "owner_trust");
-      if (ownerRel) this.ledger.recordVerifiedObservation(ownerRel.id, nowIso);
-      const prevMeta = this.opsCommitmentsMeta[commitment.id];
-      if (commitment.id.startsWith("todo:") || prevMeta) {
-        roadmapItemId = prevMeta?.roadmapItemId;
-        nextAiHint = prevMeta?.nextAiHint;
-        if (prevMeta) {
-          this.opsCommitmentsMeta[commitment.id] = { ...prevMeta, updatedAt: commitment.updatedAt, status: "closed" };
-          this.hostStore.saveOpsCommitmentsMeta(this.opsCommitmentsMeta);
-        }
-        const upd: OpsCommitmentStatusUpdate = { id: commitment.id, status: "closed", updatedAt: commitment.updatedAt };
-        this.pendingOpsCommitmentUpdates.set(commitment.id, upd);
-        if (this.opts.opsBridge?.isConfigured() && this.opts.opsBridge.isStewardHub()) {
-          void this.opts.opsBridge.stewardSync({ commitmentUpdates: [upd] }).then((r) => { if (r.ok) this.pendingOpsCommitmentUpdates.delete(commitment.id); }).catch(() => {});
-        }
-      }
-    }
-    this.opts.onWakeupScheduleChanged?.();
-    return { ok: true, commitment, workbench: this.getWorkbench(callerDomain), ...(roadmapItemId ? { roadmapItemId } : {}), ...(nextAiHint ? { nextAiHint } : {}) };
+  mutateCommitment(input: Parameters<StewardOpsAndCommitmentsDomain["mutateCommitment"]>[0]): ReturnType<StewardOpsAndCommitmentsDomain["mutateCommitment"]> {
+    return this.opsDomainImpl.mutateCommitment(input);
   }
 
   importGeminiTakeout(input: Parameters<StewardMemoryAndDuoDomain["importGeminiTakeout"]>[0]): ImportGeminiTakeoutResult { return this.memoryDomainImpl.importGeminiTakeout(input); }
@@ -1400,7 +1363,16 @@ export class SugentStewardHostService {
   buildHolisticOwnerPortraitSnapshot(): HolisticOwnerPortrait { return this.memoryDomainImpl.buildHolisticOwnerPortraitSnapshot(); }
   recallOwnerPanoramicForDsh(query = ""): string { return this.memoryDomainImpl.recallOwnerPanoramicForDsh(query); }
   ingestExternalOwnerTurn(turn: { channel: string; userText: string; assistantReply: string }): void { this.memoryDomainImpl.ingestExternalOwnerTurn(turn); }
-  buildOwnerAgentBrief(conversationId?: string, userText?: string): string { return this.memoryDomainImpl.buildOwnerAgentBrief(conversationId, userText); }
+  setPublicBaseUrl(url: string | undefined): void { this.envoyDomainImpl.setPublicBaseUrl(url); }
+  resolvePublicBaseUrl(): string | undefined { return this.envoyDomainImpl.resolvePublicBaseUrl(); }
+  mintOwnerSheet(spec: MicroSheetMintInput): MintedMicroSheet {
+    const publicBaseUrl = this.resolvePublicBaseUrl();
+    return this.microSheets.mintSheet(spec, { ...(publicBaseUrl ? { publicBaseUrl } : {}) });
+  }
+  setWeixinRemainingQuotaProvider(fn: (() => number | undefined) | undefined): void { this.envoyDomainImpl.setWeixinRemainingQuotaProvider(fn); }
+  buildOwnerAgentBrief(conversationId?: string, userText?: string, handoff?: { alreadySaidUtterance?: string; slowBrainFocus?: string }): string {
+    return this.memoryDomainImpl.buildOwnerAgentBrief(conversationId, userText, handoff ?? this.envoyDomainImpl.getSlowBrainHandoff(conversationId));
+  }
 
   comprehendSession(input: ArtifactComprehensionInput): Promise<ArtifactComprehensionResult> { return this.directorDomainImpl.comprehendSession(input); }
   dispatchAntigravity(input: Parameters<StewardDirectorAndEdgeDomain["dispatchAntigravity"]>[0]): Promise<DispatchOutcome> { return this.directorDomainImpl.dispatchAntigravity(input); }
@@ -1429,6 +1401,7 @@ export class SugentStewardHostService {
   unsnoozeDueCommitments(input?: { nowIso?: string; localDateKey?: string }): CommitmentItem[] { return this.opsDomainImpl.unsnoozeDueCommitments(input); }
   collectDueExactOpenCommitments(nowMs?: number, alreadyNotified?: ReadonlySet<string>) { return this.opsDomainImpl.collectDueExactOpenCommitments(nowMs, alreadyNotified); }
   nextCommitmentWakeupAtMs(nowMs?: number): number | undefined { return this.opsDomainImpl.nextCommitmentWakeupAtMs(nowMs); }
+  evaluateOpenLoopsTick(input?: Parameters<StewardOpsAndCommitmentsDomain["evaluateOpenLoopsTick"]>[0]) { return this.opsDomainImpl.evaluateOpenLoopsTick(input); }
   peekPendingOpsCommitmentUpdates(): OpsCommitmentStatusUpdate[] { return this.opsDomainImpl.peekPendingOpsCommitmentUpdates(); }
   ackOpsCommitmentUpdates(ids: readonly string[]): void { this.opsDomainImpl.ackOpsCommitmentUpdates(ids); }
   drainPendingOpsCommitmentUpdates(): OpsCommitmentStatusUpdate[] { return this.opsDomainImpl.drainPendingOpsCommitmentUpdates(); }

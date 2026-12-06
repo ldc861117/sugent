@@ -10,6 +10,7 @@ import { ActivityLine, currentStep, upsertStep } from "../components/activity.js
 import { TaskChip } from "../components/tasks.js";
 import { DeliveredFiles } from "../components/files.js";
 import { GuideChecklist, MediaDemo } from "../components/guide.js";
+import { StewardInlineCard } from "../components/steward-inline-card.js";
 import { api, attachChat, streamChat } from "../lib/api.js";
 import {
   DEFAULT_STOP_REQUEST_TIMEOUT_MS,
@@ -70,7 +71,7 @@ function toItems(messages) {
   return messages.map((m) =>
     m.role === "assistant" && isError(m.content)
       ? { kind: "error", id: "m" + m.id, mid: m.id, text: errText(m.content), at: m.createdAt, steps: m.steps, interim: m.interim, files: m.files }
-      : { kind: "msg", id: "m" + m.id, mid: m.id, role: m.role === "user" ? "user" : "assistant", text: m.content, at: m.createdAt, steps: m.steps, interim: m.interim, files: m.files },
+      : { kind: "msg", id: "m" + m.id, mid: m.id, role: m.role === "user" ? "user" : "assistant", text: m.content, at: m.createdAt, steps: m.steps, interim: m.interim, files: m.files, ...(m.microSheet ? { microSheet: m.microSheet } : {}), ...(m.stewardCard ? { stewardCard: m.stewardCard } : {}) },
   );
 }
 
@@ -90,7 +91,7 @@ function liveItems(t, cards = []) {
   return [
     ...(t.userText ? [{ kind: "msg", id: "u" + t.id, role: "user", text: t.userText, at: t.startedAt, turn: t.id }] : []),
     ...cards.map((c) => ({ ...c, turn: t.id })),
-    ...(t.steered ? [] : [{ kind: "msg", id: "a" + t.id, role: "assistant", text: t.text, interim: t.interim, files: t.files, at: t.startedAt, live: true, startedAt: t.startedAt, activity: t.steps, turn: t.id }]),
+    ...(t.steered ? [] : [{ kind: "msg", id: "a" + t.id, role: "assistant", text: t.text, interim: t.interim, files: t.files, ...(t.microSheet ? { microSheet: t.microSheet } : {}), ...(t.stewardCard ? { stewardCard: t.stewardCard } : {}), at: t.startedAt, live: true, startedAt: t.startedAt, activity: t.steps, turn: t.id }]),
   ];
 }
 
@@ -512,11 +513,22 @@ export function ChatScreen({ bot, isPrimaryBot = false, threadId = "console", mo
           reconnecting: ({ attempt }) => patchLive(liveId, (it) => ({ ...it, reconnecting: attempt })),
           snapshot: (d) => {
             finalText = d.text;
-            patchLive(liveId, (it) => ({ ...it, reconnecting: 0, text: d.text, interim: d.interim || [], files: d.files || [], activity: d.steps, startedAt: d.startedAt }));
+            patchLive(liveId, (it) => ({ ...it, reconnecting: 0, text: d.text, interim: d.interim || [], files: d.files || [], ...(d.microSheet ? { microSheet: d.microSheet } : {}), ...(d.stewardCard ? { stewardCard: d.stewardCard } : {}), activity: d.steps, startedAt: d.startedAt }));
             d.prompts.forEach(card);
             if (d.stopping && mounted.current) {
               setStopping(true);
               armStopSettleGuard(f, DEFAULT_STOP_SETTLE_TIMEOUT_MS);
+            }
+          },
+          microSheet: (d) => patchLive(liveId, (it) => ({ ...it, microSheet: d })),
+          stewardCard: (d) => patchLive(liveId, (it) => ({ ...it, stewardCard: d })),
+          done: (d) => {
+            if (d?.microSheet || d?.stewardCard) {
+              patchLive(liveId, (it) => ({
+                ...it,
+                ...(d.microSheet ? { microSheet: d.microSheet } : {}),
+                ...(d.stewardCard ? { stewardCard: d.stewardCard } : {}),
+              }));
             }
           },
           text: (d) => {
@@ -816,7 +828,7 @@ export function ChatScreen({ bot, isPrimaryBot = false, threadId = "console", mo
             workedMs: Date.now() - it.startedAt,
             enter: true,
           });
-        else if (finalText || it.activity?.length || it.interim?.length || it.files?.length) out.push({ ...it, text: finalText, live: false, workedMs: Date.now() - it.startedAt });
+        else if (finalText || it.activity?.length || it.interim?.length || it.files?.length || it.microSheet || it.stewardCard) out.push({ ...it, text: finalText, live: false, workedMs: Date.now() - it.startedAt });
       }
       return isReset && !isError(finalText) ? out.filter((x) => x.id === liveId) : out;
     });
@@ -1023,6 +1035,7 @@ export function ChatScreen({ bot, isPrimaryBot = false, threadId = "console", mo
             : html`${(it.live || it.workedMs || it.steps) && html`<${WorkLine} live=${it.live} stopping=${it.live && stopping} reconnecting=${it.reconnecting} text=${it.text} startedAt=${it.startedAt} workedMs=${it.workedMs}
                 steps=${it.activity} count=${it.steps} load=${it.mid ? loadActivity(it.mid) : undefined} />`}
               ${shown && html`<div class="msg"><${Markdown} text=${shown} /></div>`}
+              ${(it.microSheet || it.stewardCard) && html`<${StewardInlineCard} card=${it.microSheet || it.stewardCard} onActed=${() => load()} />`}
               ${files(it)}
               ${chips(it)}
               ${!it.live && html`<${MsgActions} text=${shown} at=${it.at} />`}`}

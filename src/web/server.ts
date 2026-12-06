@@ -42,6 +42,8 @@ import {
   isUserWebThreadId,
   webConversationId,
 } from "../sugent/dialog-threads.js";
+import { toMicroSheetSpec, type DecisionBriefItem } from "../sugent/decision-hub.js";
+import type { MintedMicroSheet } from "../sugent/micro-sheet-service.js";
 import { SEARCH_PROVIDERS, normalizeSearxUrl, type SearchProvider } from "../agent/search.js";
 import { ConnectionError } from "../agent/accounts.js";
 import { scopeLabel } from "../agent/memory.js";
@@ -246,6 +248,37 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
   const allowedHosts = () => new Set([`127.0.0.1:${boundPort}`, `localhost:${boundPort}`, `[::1]:${boundPort}`]);
 
   const live = new LiveTurns();
+  const liveMicroSheets = new WeakMap<LiveTurn, MintedMicroSheet>();
+  function enrichPublicMessage(m: Message) {
+    const base = publicMessage(m);
+    try {
+      const rec = app.stewardService.atlas.getKvRecord<{ sheetId?: string }>("web_chat_sheets", `${m.conversationId}:${m.id}`);
+      if (rec?.payload?.sheetId) {
+        const card = app.stewardService.microSheets.getCardPayload(rec.payload.sheetId, app.stewardService.resolvePublicBaseUrl());
+        if (card) return { ...base, microSheet: card };
+      }
+    } catch { /* ignore */ }
+    return base;
+  }
+  function resolveOrMintTurnMicroSheet(
+    convId: string,
+    beforeDecisionIds: ReadonlySet<string>,
+    turnStartMs: number,
+    threadLinkedDecisionId?: string,
+  ): MintedMicroSheet | undefined {
+    const publicBaseUrl = app.stewardService.resolvePublicBaseUrl();
+    const openSheets = app.stewardService.microSheets.listOpenSheets();
+    const recentMinted = openSheets.find((s) => s.audience === "owner_only" && s.createdAtMs >= turnStartMs);
+    if (recentMinted) return app.stewardService.microSheets.getCardPayload(recentMinted.sheetId, publicBaseUrl);
+    const items = app.decisionHub.listDecisions().items;
+    const surfaced =
+      items.find((d) => !beforeDecisionIds.has(d.id) || d.createdAt >= turnStartMs || d.linkedConversationId === convId) ??
+      (threadLinkedDecisionId ? items.find((d) => d.id === threadLinkedDecisionId) : undefined);
+    if (!surfaced) return undefined;
+    const existing = openSheets.find((s) => s.audience === "owner_only" && s.linkedDecisionId === surfaced.id);
+    if (existing) return app.stewardService.microSheets.getCardPayload(existing.sheetId, publicBaseUrl);
+    return app.stewardService.mintOwnerSheet(toMicroSheetSpec(surfaced));
+  }
   type CompanionSignalRecord = {
     kind: string;
     at: number;
@@ -278,6 +311,8 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
 
   async function runLive(t: LiveTurn, ev: InboundEvent, out: ReplySession = t): Promise<void> {
     let err: Error | undefined;
+    const turnStartMs = Date.now();
+    const beforeDecisionIds = new Set(app.decisionHub.listDecisions().items.map((i) => i.id));
     await app.queue.run(`web:${t.botId}:${ev.conversation.id}`, async () => {
       try {
         await app.runtime.handle(ev, out, { signal: t.abort.signal });
@@ -288,7 +323,21 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
     if (err) {
       log.warn("web chat failed", { message: err.message.slice(0, 300) });
       live.end(t, "error", { message: err.message });
-    } else live.end(t, "done", { conversationId: t.conversationId });
+    } else {
+      const meta = ev.channel === "web" ? app.stewardService.dialogThreads.getMeta(t.botId, ev.conversation.id) : undefined;
+      const cardPayload = resolveOrMintTurnMicroSheet(t.conversationId, beforeDecisionIds, turnStartMs, meta?.linkedDecisionId);
+      if (cardPayload) {
+        liveMicroSheets.set(t, cardPayload);
+        t.emit("microSheet", cardPayload);
+        const latest = app.store.listMessages(t.conversationId, 5).filter((m) => m.id > t.afterMessageId && m.role === "assistant").at(-1);
+        if (latest) {
+          try {
+            app.stewardService.atlas.upsertKvRecord("web_chat_sheets", `${t.conversationId}:${latest.id}`, { sheetId: cardPayload.sheet.sheetId }, new Date().toISOString(), false);
+          } catch { /* ignore */ }
+        }
+      }
+      live.end(t, "done", { conversationId: t.conversationId, ...(cardPayload ? { microSheet: cardPayload } : {}) });
+    }
   }
 
   function stopConversation(convId: string): boolean {
@@ -304,7 +353,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
   const usedOpsSsoNonces = new Map<string, number>();
   const DUO_ALLOWED_COMPARTMENTS = new Set(["life_steward", "personal_memory"]);
 
-  function authorized(req: http.IncomingMessage, url: URL, res: http.ServerResponse): boolean {
+  function passesTransportGuards(req: http.IncomingMessage, url: URL, res: http.ServerResponse): boolean {
     const pids = app.agent.childPids();
     if (pids.length && connectionFromPids(req.socket.remotePort, req.socket.localPort, pids)) {
       log.warn("blocked request from agent sandbox", { path: url.pathname });
@@ -315,6 +364,11 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       res.writeHead(421).end("bad host");
       return false;
     }
+    return true;
+  }
+
+  function authorized(req: http.IncomingMessage, url: URL, res: http.ServerResponse): boolean {
+    if (!passesTransportGuards(req, url, res)) return false;
     if (url.pathname.startsWith("/amb/api/steward/edge/")) {
       const bearer = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
       const edgeHdr = String(req.headers["x-sugent-edge-token"] || "").trim();
@@ -2406,7 +2460,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       if (seg.length === 3 && seg[2] === "messages" && m === "GET") {
         const conv = app.store.getConversation(decodeURIComponent(seg[1]));
         if (!conv) throw new HttpError(404, t("web.conversationNotFound"));
-        return send(res, 200, { conversation: conv, messages: app.store.listMessages(conv.id).map(publicMessage), canOpen: !!app.desktop?.openPath });
+        return send(res, 200, { conversation: conv, messages: app.store.listMessages(conv.id).map(enrichPublicMessage), canOpen: !!app.desktop?.openPath });
       }
       if (seg.length === 5 && seg[2] === "messages" && seg[4] === "activity" && m === "GET") {
         return send(res, 200, { steps: app.store.getActivity(decodeURIComponent(seg[1]), Number(seg[3])) });
@@ -2572,13 +2626,29 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         const linkedDecision = meta?.linkedDecisionId
           ? app.decisionHub.resolveLinkedDecisionStatus(meta.linkedDecisionId, meta.linkedDecisionTitle)
           : undefined;
+        const msgs = conv ? app.store.listMessages(conv.id, 200).filter((x) => x.id <= cut).map(enrichPublicMessage) : [];
+        if (linkedDecision?.status === "pending" && linkedDecision.item && msgs.length > 0 && !msgs.some((msg: any) => msg.microSheet || msg.stewardCard)) {
+          const lastAstIdx = msgs.map((x) => x.role).lastIndexOf("assistant");
+          if (lastAstIdx >= 0) {
+            const decItem = linkedDecision.item as DecisionBriefItem;
+            const openSheet = app.stewardService.microSheets.listOpenSheets().find((s) => s.linkedDecisionId === decItem.id);
+            const card = openSheet
+              ? app.stewardService.microSheets.getCardPayload(openSheet.sheetId, app.stewardService.resolvePublicBaseUrl())
+              : toMicroSheetSpec(decItem);
+            msgs[lastAstIdx] = { ...msgs[lastAstIdx]!, ...(openSheet ? { microSheet: card } : { stewardCard: card }) } as any;
+          }
+        }
         return send(res, 200, {
           threadId: resolved.threadId,
           conversationId: resolved.conversationId,
           model: conv?.model ?? "",
-          messages: conv ? app.store.listMessages(conv.id, 200).filter((x) => x.id <= cut).map(publicMessage) : [],
+          messages: msgs,
           pending: app.store.listApprovals({ status: "pending", conversationId: resolved.conversationId, limit: 50 }).map((r) => publicApproval(r, app.store)),
-          live: turns.map((lt) => lt.snapshot()),
+          live: turns.map((lt) => {
+            const snap = lt.snapshot();
+            const ms = liveMicroSheets.get(lt);
+            return ms ? { ...snap, microSheet: ms } : snap;
+          }),
           canOpen: !!app.desktop?.openPath,
           ...(linkedDecision ? { linkedDecision } : {}),
         });
@@ -2593,7 +2663,9 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         const lt = live.get(resolved.conversationId, url.searchParams.get("turn"));
         const out = new SseReply(res);
         if (!lt) return out.end("done", { conversationId: resolved.conversationId, ended: true });
-        out.send("snapshot", lt.snapshot());
+        const snap = lt.snapshot();
+        const ms = liveMicroSheets.get(lt);
+        out.send("snapshot", ms ? { ...snap, microSheet: ms } : snap);
         const off = lt.subscribe((e, d) => (e === "done" || e === "error" ? out.end(e, d) : out.send(e, d)));
         res.on("close", off);
         return;
@@ -2634,7 +2706,8 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         const out = new CollectReply();
         const lt = startLive(id, text || eventText(ev), resolved.threadId);
         await runLive(lt, ev, { apply: async (op) => (await lt.apply(op), await out.apply(op)) });
-        return send(res, 200, { reply: out.text, prompts: out.prompts, files: out.files, threadId: resolved.threadId, conversationId: resolved.conversationId });
+        const ms = liveMicroSheets.get(lt);
+        return send(res, 200, { reply: out.text, prompts: out.prompts, files: out.files, threadId: resolved.threadId, conversationId: resolved.conversationId, ...(ms ? { microSheet: ms } : {}) });
       }
       if (sub === "chat/stream" && m === "POST") {
         const b = await readJson(req, MAX_WEB_CHAT_JSON_BODY_BYTES);
@@ -2988,6 +3061,57 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
     return true;
   }
 
+  async function handleMicroSheetRoutes(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    url: URL,
+    cleanPath: string,
+  ): Promise<boolean> {
+    const match = /^\/s\/([^/]+)(\/act)?$/.exec(cleanPath);
+    if (!match) return false;
+    if (!passesTransportGuards(req, url, res)) return true;
+    let sheetToken: string;
+    try {
+      sheetToken = decodeURIComponent(match[1]!);
+    } catch {
+      send(res, 400, { ok: false, error: "INVALID_TOKEN" });
+      return true;
+    }
+    const m = req.method || "GET";
+    if (!match[2]) {
+      if (m !== "GET" && m !== "HEAD") {
+        res.writeHead(405, { "content-type": "text/plain; charset=utf-8" }).end("method not allowed");
+        return true;
+      }
+      const rendered = app.stewardService.microSheets.renderHtml(sheetToken);
+      res.writeHead(rendered.status, {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+        "x-content-type-options": "nosniff",
+      });
+      res.end(m === "HEAD" ? undefined : rendered.html);
+      return true;
+    }
+    if (m !== "POST") {
+      send(res, 405, { ok: false, error: "METHOD_NOT_ALLOWED" });
+      return true;
+    }
+    const b = await readJson(req, 64_000);
+    const out = await app.stewardService.microSheets.submitAction({
+      token: sheetToken,
+      optionId: String(b?.optionId ?? ""),
+      ...(typeof b?.freeText === "string" ? { freeText: b.freeText } : {}),
+      ...(typeof b?.actorLabel === "string" ? { actorLabel: b.actorLabel } : {}),
+      ...(typeof b?.actorId === "string" ? { actorId: b.actorId } : {}),
+    });
+    const errStatus =
+      out.error === "INVALID_TOKEN" ? 403 : out.error === "EXPIRED" ? 410 : out.error === "NOT_FOUND" ? 404 : out.error === "ALREADY_ACTED" ? 409 : out.error === "RESPONSE_LIMIT_REACHED" ? 429 : 400;
+    send(res, out.ok ? 200 : errStatus, out);
+    return true;
+  }
+
   const server = http.createServer((req, res) => {
     const scope = requestLang(normalizeLang(req.headers["x-amb-lang"]));
     res.once("close", scope.end);
@@ -3014,6 +3138,16 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       handleGeminiConnectedAppRoutes(req, res, url).catch((e) => {
         const status = e instanceof HttpError ? e.status : 400;
         if (!res.headersSent) sendJsonWithCors(res, status, { error: "invalid_request", error_description: (e as Error).message });
+      });
+      return;
+    }
+    if (
+      cleanPath.startsWith("/s/") &&
+      /^\/s\/[^/]+(\/act)?$/.test(cleanPath)
+    ) {
+      handleMicroSheetRoutes(req, res, url, cleanPath).catch((e) => {
+        const status = e instanceof HttpError ? e.status : 400;
+        if (!res.headersSent) send(res, status, { ok: false, error: (e as Error).message });
       });
       return;
     }

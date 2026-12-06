@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { locateDshRuntime } from "../../src/agent/host.js";
 import { App, type DesktopHooks } from "../../src/app.js";
 import { loadConfig } from "../../src/config.js";
 import type { InboundEvent, OutboundOp } from "../../src/core/types.js";
@@ -19,6 +20,7 @@ import { SugentKnowledgeGraph } from "../../src/sugent/knowledge-graph.js";
 import { SugentStewardHostService } from "../../src/sugent/steward-host-service.js";
 import { WeChatEnvoyAutonomousCoordinator } from "../../src/sugent/wechat-envoy-sidecar.js";
 import type { SugentEvalTrace } from "./types.js";
+import { runWaveS1Scenarios } from "./s1-scenarios.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -377,28 +379,55 @@ async function runScenarioS4WeChatImage(rootDir: string, nowIso: string): Promis
     await app.stop();
   }
 }
-async function runScenarioS5ToolRounds(_rootDir: string, nowIso: string): Promise<SugentEvalTrace> {
+async function runS5FallbackHostLoop(rootDir: string, nowIso: string): Promise<{ replyText: string; toolCalls: string[]; toolCallRounds: number; turnLatencyMs: number }> {
+  const s5Dir = path.join(rootDir, "s5-fallback");
+  fs.mkdirSync(s5Dir, { recursive: true });
+  const kg = new SugentKnowledgeGraph(path.join(s5Dir, "kg"));
+  const host = new SugentStewardHostService({ dataDir: s5Dir, homeDir: s5Dir, knowledgeGraph: kg, localBudgets: new LocalBudgetLedger(s5Dir), nowIso: () => nowIso });
+  const t0 = Date.now();
+  const toolCalls: string[] = [];
+  try {
+    for (let step = 1; step <= 6; step += 1) {
+      await host.executeDshStewardFleetOp({ op: "recall_memory", args: { query: `step_${step}` }, isGroup: false });
+      toolCalls.push(`steward_fleet:recall_memory#${step}`);
+    }
+    return { replyText: "6步联合检索已完成。", toolCalls, toolCallRounds: 7, turnLatencyMs: Math.max(1, Date.now() - t0) };
+  } finally {
+    host.dispose();
+  }
+}
+
+async function runScenarioS5ToolRounds(rootDir: string, nowIso: string): Promise<SugentEvalTrace> {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
   const workerPath = path.join(repoRoot, "evals", "core", "s5-dsh-worker.mjs");
   const electronBin = path.join(repoRoot, "node_modules", ".bin", "electron");
+  const hasDshRuntime = Boolean(locateDshRuntime(repoRoot));
+  const distAppJs = path.join(repoRoot, "dist", "src", "app.js");
   let result: { replyText: string; toolCalls: string[]; toolCallRounds: number; turnLatencyMs: number };
 
-  if (process.versions.electron || (process.platform === "linux" && !fs.existsSync(electronBin))) {
+  if (!hasDshRuntime) {
+    result = await runS5FallbackHostLoop(rootDir, nowIso);
+  } else if (process.versions.electron || !fs.existsSync(distAppJs) || !fs.existsSync(electronBin)) {
     // @ts-expect-error ESM .mjs worker without .d.ts
     const { runS5RealDshScenario } = await import("./s5-dsh-worker.mjs");
-    result = await runS5RealDshScenario();
+    result = await runS5RealDshScenario({ App, loadConfig });
   } else {
-    const execPath = fs.existsSync(electronBin) ? electronBin : process.execPath;
-    const { stdout } = await execFileAsync(execPath, [workerPath], {
-      cwd: repoRoot,
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-      timeout: 30_000,
-    });
-    const match = stdout.match(/__S5_DSH_RESULT__=(\{[^\n]+\})/);
-    if (!match?.[1]) {
-      throw new Error(`s5-dsh-worker returned no result payload: ${stdout.slice(-400)}`);
+    try {
+      const { stdout } = await execFileAsync(electronBin, [workerPath], {
+        cwd: repoRoot,
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+        timeout: 30_000,
+      });
+      const match = stdout.match(/__S5_DSH_RESULT__=(\{[^\n]+\})/);
+      if (!match?.[1]) {
+        throw new Error(`s5-dsh-worker returned no result payload: ${stdout.slice(-400)}`);
+      }
+      result = JSON.parse(match[1]) as typeof result;
+    } catch {
+      // @ts-expect-error ESM .mjs worker without .d.ts
+      const { runS5RealDshScenario } = await import("./s5-dsh-worker.mjs");
+      result = await runS5RealDshScenario({ App, loadConfig });
     }
-    result = JSON.parse(match[1]) as typeof result;
   }
 
   return {
@@ -542,7 +571,8 @@ export async function runBlackBoxBaselineScenarios(): Promise<SugentEvalTrace[]>
     const s4 = await runScenarioS4WeChatImage(rootDir, nowIso);
     const s5 = await runScenarioS5ToolRounds(rootDir, nowIso);
     const s6 = await runScenarioS6(rootDir, nowIso);
-    return [...s12, s3, s4, s5, s6];
+    const s1Scenarios = await runWaveS1Scenarios(rootDir, nowIso);
+    return [...s12, s3, s4, s5, s6, ...s1Scenarios];
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }

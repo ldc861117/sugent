@@ -444,4 +444,13 @@ export default {
     },
     dissentDismissLabel: "收到镜像提醒",
   },
+  inlineCard: {
+    kindVerdict: "待拍板",
+    kindDraftReview: "底稿审阅",
+    kindSharedLiaison: "协同便签",
+    kindDigest: "群聊纪要",
+    kindFallback: "幕僚便签",
+    openSheet: "轻便签",
+    freeTextPlaceholder: "补充说明或修改意见（选填）…",
+  },
 };

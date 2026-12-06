@@ -85,7 +85,9 @@ import {
   resolveSugentGatewayConfig,
   resolveUnifiedCausalLedgerDir,
   resolveUnifiedKnowledgeGraphDir,
+  sanitizeStewardVoice,
   selectLightweightEnvoyModel,
+  toVoiceAndSheetPayload,
   type CustomOpenAIMediaProviderConfig,
   type GeminiWeb2ApiProbeResult,
   type OpsStewardVitalSnapshot,
@@ -532,6 +534,7 @@ export class App {
     this.conciergeBridge.attachMindLoop(this.stewardService.mindLoop);
     this.conciergeBridge.attachAtlas(this.stewardService.atlas);
     this.stewardService.dialogThreads.attachStore(this.store);
+    this.stewardService.setWeixinRemainingQuotaProvider(() => this.resolveMinWeixinRemainingQuota());
     this.p2Service.attachStewardshipLedgerPort({
       exportLedger: () => this.stewardService.ledger.exportSnapshotForSync(),
       importLedger: (snap) => this.stewardService.ledger.mergeRemoteSnapshot(snap),
@@ -993,6 +996,20 @@ export class App {
     await this.pullAndExecuteOpsCommands();
   }
 
+  private async pushVoiceAndSheet(
+    payload: { voiceText: string; sheet: Parameters<SugentStewardHostService["mintOwnerSheet"]>[0] },
+    opts?: { urgency?: "normal" | "high" | "urgent"; title?: string },
+  ): Promise<boolean> {
+    const minted = this.stewardService.mintOwnerSheet(payload.sheet);
+    const voice = sanitizeStewardVoice(payload.voiceText);
+    const body = minted.url ? `${voice}\n${minted.url}` : `${voice}\n${minted.offlineTicketText}`;
+    return this.pushToOwner(body, {
+      ...opts,
+      title: opts?.title ?? payload.sheet.title,
+      sheetId: minted.sheet.sheetId,
+    });
+  }
+
   async runStewardPulseTick(input: {
     nowMs?: number;
     forceMorningDrain?: boolean;
@@ -1004,12 +1021,32 @@ export class App {
     await this.syncOpsBridgeTick().catch((e) => log.warn("ops bridge tick failed", { message: (e as Error).message }));
     const autoDigests = await this.stewardService.autoDistillGroupScribeTick({ nowMs: input.nowMs }).catch(() => []);
     if (autoDigests.length > 0 && !this.stewardService.getWorkbench("owner_private").quietHoursActive) {
-      const digestLines = [
-        `【群聊旁听自动提纯 · ${autoDigests.length} 份待审批】`,
-        ...autoDigests.slice(0, 3).map((d) => `- ${d.groupName}: ${d.waitingForCommitments.length + d.iOweCommitments.length} 项待办`),
-      ];
-      await this.pushToOwner(digestLines.join("\n")).catch(() => false);
+      const first = autoDigests[0]!;
+      const totalItems = autoDigests.slice(0, 3).reduce((acc, d) => acc + d.waitingForCommitments.length + d.iOweCommitments.length, 0);
+      await this.pushVoiceAndSheet({
+        voiceText: `刚旁听整理了 ${autoDigests.length} 份群聊纪要，共 ${totalItems} 项待办，点开便签确认就能入账。`,
+        sheet: {
+          kind: "digest",
+          audience: "owner_only",
+          title: `群聊旁听提纯 · ${first.groupName}`,
+          contextBullets: autoDigests.slice(0, 3).map((d) => `${d.groupName}：${d.waitingForCommitments.length + d.iOweCommitments.length} 项待办`),
+          options: [
+            { id: "approve", label: "确认写入账本", tone: "primary" },
+            { id: "dismiss", label: "先忽略", tone: "default" },
+          ],
+          linkedDecisionId: `steward:group-digest:${first.digestId}`,
+        },
+      }).catch(() => false);
     }
+    const quietWhispers = this.stewardService.groupScribe.drainQuietGroupWhispers({ nowMs: input.nowMs });
+    if (quietWhispers.length > 0 && !this.stewardService.getWorkbench("owner_private").quietHoursActive) {
+      for (const w of quietWhispers.slice(0, 3)) {
+        await this.pushToOwner(w.memoText).catch(() => false);
+      }
+    }
+    await this.stewardService
+      .evaluateOpenLoopsTick({ nowMs: input.nowMs })
+      .catch((e) => log.warn("open-loop supervisor tick failed", { message: (e as Error).message }));
     if (input.enableAutonomousTick ?? !process.env.VITEST) {
       await this.stewardService
         .runAutonomousIdleTick({
@@ -1023,30 +1060,43 @@ export class App {
       res.gardener.calibrationCardLines.length > 0 &&
       (!this.stewardService.getWorkbench("owner_private").quietHoursActive || res.gardener.driftReport.urgentTriggered)
     ) {
-      const gLines = ["【记忆园丁周度校准】", ...res.gardener.calibrationCardLines.slice(0, 6)];
-      await this.pushToOwner(gLines.join("\n")).catch(() => false);
+      const summary = sanitizeStewardVoice(res.gardener.calibrationCardLines.slice(0, 4).join("；"));
+      if (summary) await this.pushToOwner(`这周帮你梳理了记忆账本：${summary}`).catch(() => false);
     }
     if (res.morningDrain && res.morningDrain.emitNow.length > 0) {
-      const lines = [
-        `【早间对齐简报 · ${res.dateKey}】`,
-        ...res.morningDrain.emitNow.slice(0, 5).map((c, idx) => `${idx + 1}. ${c.title} — ${c.threeLineBody[0]}`),
-      ];
-      await this.pushToOwner(lines.join("\n")).catch(() => false);
+      for (const cand of res.morningDrain.emitNow.slice(0, 3)) {
+        await this.pushVoiceAndSheet(toVoiceAndSheetPayload(cand)).catch(() => false);
+      }
     }
     if (res.unsnoozedWakeups && res.unsnoozedWakeups.length > 0 && !this.stewardService.getWorkbench("owner_private").quietHoursActive) {
       const morningRefs = new Set((res.morningDrain?.emitNow ?? []).map((c) => c.targetRefId).filter(Boolean));
       const uncovered = res.unsnoozedWakeups.filter((w) => !morningRefs.has(w.id));
       if (uncovered.length > 0) {
-        const wLines = [
-          `【今日到期亲办唤醒 · ${uncovered.length} 项】`,
-          ...uncovered.slice(0, 5).map((w) => `- ${w.summary}（${w.counterpartyOrRef}）\n  办完可回：/done ${w.id.split(":").pop()}`),
-        ];
-        const ok = await this.pushToOwner(wLines.join("\n"), { urgency: "high", title: "今日到期亲办唤醒" }).catch(() => false);
+        const first = uncovered[0]!;
+        const summary = uncovered.slice(0, 3).map((w) => `${w.summary}（${w.counterpartyOrRef}）`).join("；");
+        const ok = await this.pushVoiceAndSheet(
+          {
+            voiceText: `今日到期的事项有 ${uncovered.length} 项：${summary}，办完点一下便签就帮你销账。`,
+            sheet: {
+              kind: "verdict",
+              audience: "owner_only",
+              title: first.summary,
+              contextBullets: uncovered.slice(0, 4).map((w) => `${w.summary}（${w.counterpartyOrRef}）`),
+              options: [
+                { id: "confirm_primary", label: "已办完销账", tone: "primary" },
+                { id: "snooze_topic", label: "先顺延一下", tone: "default" },
+              ],
+              allowFreeText: true,
+              linkedLoopId: first.id,
+            },
+          },
+          { urgency: "high", title: "今日到期亲办唤醒" },
+        ).catch(() => false);
         if (!ok) {
           this.stewardService.recordDeferredOwnerNotice({
             dedupeKey: `todo-unsnooze:${res.dateKey}:${uncovered.map((u) => u.id).join(",")}`,
             title: "今日到期亲办唤醒",
-            summary: wLines.join("\n"),
+            summary,
           });
         }
       }
@@ -1054,16 +1104,31 @@ export class App {
     const allWakeups = [...(res.unsnoozedWakeups ?? []), ...(res.dueExactWakeups ?? [])];
     if (res.dueExactWakeups && res.dueExactWakeups.length > 0) {
       if (!this.stewardService.getWorkbench("owner_private").quietHoursActive) {
-        const eLines = [
-          `【待办准点唤醒 · ${res.dueExactWakeups.length} 项】`,
-          ...res.dueExactWakeups.slice(0, 5).map((w) => `- ${w.summary}（${w.counterpartyOrRef}）\n  办完可回：/done ${w.id.split(":").pop()}`),
-        ];
-        const ok = await this.pushToOwner(eLines.join("\n"), { urgency: "high", title: "待办准点唤醒" }).catch(() => false);
+        const first = res.dueExactWakeups[0]!;
+        const summary = res.dueExactWakeups.slice(0, 3).map((w) => `${w.summary}（${w.counterpartyOrRef}）`).join("；");
+        const ok = await this.pushVoiceAndSheet(
+          {
+            voiceText: `到点提醒你办这件：${summary}，搞定后点一下便签就行。`,
+            sheet: {
+              kind: "verdict",
+              audience: "owner_only",
+              title: first.summary,
+              contextBullets: res.dueExactWakeups.slice(0, 4).map((w) => `${w.summary}（${w.counterpartyOrRef}）`),
+              options: [
+                { id: "confirm_primary", label: "已办完销账", tone: "primary" },
+                { id: "snooze_topic", label: "先顺延一下", tone: "default" },
+              ],
+              allowFreeText: true,
+              linkedLoopId: first.id,
+            },
+          },
+          { urgency: "high", title: "待办准点唤醒" },
+        ).catch(() => false);
         if (!ok) {
           this.stewardService.recordDeferredOwnerNotice({
             dedupeKey: `todo-exact:${res.dateKey}:${res.dueExactWakeups.map((u) => u.id).join(",")}`,
             title: "待办准点唤醒",
-            summary: eLines.join("\n"),
+            summary,
           });
         }
       } else {
@@ -1085,20 +1150,14 @@ export class App {
       }
     }
     if (res.boundaryDrain && res.boundaryDrain.emitNow.length > 0) {
-      const lines = [
-        "【心流间隙待办汇总】",
-        ...res.boundaryDrain.emitNow.slice(0, 5).map((c, idx) => `${idx + 1}. ${c.title} — ${c.threeLineBody[0]}`),
-      ];
-      await this.pushToOwner(lines.join("\n")).catch(() => false);
+      for (const cand of res.boundaryDrain.emitNow.slice(0, 3)) {
+        await this.pushVoiceAndSheet(toVoiceAndSheetPayload(cand)).catch(() => false);
+      }
     }
     if (!res.morningDrain?.emitNow.length && res.scan.emitNow.length > 0) {
       const urgent = res.scan.emitNow.filter((c) => c.urgency === "urgent");
-      if (urgent.length > 0) {
-        const lines = [
-          "【幕僚高优提醒】",
-          ...urgent.slice(0, 3).map((c) => `- ${c.title}：${c.threeLineBody[0]}`),
-        ];
-        await this.pushToOwner(lines.join("\n"), { urgency: "urgent", title: "幕僚高优提醒" }).catch(() => false);
+      for (const cand of urgent.slice(0, 2)) {
+        await this.pushVoiceAndSheet(toVoiceAndSheetPayload(cand), { urgency: "urgent", title: "幕僚高优提醒" }).catch(() => false);
       }
     }
     this.pulseScheduler?.notifyWakeupChanged();
@@ -1563,7 +1622,7 @@ export class App {
     return account;
   }
 
-  private mirrorOwnerMessageToWebConsole(text: string): boolean {
+  private mirrorOwnerMessageToWebConsole(text: string, sheetId?: string): boolean {
     if (this.opts.noWeb) return false;
     const botId = this.store.listBots()[0]?.id || "default";
     const conv = this.store.getConversation(`${botId}:web:console`);
@@ -1575,6 +1634,14 @@ export class App {
     }
     this.lastMirrorPush = { sig, atMs: nowMs };
     this.store.addMessage(conv.id, "assistant", text);
+    if (sheetId) {
+      const latest = this.store.listMessages(conv.id, 1).at(-1);
+      if (latest) {
+        try {
+          this.stewardService.atlas.upsertKvRecord("web_chat_sheets", `${conv.id}:${latest.id}`, { sheetId }, new Date(nowMs).toISOString(), false);
+        } catch { /* ignore */ }
+      }
+    }
     let notes: string[] = [];
     try {
       notes = JSON.parse(this.store.getKV(`task-notes:${conv.id}`) || "[]");
@@ -1588,7 +1655,7 @@ export class App {
 
   async pushToOwner(
     text: string,
-    opts?: { urgency?: "normal" | "high" | "urgent"; title?: string; skipWebMirror?: boolean },
+    opts?: { urgency?: "normal" | "high" | "urgent"; title?: string; skipWebMirror?: boolean; sheetId?: string },
   ): Promise<boolean> {
     const urgency = opts?.urgency ?? "normal";
     const firstLine = text.split("\n")[0]?.replace(/^【|】$/g, "").trim() || "幕僚提醒";
@@ -1690,10 +1757,23 @@ export class App {
         log.warn("push to owner failed", { account: key, message: (e as Error).message.slice(0, 200) });
       }
     }
-    if (!opts?.skipWebMirror && this.mirrorOwnerMessageToWebConsole(text)) {
+    if (!opts?.skipWebMirror && this.mirrorOwnerMessageToWebConsole(text, opts?.sheetId)) {
       deliveredOrHeld = true;
     }
     return deliveredOrHeld;
+  }
+
+  private resolveMinWeixinRemainingQuota(): number | undefined {
+    let minRemaining: number | undefined;
+    for (const [, ch] of this.channels) {
+      if (ch?.weixin && typeof ch.weixin.ownerQuotaSnapshot === "function") {
+        const snap = ch.weixin.ownerQuotaSnapshot();
+        if (typeof snap.remaining === "number" && Number.isFinite(snap.remaining)) {
+          minRemaining = minRemaining === undefined ? snap.remaining : Math.min(minRemaining, snap.remaining);
+        }
+      }
+    }
+    return minRemaining;
   }
 
   async setBotBudget(botId: string, budget: BotSettings["budget"]): Promise<Bot> {

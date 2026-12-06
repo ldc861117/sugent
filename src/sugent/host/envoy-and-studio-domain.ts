@@ -4,6 +4,8 @@ import type { AirTokenOpsToolInput } from "../airtoken-ops-bridge.js";
 import type { AvatarEyeStyle, AvatarMotionPersonality } from "../avatar-rig.js";
 import type { PoseSheetLayoutMode } from "../avatar-pose-rig.js";
 import type { AvatarStudioState } from "../avatar-studio.js";
+import { assertZeroCanaryLeak } from "../cognitive-membrane.js";
+import { enforceOutboundGuardrails } from "../concierge-guardrails.js";
 import type { GroupScribeDigestCard } from "../group-chat-scribe.js";
 import {
   buildOfflineLedgerDigest,
@@ -12,12 +14,31 @@ import {
   type PowerGuardStatus,
 } from "../offline-digest-and-power-guard.js";
 import type { OpsPublicConciergeDecision, OpsPublicConciergeItem, OpsTopicSparkSourceKind, OpsTopicSparkTargetKind } from "../ops-bridge-client.js";
+import { extractSecretWithholdingDirectives } from "../panoramic-confidant.js";
+import { matchActiveDuoProtectedWindow } from "../proactive-cadence.js";
+import {
+  HotReflexCortex,
+  TurnBurstAggregator,
+  completeChatCompletionText,
+  sanitizeStewardVoice,
+  type FastReflexJsonCompleter,
+  type HotReflexCapsule,
+  type TurnBurstBatch,
+} from "../reflex-cortex.js";
+import type { MicroSheetService } from "../micro-sheet-service.js";
 import {
   isWeChatEnvoyOwner,
+  scrubEnvoyOutboundText,
+  type EnvoyFreeSlotResult,
+  type EnvoyPeerCircle,
   type EnvoyPeerSession,
+  type EnvoySharedSheetMinter,
+  type ManagedGroupProfile,
   type WeChatEnvoyActionableInboundEvent,
   type WeChatEnvoyDmPolicy,
+  type WeChatEnvoyGroupAutoClaimedEvent,
   type WeChatEnvoyGroupPolicy,
+  type WeChatEnvoyInboundMessage,
   type WeChatEnvoyPollCycleResult,
   type WeChatEnvoyPoller,
 } from "../wechat-envoy-sidecar.js";
@@ -29,8 +50,104 @@ import {
 } from "../weixin-quota-and-briefing.js";
 import type { StewardHostCoreContext } from "./types.js";
 
+export interface EnvoyS1Deps {
+  microSheets?: MicroSheetService;
+  resolvePublicBaseUrl?: () => string | undefined;
+  assembleOwnerCapsule?: (opts?: { recentEcho?: HotReflexCapsule["immediateEcho"] }) => HotReflexCapsule;
+  setPendingSlowBrainHandoff?: (key: string, handoff: { alreadySaidUtterance?: string; slowBrainFocus?: string } | undefined) => void;
+  getWeixinRemainingQuota?: () => number | undefined;
+  recordOwnerStewardTurn?: (turn: { channel: string; role: "user" | "assistant"; content: string }) => void;
+  ingestOwnerTurn?: (turn: { channel: string; userText: string; assistantReply: string }) => void;
+  completeFastJson?: FastReflexJsonCompleter;
+  burstDebounceMs?: number;
+}
+
+function isMediaOrForwardEnvoyMessage(msg: WeChatEnvoyInboundMessage): boolean {
+  const raw = msg.rawPayload ?? {};
+  if (raw.hasMedia || raw.isForwarded || raw.forwarded || raw.mediaType) return true;
+  if (Array.isArray(raw.attachments) && raw.attachments.length > 0) return true;
+  const mt = String(raw.msgType ?? raw.type ?? "").toLowerCase();
+  if (mt === "image" || mt === "video" || mt === "voice" || mt === "file" || mt === "forward") return true;
+  return /\[(?:图片|语音|视频|文件|合并转发|聊天记录)\]|合并转发的聊天记录/.test(msg.text);
+}
+
 export class StewardEnvoyAndStudioDomain {
-  constructor(private readonly ctx: StewardHostCoreContext) {}
+  private readonly ownerBurstAggregator: TurnBurstAggregator;
+  private readonly pendingBatchWaiters = new Map<string, { promise: Promise<void>; resolve: () => void }>();
+  private readonly lastOwnerReplyAtMsByChat = new Map<string, number>();
+  private readonly pendingSlowBrainHandoffs = new Map<string, { alreadySaidUtterance?: string; slowBrainFocus?: string }>();
+  private publicBaseUrlOverride?: string;
+  private weixinRemainingQuotaProvider?: () => number | undefined;
+
+  constructor(
+    private readonly ctx: StewardHostCoreContext,
+    private readonly s1Deps?: EnvoyS1Deps,
+  ) {
+    const rawDebounce =
+      s1Deps?.burstDebounceMs ??
+      Number(ctx.opts.wechatEnvoyEnv?.SUGENT_WECHAT_ENVOY_DEBOUNCE_MS ?? process.env.SUGENT_WECHAT_ENVOY_DEBOUNCE_MS);
+    const debounceMs = Number.isFinite(rawDebounce) && rawDebounce >= 0 ? rawDebounce : 2000;
+    this.ownerBurstAggregator = new TurnBurstAggregator({
+      debounceMs,
+      onFlush: (batch) => this.flushOwnerBurstBatch(batch),
+    });
+  }
+
+  setPublicBaseUrl(url: string | undefined): void {
+    this.publicBaseUrlOverride = url?.trim() ? url.trim().replace(/\/+$/, "") : undefined;
+  }
+
+  resolvePublicBaseUrl(): string | undefined {
+    if (this.s1Deps?.resolvePublicBaseUrl) return this.s1Deps.resolvePublicBaseUrl();
+    const raw = this.publicBaseUrlOverride || this.ctx.opts.wechatEnvoyEnv?.SUGENT_PUBLIC_URL || process.env.SUGENT_PUBLIC_URL || "";
+    return raw.trim().replace(/\/+$/, "") || undefined;
+  }
+
+  setWeixinRemainingQuotaProvider(fn: (() => number | undefined) | undefined): void {
+    this.weixinRemainingQuotaProvider = fn;
+  }
+
+  getSlowBrainHandoff(conversationId?: string) {
+    return (
+      this.pendingSlowBrainHandoffs.get(conversationId ?? "") ??
+      this.pendingSlowBrainHandoffs.get(conversationId?.split(":").pop() ?? "")
+    );
+  }
+
+  mintSharedLiaisonSheet: EnvoySharedSheetMinter = (req) => {
+    const ms = this.s1Deps?.microSheets;
+    if (!ms) return undefined;
+    const targetId = req.groupId || req.peerId || "";
+    const canaryTokens = this.recallWeChatEnvoyPeerContext(targetId).canaryTokens;
+    const publicBaseUrl = this.resolvePublicBaseUrl();
+    const safeTitle = scrubEnvoyOutboundText(req.title, canaryTokens).text || "协同确认单";
+    const safeSub = req.subtitle ? scrubEnvoyOutboundText(req.subtitle, canaryTokens).text : undefined;
+    const safeBullets = req.contextBullets.map((b) => scrubEnvoyOutboundText(b, canaryTokens).text).filter(Boolean);
+    const safeOpts = req.options.map((o) => ({ ...o, label: scrubEnvoyOutboundText(o.label, canaryTokens).text || o.label }));
+    try {
+      const minted = ms.mintSheet(
+        {
+          kind: "shared_liaison",
+          audience: "external_shared",
+          title: safeTitle,
+          ...(safeSub ? { subtitle: safeSub } : {}),
+          contextBullets: safeBullets.length ? safeBullets : ["协同事项确认"],
+          options: safeOpts,
+          allowFreeText: true,
+        },
+        { canaryTokens, ...(publicBaseUrl ? { publicBaseUrl } : {}) },
+      );
+      return { sheetId: minted.sheet.sheetId, ...(minted.url ? { url: minted.url } : {}), fallbackText: minted.offlineTicketText };
+    } catch {
+      return undefined;
+    }
+  };
+
+  dispose(): void {
+    this.ownerBurstAggregator.dispose();
+    for (const w of this.pendingBatchWaiters.values()) w.resolve();
+    this.pendingBatchWaiters.clear();
+  }
 
   setPowerGuardMode(mode: PowerGuardMode, durationMs?: number): PowerGuardStatus {
     return this.ctx.powerGuard.enable(mode, durationMs !== undefined ? { durationMs } : undefined);
@@ -95,8 +212,63 @@ export class StewardEnvoyAndStudioDomain {
     }
   }
 
+  collectOwnerPrivateCanaryTokens(excludePeerId?: string): string[] {
+    if (this.ctx.opts.conciergeBridge) {
+      return Array.from(
+        new Set([
+          ...this.ctx.opts.conciergeBridge.collectOwnerPrivateCanaryTokens(excludePeerId),
+          ...this.ctx.memoryDomain().collectConfidentialCanaryTokens(),
+        ]),
+      );
+    }
+    const tokens = new Set<string>(this.ctx.memoryDomain().collectConfidentialCanaryTokens());
+    const snap = this.ctx.ledger.snapshotForCaller("owner_private");
+    const add = (raw: string | undefined, min = 3) => {
+      const c = String(raw ?? "").trim();
+      if (c.length >= min && c !== excludePeerId) tokens.add(c);
+    };
+    const addText = (t: string | undefined) => {
+      if (!t) return;
+      for (const tok of t.match(/[A-Za-z0-9_]{5,}/g) ?? []) {
+        if (/[A-Z_]/.test(tok) || /\d/.test(tok)) add(tok, 4);
+      }
+      for (const p of t.match(/(?:\/Users\/|\/home\/|[A-Za-z]:\\)[^\s"'，。；;)]+/g) ?? []) add(p, 4);
+      for (const m of t.matchAll(/「([^」]{4,})」/g)) add(m[1], 4);
+    };
+    for (const gr of snap.guardrails) {
+      addText(gr.statement);
+      addText(gr.evidenceSource);
+      for (const sec of extractSecretWithholdingDirectives(gr.statement)) {
+        add(sec.secretCore, 3);
+        for (const tok of sec.canaryTokens) add(tok, 3);
+      }
+      if (gr.kind !== "soft_taste" || gr.partition === "personal_life") add(gr.statement, 4);
+    }
+    for (const g of snap.goals) { add(g.title, 4); addText(`${g.title} ${g.northStarCriterion}`); }
+    for (const r of snap.resources) {
+      if (r.localUriOrPath) add(r.localUriOrPath, 4);
+      if (r.partition === "personal_life") add(r.title, 4);
+      addText(r.title);
+    }
+    for (const c of snap.commitments) {
+      if (c.partition !== "cowork_shared") { add(c.summary, 4); addText(`${c.summary} ${c.counterpartyOrRef}`); }
+    }
+    for (const rel of snap.relationships) {
+      if (rel.id !== excludePeerId && rel.id !== `rel:${excludePeerId}` && rel.name !== excludePeerId) {
+        addText([rel.name, ...rel.taboos, ...rel.preferences, ...rel.openFavors].join(" "));
+      }
+    }
+    try {
+      const life = this.ctx.atlas.recallStereoscopic("", { planes: ["owner_life"], callerPrincipals: ["sugent_self", "owner:M"], maxNodes: 30 });
+      for (const n of life.nodes) { add(n.name, 4); addText(`${n.name} ${n.summary}`); }
+    } catch { /* ignore */ }
+    for (const l of this.ctx.mindLoop.getCalibratedLessons(20, { surfaces: ["im_owner", "duo_mediator", "steward_hub", "coding_orchestrator"] })) addText(l);
+    return Array.from(tokens);
+  }
+
   recallWeChatEnvoyPeerContext(peerId: string): {
     peerBrief: string;
+    peerCircle: EnvoyPeerCircle;
     preferences: string[];
     taboos: string[];
     canaryTokens: string[];
@@ -107,15 +279,132 @@ export class StewardEnvoyAndStudioDomain {
     const peerBrief = rel
       ? `${rel.name}${rel.roleTag ? `（${rel.roleTag}）` : ""}`
       : "暂无历史建档记录（首次来访联系人）";
-    const canaryTokens = this.ctx.opts.conciergeBridge
-      ? this.ctx.opts.conciergeBridge.collectOwnerPrivateCanaryTokens(peerId)
-      : [];
+    const peerCircle: EnvoyPeerCircle = rel
+      ? rel.trustTier === "L3_shadow_autonomous" || rel.partition === "personal_life" || /(?:好友|朋友|老友|铁哥们|闺蜜|家人|熟人|friend)/i.test(rel.roleTag ?? "")
+        ? "trusted_friend"
+        : rel.trustTier === "L2_suspend_approval"
+          ? "regular_collaborator"
+          : "formal_counterparty"
+      : "stranger";
     return {
       peerBrief,
+      peerCircle,
       preferences: rel?.preferences ? [...rel.preferences] : [],
       taboos: rel?.taboos ? [...rel.taboos] : [],
-      canaryTokens,
+      canaryTokens: this.collectOwnerPrivateCanaryTokens(peerId),
     };
+  }
+
+  async resolveOwnerFreeSlot(req: {
+    peerId: string;
+    peerName: string;
+    requestedText: string;
+    isProgressCheck: boolean;
+  }): Promise<EnvoyFreeSlotResult | undefined> {
+    const snap = this.ctx.ledger.snapshotForCaller("owner_private");
+    const canaries = this.collectOwnerPrivateCanaryTokens(req.peerId);
+    if (req.isProgressCheck) {
+      const safeCommit = snap.commitments.find(
+        (c) =>
+          c.partition === "cowork_shared" &&
+          c.summary &&
+          (c.counterpartyOrRef.toLowerCase().includes(req.peerName.toLowerCase()) ||
+            c.summary.split(/\s+/).some((w) => w.length >= 2 && req.requestedText.includes(w))),
+      );
+      if (safeCommit) {
+        const scrubbed = scrubEnvoyOutboundText(`${safeCommit.summary}（${safeCommit.status === "closed" ? "已完成" : "推进中"}）`, canaries).text;
+        try {
+          assertZeroCanaryLeak(scrubbed, canaries);
+          return { available: true, publicProgressNote: scrubbed };
+        } catch {
+          return undefined;
+        }
+      }
+      return undefined;
+    }
+    const nowMs = Date.parse(this.ctx.nowIsoFn()) || Date.now();
+    const inDuo = matchActiveDuoProtectedWindow(new Date(nowMs).toISOString(), this.ctx.memoryDomain().getOwnerDuoAnchors()).active;
+    const busySoon = snap.commitments.some(
+      (c) => c.status === "open" && c.dueAt && Math.abs(Date.parse(c.dueAt) - nowMs) <= 2 * 3_600_000,
+    );
+    const dayHint = /(周[一二三四五六日末]|明天|后天|今晚|下午|晚上)/.exec(req.requestedText)?.[1];
+    const slotLabel = busySoon || inDuo ? "明天下午 3 点半" : dayHint ? `${dayHint}有空档` : "明天下午 3 点";
+    return { available: !(busySoon || inDuo), slotLabel };
+  }
+
+  tryHandleOwnerGroupModeReply(text: string): { handled: boolean; reply?: string; profile?: ManagedGroupProfile } {
+    const clean = String(text ?? "").trim();
+    if (!clean) return { handled: false };
+    const modeMatch = /^(?:把|将)?(?:「([^」]{1,48})」)?(?:这?个?群|群聊)?\s*(?:按|设为|切换?为|改成?)?\s*(外部项目|项目群|工作群|external_project|熟人约局|熟人局|friends_liaison)(?:群)?(?:来管)?[。！!~\s]*$/i.exec(clean);
+    if (!modeMatch) return { handled: false };
+    const groupQuery = modeMatch[1]?.trim();
+    const rawMode = modeMatch[2]!.toLowerCase();
+    const etiquetteMode: ManagedGroupProfile["etiquetteMode"] =
+      rawMode === "external_project" || rawMode === "外部项目" || rawMode === "项目群" || rawMode === "工作群"
+        ? "external_project"
+        : "friends_liaison";
+    const all = this.ctx.wechatEnvoyPoller.listManagedGroups().sort((a, b) => Date.parse(b.updatedAtIso) - Date.parse(a.updatedAtIso));
+    const target = groupQuery
+      ? all.find((g) => g.groupId === groupQuery || g.groupName.toLowerCase().includes(groupQuery.toLowerCase()))
+      : all.find((g) => g.claimState === "auto_claimed_by_owner") ?? all[0];
+    if (!target) return { handled: false };
+    const updated = this.ctx.wechatEnvoyPoller.setManagedGroupMode(target.groupId, etiquetteMode, "owner_confirmed");
+    if (!updated) return { handled: false };
+    const label = etiquetteMode === "external_project" ? "外部项目" : "熟人约局";
+    return { handled: true, profile: updated, reply: `好嘞，「${updated.groupName}」已切换为「${label}」模式。` };
+  }
+
+  async handleWeChatEnvoyAutoClaimed(ev: WeChatEnvoyGroupAutoClaimedEvent): Promise<void> {
+    this.ctx.groupScribe.allowGroup(ev.profile.groupId);
+    this.ctx.groupScribe.recordGroupMessage({
+      groupId: ev.profile.groupId,
+      groupName: ev.profile.groupName,
+      messageId: ev.triggerMessage.messageId,
+      senderId: ev.triggerMessage.senderId,
+      senderName: ev.triggerMessage.senderName,
+      content: ev.triggerMessage.text,
+      createdAtMs: ev.triggerMessage.timestampMs,
+    });
+    if (ev.shouldGreetInGroup && ev.greetingText) {
+      const canaryTokens = this.collectOwnerPrivateCanaryTokens(ev.profile.groupId);
+      const ownerName = this.ctx.opts.conciergeBridge?.getStatus().ownerDisplayName || this.ctx.opts.wechatEnvoyEnv?.SUGENT_OWNER_DISPLAY_NAME || "东辰";
+      const guard = enforceOutboundGuardrails({
+        mode: "owner_approved_proxy",
+        chatType: "group",
+        peerId: ev.profile.groupId,
+        ownerDisplayName: ownerName,
+        body: scrubEnvoyOutboundText(ev.greetingText, canaryTokens).text,
+        crossPeerCanaryTokens: canaryTokens,
+        allowControlledGroupSummonReply: true,
+      });
+      if (guard.allowed && guard.finalBody) {
+        await this.ctx.wechatEnvoyClient.sendMessage({ chatId: ev.profile.groupId, text: guard.finalBody });
+      }
+    }
+    if (ev.ownerDmPrompt) {
+      await this.notifyOwnerFromWeChatEnvoy(ev.ownerDmPrompt, false);
+    }
+  }
+
+  handleWeChatEnvoySilentGroupMessage(m: WeChatEnvoyInboundMessage): void {
+    if (this.ctx.wechatEnvoyPoller.getManagedGroup(m.chatId)) this.ctx.groupScribe.allowGroup(m.chatId);
+    this.ctx.groupScribe.recordGroupMessage({
+      groupId: m.chatId,
+      messageId: m.messageId,
+      senderId: m.senderId,
+      senderName: m.senderName,
+      content: m.text,
+      createdAtMs: m.timestampMs,
+    });
+  }
+
+  async dispatchWeChatEnvoyPollerInbound(ev: WeChatEnvoyActionableInboundEvent): Promise<void> {
+    const isOwnerDm = !ev.message.isGroup && (ev.isOwnerDm || this.isWeChatEnvoyOwnerPeer(ev.message.senderId || ev.message.chatId));
+    if (isOwnerDm) {
+      void this.handleWeChatEnvoyInbound(ev).catch(() => undefined);
+      return;
+    }
+    await this.handleWeChatEnvoyInbound(ev);
   }
 
   async handleWeChatEnvoyInbound(ev: WeChatEnvoyActionableInboundEvent): Promise<void> {
@@ -133,32 +422,207 @@ export class StewardEnvoyAndStudioDomain {
         await this.ctx.wechatEnvoyClient.sendMessage({ chatId: msg.chatId, text: preview, isOwnerRecipient: true });
         return;
       }
-      let replyText: string | undefined;
-      if (this.ctx.opts.onOwnerWeChatEnvoyMessage) {
-        replyText = await this.ctx.opts.onOwnerWeChatEnvoyMessage({
-          senderId: msg.senderId,
-          senderName: msg.senderName,
-          chatId: msg.chatId,
-          text: msg.text,
-        });
+      const sessionKey = `wechat_envoy:owner:${msg.chatId}`;
+      let waiter = this.pendingBatchWaiters.get(sessionKey);
+      if (!waiter) {
+        let resolveFn!: () => void;
+        const promise = new Promise<void>((resolve) => { resolveFn = resolve; });
+        waiter = { promise, resolve: resolveFn };
+        this.pendingBatchWaiters.set(sessionKey, waiter);
       }
-      if (!replyText) {
-        const out = await this.ctx.converse({ text: msg.text, callerDomain: "owner_private", channel: "weixin" });
-        replyText = out.reply;
-      }
-      if (replyText?.trim()) {
-        await this.ctx.wechatEnvoyClient.sendMessage({ chatId: msg.chatId, text: replyText.trim(), isOwnerRecipient: true });
-      }
+      this.ownerBurstAggregator.push({
+        sessionKey,
+        channel: "wechat_envoy",
+        peerId: msg.chatId,
+        isGroup: false,
+        id: msg.messageId,
+        senderId: msg.senderId,
+        senderName: msg.senderName,
+        text: msg.text,
+        atMs: msg.timestampMs,
+        hasMediaOrForward: isMediaOrForwardEnvoyMessage(msg),
+      });
+      await waiter.promise;
       return;
     }
-    if (msg.isGroup && this.ctx.opts.conciergeBridge) {
-      await this.ctx.opts.conciergeBridge.ingestWeChatEnvoyEvent(ev);
+    if (msg.isGroup) {
+      const profile = ev.managedGroup ?? this.ctx.wechatEnvoyPoller.getManagedGroup(msg.chatId);
+      if (!profile && this.ctx.opts.conciergeBridge?.getStatus().enabled) {
+        await this.ctx.opts.conciergeBridge.ingestWeChatEnvoyEvent(ev);
+        return;
+      }
+      if (profile || this.ctx.wechatEnvoyPoller.getConfig().allowedGroupIds.includes(msg.chatId)) {
+        this.ctx.groupScribe.allowGroup(msg.chatId);
+      }
+      this.ctx.groupScribe.recordGroupMessage({
+        groupId: msg.chatId,
+        ...(profile?.groupName ? { groupName: profile.groupName } : {}),
+        messageId: msg.messageId,
+        senderId: msg.senderId,
+        senderName: msg.senderName,
+        content: msg.text,
+        createdAtMs: msg.timestampMs,
+      });
+      const groupAirSnapshot = this.ctx.groupScribe.getGroupAirSnapshot(msg.chatId, 40);
+      const canaryTokens = this.recallWeChatEnvoyPeerContext(msg.chatId).canaryTokens;
+      await this.ctx.wechatEnvoyCoordinator.handleGroupSummonInbound({
+        message: msg,
+        ...(profile ? { profile } : {}),
+        ...(ev.isOwnerSender ? { isOwnerSender: true } : {}),
+        groupAirSnapshot,
+        canaryTokens,
+      });
       return;
     }
     await this.ctx.wechatEnvoyCoordinator.handleExternalInbound({
       message: msg,
       sealedFilePath: ev.envelope.absoluteFilePath,
     });
+  }
+
+  private buildFastReflexCompleter(): FastReflexJsonCompleter | undefined {
+    if (this.s1Deps?.completeFastJson) return this.s1Deps.completeFastJson;
+    const ep = this.ctx.resolveLiveRoleEndpoint("assessor");
+    const fetchFn = this.ctx.opts.llmFetch ?? globalThis.fetch;
+    if (!ep?.baseUrl || !ep.apiKey || typeof fetchFn !== "function") return undefined;
+    return ({ system, user, signal }) =>
+      completeChatCompletionText({ baseUrl: ep.baseUrl, apiKey: ep.apiKey, model: ep.model, system, user, temperature: 0.1, fetchFn, signal });
+  }
+
+  private async flushOwnerBurstBatch(batch: TurnBurstBatch): Promise<void> {
+    const waiter = this.pendingBatchWaiters.get(batch.sessionKey);
+    this.pendingBatchWaiters.delete(batch.sessionKey);
+    try {
+      await this.processOwnerBurstBatch(batch);
+    } finally {
+      waiter?.resolve();
+    }
+  }
+
+  private async processOwnerBurstBatch(batch: TurnBurstBatch): Promise<void> {
+    const chatId = batch.peerId;
+    const lastMsg = batch.messages[batch.messages.length - 1];
+    const senderId = lastMsg?.senderId || chatId;
+    const senderName = lastMsg?.senderName || "Owner";
+    const text = batch.mergedText || lastMsg?.text || "";
+    const groupModeRes = this.tryHandleOwnerGroupModeReply(text);
+    if (groupModeRes.handled && groupModeRes.reply) {
+      await this.ctx.wechatEnvoyClient.sendMessage({ chatId, text: groupModeRes.reply, isOwnerRecipient: true });
+      this.lastOwnerReplyAtMsByChat.set(chatId, Date.now());
+      this.s1Deps?.ingestOwnerTurn?.({ channel: "wechat_envoy", userText: text, assistantReply: groupModeRes.reply });
+      return;
+    }
+    const capsule =
+      this.s1Deps?.assembleOwnerCapsule?.() ??
+      HotReflexCortex.assembleCapsule({
+        scope: "owner_dm",
+        displayName: senderName,
+        immediateEcho: this.ctx.getRecentStewardTurns().slice(-4).map((t) => ({ role: t.role, text: t.content })),
+      });
+    const decision = await HotReflexCortex.evaluateReflex({
+      batch,
+      capsule,
+      completeFastJson: this.buildFastReflexCompleter(),
+      lastAssistantReplyAtMs: this.lastOwnerReplyAtMsByChat.get(chatId),
+    });
+
+    if (decision.mode === "silent_ack") {
+      this.s1Deps?.recordOwnerStewardTurn?.({ channel: "wechat_envoy", role: "user", content: text });
+      return;
+    }
+    if (decision.mode === "reflex_done") {
+      const b1 = sanitizeStewardVoice(decision.utterance ?? "");
+      if (b1) {
+        await this.ctx.wechatEnvoyClient.sendMessage({ chatId, text: b1, isOwnerRecipient: true });
+        this.lastOwnerReplyAtMsByChat.set(chatId, Date.now());
+        this.s1Deps?.ingestOwnerTurn?.({ channel: "wechat_envoy", userText: text, assistantReply: b1 });
+      }
+      return;
+    }
+
+    const remainingQuota = (this.s1Deps?.getWeixinRemainingQuota ?? this.weixinRemainingQuotaProvider)?.();
+    const lowQuotaMerge = remainingQuota !== undefined && remainingQuota < 4;
+    const rawB1 = sanitizeStewardVoice(decision.utterance ?? "");
+    let sentCount = 0;
+    let alreadySaid = "";
+    if (!lowQuotaMerge && rawB1) {
+      await this.ctx.wechatEnvoyClient.sendMessage({ chatId, text: rawB1, isOwnerRecipient: true });
+      this.lastOwnerReplyAtMsByChat.set(chatId, Date.now());
+      sentCount = 1;
+      alreadySaid = rawB1;
+    }
+    await this.runOwnerSlowBrainAndDeliver({ chatId, senderId, senderName, text, alreadySaid, slowBrainFocus: decision.slowBrainFocus, lowQuotaMerge, sentCount, fallbackB1: rawB1 });
+  }
+
+  private async runOwnerSlowBrainAndDeliver(params: {
+    chatId: string;
+    senderId: string;
+    senderName: string;
+    text: string;
+    alreadySaid: string;
+    slowBrainFocus?: string;
+    lowQuotaMerge: boolean;
+    sentCount: number;
+    fallbackB1: string;
+  }): Promise<void> {
+    const peerKey = params.senderId || params.chatId;
+    const convKey = `default:wechat_envoy:${peerKey}`;
+    const handoff = {
+      ...(params.alreadySaid ? { alreadySaidUtterance: params.alreadySaid } : {}),
+      ...(params.slowBrainFocus ? { slowBrainFocus: params.slowBrainFocus } : {}),
+    };
+    if (this.s1Deps?.setPendingSlowBrainHandoff) {
+      this.s1Deps.setPendingSlowBrainHandoff(convKey, handoff);
+      this.s1Deps.setPendingSlowBrainHandoff(peerKey, handoff);
+    } else {
+      this.pendingSlowBrainHandoffs.set(convKey, handoff);
+      this.pendingSlowBrainHandoffs.set(peerKey, handoff);
+    }
+    const hub = this.ctx.getDecisionHub();
+    const beforeDecisionIds = new Set(hub?.listDecisions().items.map((i) => i.id) ?? []);
+    const turnStartMs = Date.now();
+    let replyText: string | undefined;
+    try {
+      if (this.ctx.opts.onOwnerWeChatEnvoyMessage) {
+        replyText = await this.ctx.opts.onOwnerWeChatEnvoyMessage({
+          senderId: params.senderId,
+          senderName: params.senderName,
+          chatId: params.chatId,
+          text: params.text,
+        });
+      }
+      if (!replyText) {
+        const out = await this.ctx.converse({ text: params.text, callerDomain: "owner_private", channel: "weixin" });
+        replyText = out.reply;
+      }
+    } finally {
+      if (this.s1Deps?.setPendingSlowBrainHandoff) {
+        this.s1Deps.setPendingSlowBrainHandoff(convKey, undefined);
+        this.s1Deps.setPendingSlowBrainHandoff(peerKey, undefined);
+      } else {
+        this.pendingSlowBrainHandoffs.delete(convKey);
+        this.pendingSlowBrainHandoffs.delete(peerKey);
+      }
+    }
+
+    const b2 = sanitizeStewardVoice(replyText ?? "");
+    let b3 = "";
+    const microSheets = this.s1Deps?.microSheets;
+    if (hub && microSheets) {
+      const surfaced = hub.listDecisions().items.find((it) => !beforeDecisionIds.has(it.id) || it.createdAt >= turnStartMs);
+      if (surfaced) {
+        const publicBaseUrl = this.resolvePublicBaseUrl();
+        const minted = microSheets.mintSheet(hub.toMicroSheetSpec(surfaced), { ...(publicBaseUrl ? { publicBaseUrl } : {}) });
+        b3 = minted.url ? `${minted.sheet.title}：${minted.url}` : minted.offlineTicketText;
+      }
+    }
+    const bubbles = params.lowQuotaMerge
+      ? [[b2, b3].filter(Boolean).join("\n") || params.fallbackB1].filter(Boolean)
+      : [b2, b3].filter((x) => Boolean(x && x.trim())).slice(0, Math.max(0, 3 - params.sentCount));
+    for (const bubble of bubbles) {
+      await this.ctx.wechatEnvoyClient.sendMessage({ chatId: params.chatId, text: bubble, isOwnerRecipient: true });
+      this.lastOwnerReplyAtMsByChat.set(params.chatId, Date.now());
+    }
   }
 
   getWeChatEnvoyOverview(): {
@@ -263,6 +727,7 @@ export class StewardEnvoyAndStudioDomain {
       | "approve_digest"
       | "dismiss_digest"
       | "update_allowlist"
+      | "set_group_mode"
       | "reply_public_visitor";
     peerQuery?: string;
     directive?: string;
@@ -270,6 +735,7 @@ export class StewardEnvoyAndStudioDomain {
     groupId?: string;
     groupName?: string;
     projectKey?: string;
+    etiquetteMode?: ManagedGroupProfile["etiquetteMode"];
     digestId?: string;
     addGroupId?: string;
     removeGroupId?: string;
@@ -329,6 +795,14 @@ export class StewardEnvoyAndStudioDomain {
           ...(input.removeDmPeerId ? { removeDmPeerId: input.removeDmPeerId } : {}),
         }),
       };
+    }
+
+    if (input.action === "set_group_mode") {
+      const gid = String(input.groupId ?? "").trim() || this.ctx.wechatEnvoyPoller.listManagedGroups()[0]?.groupId || "";
+      const mode = input.etiquetteMode === "external_project" ? "external_project" : "friends_liaison";
+      const updated = gid ? this.ctx.wechatEnvoyPoller.setManagedGroupMode(gid, mode, "owner_confirmed") : undefined;
+      if (!updated) return { ok: false, errorCode: "GROUP_NOT_FOUND", message: "未找到需要切换礼仪模式的托管群聊。" };
+      return { ok: true, managedGroup: updated };
     }
 
     if (input.action === "reply_public_visitor") {

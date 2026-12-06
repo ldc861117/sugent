@@ -6,6 +6,7 @@ import type { Attention, AttentionItem, AttentionKind } from "../tasks/attention
 import type { TaskService } from "../tasks/service.js";
 import type { ConciergeChannelBridge } from "./concierge-channel-bridge.js";
 import type { WebDialogThreadRegistry, WebDialogThreadView } from "./dialog-threads.js";
+import type { MicroSheetKind, MicroSheetMintInput, MicroSheetOption } from "./micro-sheet-service.js";
 import type { SugentStewardHostService } from "./steward-host-service.js";
 
 export type DecisionCategory =
@@ -648,7 +649,7 @@ export class SugentDecisionHub {
         },
         options,
         ...(linked ? { linkedThreadId: linked.threadId, linkedConversationId: linked.conversationId } : {}),
-        metadata: { gateId: esc.gateId },
+        metadata: { gateId: esc.gateId, optionActions: esc.optionActions },
       });
     }
 
@@ -858,7 +859,10 @@ export class SugentDecisionHub {
   getDecisionById(decisionId: string): DecisionBriefItem | undefined {
     const cleanId = String(decisionId ?? "").trim();
     if (!cleanId) return undefined;
-    const hit = this.listDecisionsLight().find((x) => x.id === cleanId);
+    const light = this.listDecisionsLight();
+    const hit =
+      light.find((x) => x.id === cleanId) ??
+      (!cleanId.startsWith("steward:") ? light.find((x) => x.id === `steward:autonomy:${cleanId}`) : undefined);
     if (!hit) return undefined;
     const ctx = this.recallContextAndGuardrails(`${hit.title} ${hit.summary}`);
     return {
@@ -987,7 +991,7 @@ export class SugentDecisionHub {
         nextStateHint: allow ? "任务/对话已恢复推进" : "等待智能体调整方案",
       };
     }
-    if ((actionId === "answer" || actionId.startsWith("answer:")) && item.approvalId) {
+    if ((actionId === "answer" || actionId.startsWith("answer:") || actionId === "custom") && item.approvalId) {
       let ok = false;
       const customText = String(input.text ?? "").trim();
       if (Array.isArray(input.answers)) {
@@ -1076,7 +1080,7 @@ export class SugentDecisionHub {
       let cmd = "";
       if (actionId === "send_a" || actionId === "approve") cmd = `/send A ${meta.cardId} ${meta.confirmHashA}`;
       else if (actionId === "send_b") cmd = `/send B ${meta.cardId} ${meta.confirmHashB}`;
-      else if (actionId === "edit" && customText) cmd = `/edit ${meta.cardId} ${customText}`;
+      else if ((actionId === "edit" || actionId === "custom") && customText) cmd = `/edit ${meta.cardId} ${customText}`;
       else if (actionId === "confirm_edit" && meta.confirmHashEdit) cmd = `/confirm ${meta.cardId} ${meta.confirmHashEdit}`;
       else if (actionId === "ignore" || actionId === "deny" || actionId === "dismiss") cmd = `/ignore ${meta.cardId}`;
       if (!cmd) return { ok: false, resultSummary: "缺少有效草稿或确认参数。" };
@@ -1141,8 +1145,17 @@ export class SugentDecisionHub {
   ): Promise<{ ok: boolean; resultSummary: string; nextStateHint?: string }> {
     const meta = (item.metadata ?? {}) as Record<string, any>;
     if (item.category === "autonomy") {
-      const idx = /^opt_(\d+)$/.exec(actionId)?.[1];
-      const replyText = customText || idx || (actionId === "dismiss" || actionId === "deny" ? "3" : "1");
+      const idxStr = /^(?:opt|option)_(\d+)$/.exec(actionId)?.[1];
+      const optionActions = Array.isArray(meta.optionActions) ? (meta.optionActions as Array<{ kind?: string }>) : [];
+      const kindIdx = optionActions.findIndex((a) => a?.kind === actionId);
+      const replyText =
+        customText ||
+        idxStr ||
+        (kindIdx >= 0 ? String(kindIdx + 1) : "") ||
+        (actionId === "dismiss" || actionId === "deny" || actionId === "halt_cooldown_7d" ? "3" : actionId === "opt_1" || actionId === "approve" ? "1" : "");
+      if (!replyText) {
+        return { ok: false, resultSummary: `不支持的自驱请缨操作：${actionId}` };
+      }
       const res = await this.deps.stewardService.autonomousLoop.resolveEscalationReply({
         gateId: String(meta.gateId),
         replyText,
@@ -1241,4 +1254,59 @@ export class SugentDecisionHub {
     }
     return "";
   }
+
+  toMicroSheetSpec(item: DecisionBriefItem): MicroSheetMintInput {
+    return toMicroSheetSpec(item);
+  }
+}
+
+/**
+ * 将 DecisionBriefItem 转换为 MicroSheetService.mintSheet 所需的轻便签输入规格。
+ */
+export function toMicroSheetSpec(item: DecisionBriefItem): MicroSheetMintInput {
+  const kind: MicroSheetKind =
+    item.category === "group_digest"
+      ? "digest"
+      : item.category === "concierge" || item.category === "ag_pause"
+        ? "draft_review"
+        : "verdict";
+
+  const rawBullets = [
+    item.summary,
+    ...(item.whyAndOrigin?.stepsTaken ?? []),
+    ...(item.contextAndGuardrails?.relatedFacts ?? []),
+    ...(item.contextAndGuardrails?.guardrails ?? []),
+  ];
+  const seen = new Set<string>();
+  const contextBullets: string[] = [];
+  for (const raw of rawBullets) {
+    const clean = clip(raw, 180);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    contextBullets.push(clean);
+    if (contextBullets.length >= 6) break;
+  }
+
+  const options: MicroSheetOption[] = (item.options ?? []).map((o) => ({
+    id: o.actionId,
+    label: o.label,
+    tone: o.variant ?? (o.recommended ? "primary" : "default"),
+    ...(o.consequencePreview ? { consequenceHint: o.consequencePreview } : {}),
+  }));
+
+  const loopId = typeof item.metadata?.loopId === "string" ? item.metadata.loopId : undefined;
+  const detail = item.whyAndOrigin?.detailText ? String(item.whyAndOrigin.detailText).trim() : "";
+
+  return {
+    kind,
+    audience: "owner_only",
+    title: item.title,
+    ...(item.whyAndOrigin?.triggerSource ? { subtitle: item.whyAndOrigin.triggerSource } : {}),
+    contextBullets,
+    ...(detail && detail !== item.summary ? { draftOrDiffBody: detail } : {}),
+    options,
+    ...(item.allowCustomInput ? { allowFreeText: true } : {}),
+    ...(loopId ? { linkedLoopId: loopId } : {}),
+    linkedDecisionId: item.id,
+  };
 }
