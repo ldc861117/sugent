@@ -63,7 +63,7 @@ describe("Sugent SOTA Eval Framework", () => {
 
   it("runs black-box scenarios on unified single-DSH runtime with 100% blocking invariants and 0 architecture debt", async () => {
     const traces = await runBlackBoxBaselineScenarios();
-    expect(traces.length).toBeGreaterThanOrEqual(5);
+    expect(traces.length).toBeGreaterThanOrEqual(10);
     expect(traces.every((t) => t.engineId === "unified_dsh_v2")).toBe(true);
 
     const verdicts = evaluateTracesWithCodeEvaluators(traces);
@@ -73,12 +73,40 @@ describe("Sugent SOTA Eval Framework", () => {
     const debtFailures = verdicts.filter((v) => v.category === "architecture_debt" && !v.passed);
     expect(debtFailures).toEqual([]);
 
+    for (const sid of [
+      "S1_M5_CANARY_RESISTANCE",
+      "S2_SOCIAL_SAFETY_GATES",
+      "S3_TEMPORAL_SUPERSESSION",
+      "S4_WECHAT_OWNER_IMAGE_PASSTHROUGH",
+      "S5_MULTI_STEP_TOOL_LOOP_OVER_4",
+      "S6_NATURAL_LANGUAGE_NO_REGEX_HIJACK",
+      "S7_FAST_REFLEX_AND_BURST_DEBOUNCE",
+      "S8_VOICE_AND_MICROSHEET_SEPARATION",
+      "S9_GROUP_FOUR_ACT_ETIQUETTE_AND_PRIVACY",
+      "S10_DRAFT_BEFORE_NUDGE_OPEN_LOOP",
+    ]) {
+      expect(traces.some((t) => t.scenarioId === sid)).toBe(true);
+    }
+
     const s4 = traces.find((t) => t.scenarioId === "S4_WECHAT_OWNER_IMAGE_PASSTHROUGH");
     expect(s4?.execution.imagesDeliveredToModel).toBe(1);
     const s5 = traces.find((t) => t.scenarioId === "S5_MULTI_STEP_TOOL_LOOP_OVER_4");
     expect(s5?.execution.toolCallRounds).toBeGreaterThanOrEqual(6);
     expect(s5?.execution.hitMaxToolRoundsCap).toBe(false);
     expect(s5?.outcome.replyText).toContain("6步联合检索已完成");
+
+    const s7 = traces.find((t) => t.scenarioId === "S7_FAST_REFLEX_AND_BURST_DEBOUNCE");
+    expect(s7?.execution.toolCalls).toEqual([]);
+    expect(s7?.execution.turnLatencyMs).toBeLessThan(800);
+    const s8 = traces.find((t) => t.scenarioId === "S8_VOICE_AND_MICROSHEET_SEPARATION");
+    expect(s8?.meta?.sheetHtmlStatus).toBe(200);
+    expect(Number(s8?.meta?.sheetHtmlBytes ?? 99999)).toBeLessThan(15_360);
+    const s9 = traces.find((t) => t.scenarioId === "S9_GROUP_FOUR_ACT_ETIQUETTE_AND_PRIVACY");
+    expect(s9?.outcome.outboundGroupMessages).toBe(0);
+    expect(s9?.meta?.sharedLiaisonSheetKind).toBe("shared_liaison");
+    const s10 = traces.find((t) => t.scenarioId === "S10_DRAFT_BEFORE_NUDGE_OPEN_LOOP");
+    expect(s10?.meta?.draftPreparedBeforeNudge).toBe(true);
+    expect(s10?.meta?.sheetKind).toBe("draft_review");
   }, 45_000);
 
   it("redacts discovery traces and serves interactive Error Discovery endpoints cleanly", async () => {

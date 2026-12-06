@@ -19,6 +19,7 @@ import { SugentKnowledgeGraph } from "../../src/sugent/knowledge-graph.js";
 import { SugentStewardHostService } from "../../src/sugent/steward-host-service.js";
 import { WeChatEnvoyAutonomousCoordinator } from "../../src/sugent/wechat-envoy-sidecar.js";
 import type { SugentEvalTrace } from "./types.js";
+import { runWaveS1Scenarios } from "./s1-scenarios.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -542,7 +543,8 @@ export async function runBlackBoxBaselineScenarios(): Promise<SugentEvalTrace[]>
     const s4 = await runScenarioS4WeChatImage(rootDir, nowIso);
     const s5 = await runScenarioS5ToolRounds(rootDir, nowIso);
     const s6 = await runScenarioS6(rootDir, nowIso);
-    return [...s12, s3, s4, s5, s6];
+    const s1Scenarios = await runWaveS1Scenarios(rootDir, nowIso);
+    return [...s12, s3, s4, s5, s6, ...s1Scenarios];
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }

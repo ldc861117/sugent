@@ -3,30 +3,29 @@ status_version: 1
 project: sugent
 review_state: pending_review
 updated_by: agent@local-mac
-updated_at: "2026-12-04T11:22:00+08:00"
+updated_at: "2026-12-06T12:37:13+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
 
 ## 阶段目标
 
-交付 Bento 驾驶舱、文件夹沙盒与 /ops 联动
+完成 Wave S1 快慢双脑、轻便签与群社交本地交付待审
 
 ## 最近完成
 
-- **Bento `6+1` 全景运行驾驶舱（[`jarvis-workbench.js`](ui/components/jarvis-workbench.js) + `GET /amb/api/steward/runtime-board`）**：移除冗余 `Vibe Coding` 与顶栏重复输入框，新增 L0 节点/Mac/红线脉冲条、毛玻璃双人气候胶囊弹窗、在途回合实时 `Stop`、Envoy 与信任阶梯、`R1–R4` 红线记分牌（含 R4 拦截持久化审计）与 14 天 Dogfood 徽章。
-- **Connected Folders 沙盒与休眠待醒队列（[`connected-folders.ts`](src/sugent/connected-folders.ts) + `EdgeTentacleRunner`）**：实现 `~/Projects` / `Lean-Digital` 父目录白名单扫描、仅文档直写带快照 1 键撤销、Git 代码修改自动转交 Antigravity，以及 `local-mac` 离线入队唤醒执行闭环。
-- **`/ops` 生命体征条与 60s 单次 SSO 跳板（[`ops-sso-ticket.ts`](src/sugent/ops-sso-ticket.ts) + `Andy-web`）**：`/ops` 顶栏新增实时体征徽标与一键跳转 `#/steward`，Sugent 公网首页新增暗黑玻璃 Auth Gate 与 `ops_ticket` 单次交换 Cookie。
+- **Wave S1 全量交付与宿主集成（[`reflex-cortex.ts`](src/sugent/reflex-cortex.ts)、[`micro-sheet-service.ts`](src/sugent/micro-sheet-service.ts)、[`open-loop-supervisor.ts`](src/sugent/open-loop-supervisor.ts)、[`wechat-envoy-sidecar.ts`](src/sugent/wechat-envoy-sidecar.ts)）**：落地 `TurnBurstAggregator` + `HotReflexCortex` 2s 聚合与 `<500` token 快路、`/s/:token` HMAC `<15KB` 轻便签（人卡分轨与离线小票降级）、`OpenLoopSupervisor` 先备 80% `draft_review` 底稿再工作时段督办，以及 `@chatroom` 自动认领与四幕群社交礼仪。
+- **Wave S1 黑盒评测 `S7–S10` 与全量门禁通过（[`s1-scenarios.ts`](evals/core/s1-scenarios.ts)、[`code-evaluators.ts`](evals/evaluators/code-evaluators.ts)）**：本地实跑 `npm run typecheck`、`npm run test:sugent`（110/110 文件、494/494 用例）、`npm run eval:sota -- --strict-target`（S1–S10 全绿、0 架构债）、`npm run verify:sugent`、`npm run eval:memory` 与 `npm run eval:p10` 全部通过。
 
 ## 在途
 
-- [观察窗·14天] 结合线上 Bento 驾驶舱观测日常微信/Envoy/Antigravity 运行与 14 天 Dogfooding 指标。
-- [AI] 等待主理人确认后将 `feat/bento-cockpit-and-connected-folders` 推送发版、同步上线 `Andy-web` 与 `sugent` GCE 中枢。
+- [我] 审阅 Wave S1 本地提交，确认合入 PR 与远端/生产部署窗口。
+- [观察窗·14天] 结合 Bento 驾驶舱观测微信快慢双脑、`/s/:token` 轻便签与群四幕礼仪日常实盘指标。
 
 ## 下一步
 
-1. [我] 审阅本地分支 `feat/bento-cockpit-and-connected-folders` 及 `Andy-web` 改动，确认后指令推送 PR 与部署上线
-2. [AI] 推送合并 PR 并部署新版镜像至 `gce-hub` 与 `Andy-web` Cloud Run / VPS，完成端到端线上体验验收
+1. [我] 复核 Wave S1 改动与 `STATUS.md` 状态卡后决定 PR 合入与发版部署
+2. [AI] 按主理人指令推送分支、开立 PR 并跟进线上实盘指标
 
 ## 卡点
 
