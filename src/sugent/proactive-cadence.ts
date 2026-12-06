@@ -1023,3 +1023,128 @@ export function collectGoalStagnationUnblock(
   }
   return results;
 }
+
+export interface DualTrackSheetOption {
+  id: string;
+  label: string;
+  tone?: "primary" | "default" | "danger";
+  consequenceHint?: string;
+}
+
+export interface DualTrackSheetPayload {
+  kind: "verdict" | "draft_review" | "digest";
+  audience: "owner_only";
+  title: string;
+  subtitle?: string;
+  contextBullets: string[];
+  options: DualTrackSheetOption[];
+  allowFreeText?: boolean;
+  linkedLoopId?: string;
+  linkedDecisionId?: string;
+}
+
+export interface DualTrackVoiceAndSheetPayload {
+  voiceText: string;
+  sheet: DualTrackSheetPayload;
+}
+
+export interface EscalationDualTrackInput {
+  gateId?: string;
+  headerTag?: string;
+  taskTitle?: string;
+  question: string;
+  options: readonly string[];
+  optionActions?: readonly { kind: string }[];
+}
+
+function stripVoiceArtifacts(raw: string | undefined): string {
+  return String(raw ?? "")
+    .replace(/【[^】]{1,32}】\s*/g, "")
+    .replace(/(?:^|\n)\s*[1-3]\.\s*/g, " ")
+    .replace(/(?:[|｜]\s*)?(?:直接)?回复?\s*1\s*\/\s*2\s*\/\s*3/g, "")
+    .replace(/\b(?:pauseId|ecmd-[a-zA-Z0-9_-]+|loop:[a-zA-Z0-9_:-]+|aesc_[a-zA-Z0-9_-]+)\b/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractOptionsFromCadenceLine(candidate: ProactiveCandidate): DualTrackSheetOption[] {
+  const raw = candidate.threeLineBody[2] ?? "";
+  const m = /回复\s*1\s*([^，,。|｜]+)[，,、\s]*(?:或)?\s*回复\s*2\s*([^，,。|｜]+)/.exec(raw);
+  if (m?.[1] && m?.[2]) {
+    return [
+      { id: "confirm_primary", label: compactLine(m[1], 44), tone: "primary" },
+      { id: "defer_or_adjust", label: compactLine(m[2], 44), tone: "default" },
+    ];
+  }
+  if (candidate.kind === "curiosity_whisper") {
+    return [
+      { id: "deep_dive", label: "深挖展开信源简报", tone: "primary" },
+      { id: "dismiss_whisper", label: "先略过，保持 7 天自动清理", tone: "default" },
+    ];
+  }
+  return [
+    { id: "confirm_primary", label: "确认推进处理", tone: "primary" },
+    { id: "snooze_topic", label: "延后提醒窗口", tone: "default" },
+  ];
+}
+
+export function toVoiceAndSheetPayload(
+  input: ProactiveCandidate | EscalationDualTrackInput,
+): DualTrackVoiceAndSheetPayload {
+  if ("threeLineBody" in input) {
+    const line1 = stripVoiceArtifacts(input.threeLineBody[0]);
+    const line2 = stripVoiceArtifacts(input.threeLineBody[1]);
+    const cleanTitle = stripVoiceArtifacts(input.title).replace(/^💡\s*/, "");
+    const voiceText = stripVoiceArtifacts(
+      `${line1}。${line2 && line2 !== "-" ? `${line2}，` : ""}详情和选项我放便签里了，你方便时点一下就行。`,
+    );
+    const bullets = [line1, line2].filter((b) => Boolean(b && b !== "-"));
+    return {
+      voiceText,
+      sheet: {
+        kind:
+          input.kind === "periodic_calibration" || input.kind === "curiosity_whisper"
+            ? "digest"
+            : "verdict",
+        audience: "owner_only",
+        title: cleanTitle || "主动伴行确认",
+        contextBullets: bullets.length > 0 ? bullets : [cleanTitle || "待确认事项"],
+        options: extractOptionsFromCadenceLine(input),
+        allowFreeText: true,
+        ...(input.targetRefId ? { linkedLoopId: input.targetRefId } : {}),
+      },
+    };
+  }
+
+  const cleanHeader = stripVoiceArtifacts(input.headerTag);
+  const cleanTask = stripVoiceArtifacts(input.taskTitle);
+  const cleanQuestion = stripVoiceArtifacts(input.question);
+  const title = cleanTask || cleanHeader || "需要你拍板";
+  const voiceText = stripVoiceArtifacts(
+    cleanTask
+      ? `「${cleanTask}」这边需要你拍个板：${cleanQuestion} 选项我放便签里了，点一下我就接着推。`
+      : `${cleanQuestion} 选项我放便签里了，你方便时点一下就行。`,
+  );
+  const options: DualTrackSheetOption[] = input.options.map((rawLabel, idx) => {
+    const actionKind = input.optionActions?.[idx]?.kind;
+    const cleanLabel = stripVoiceArtifacts(rawLabel);
+    const id = actionKind || `option_${idx + 1}`;
+    const tone: DualTrackSheetOption["tone"] =
+      idx === 0 ? "primary" : actionKind === "halt_cooldown_7d" ? "danger" : "default";
+    return { id, label: cleanLabel, tone };
+  });
+
+  return {
+    voiceText,
+    sheet: {
+      kind: "verdict",
+      audience: "owner_only",
+      title,
+      ...(cleanHeader && cleanHeader !== title ? { subtitle: cleanHeader } : {}),
+      contextBullets: [cleanQuestion].filter(Boolean),
+      options,
+      allowFreeText: true,
+      ...(input.gateId ? { linkedDecisionId: input.gateId } : {}),
+    },
+  };
+}
