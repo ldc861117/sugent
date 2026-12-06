@@ -130,6 +130,32 @@ export interface DismissDigestResult {
   digest: GroupScribeDigestCard;
 }
 
+export interface GroupAirCues {
+  timeCues: string[];
+  placeCues: string[];
+  amountCues: string[];
+  taskCues: string[];
+}
+
+export interface GroupAirSnapshot {
+  groupId: string;
+  groupName: string;
+  messageCount: number;
+  messages: RecordedGroupMessage[];
+  cues: GroupAirCues;
+  summaryText: string;
+}
+
+export interface QuietGroupWhisper {
+  groupId: string;
+  groupName: string;
+  newMessageCount: number;
+  lastMessageAtIso: string;
+  silentMinutes: number;
+  commitments: Array<{ kind: "i_owe" | "waiting_for"; summary: string; dueHint?: string }>;
+  memoText: string;
+}
+
 export interface GroupChatScribeOptions {
   dataDir: string;
   atlas?: import("./stereoscopic-atlas.js").AtlasKvStorePort;
@@ -146,6 +172,7 @@ interface PersistedGroupState {
   groupName: string;
   messages: RecordedGroupMessage[];
   seenMessageIds: string[];
+  lastWhisperedMessageId?: string;
 }
 
 interface PersistedScribeState {
@@ -240,7 +267,7 @@ const PREFERENCE_CUE_PATTERN =
   /(?:务必先|一定要先|必须先|请务必|只接受|只看|只认|只收|偏好|更倾向于?|倾向于|习惯先?|沟通时最好|汇报时最好|汇报前务必|统一用|一律用|格式要求)/;
 
 const ACTION_VERB_PATTERN =
-  /(?:发给?|发送|发出|发群里|发出来|同步|提交|整理|确认|核对|对齐|安排|补齐|补充|更新|汇总|交付|提供|输出|拉会|跟进|搞定|完成|落实|评审|敲定|批复|签字|盖章|给到|发一版)/;
+  /(?:发给?|发送|发出|发群里|发出来|发定位|发地址|同步|提交|整理|确认|核对|对齐|安排|补齐|补充|更新|汇总|交付|提供|输出|拉会|跟进|搞定|完成|落实|评审|敲定|批复|签字|盖章|给到|发一版|订位|订座|订包厢|订好|订一下|买单|垫付|约一下|算一下|AA一下|碰一下)/;
 
 const REQUEST_TO_OWNER_CUE_PATTERN = /(?:麻烦|劳烦|请|拜托|辛苦|需要|烦请|还得请)/;
 
@@ -250,6 +277,46 @@ function extractDueHint(clause: string): string | undefined {
     if (m?.[0]) return m[0].trim();
   }
   return undefined;
+}
+
+function extractGroupAirCues(messages: readonly RecordedGroupMessage[]): GroupAirCues {
+  const timeCues: string[] = [];
+  const placeCues: string[] = [];
+  const amountCues: string[] = [];
+  const taskCues: string[] = [];
+  const seen = { time: new Set<string>(), place: new Set<string>(), amount: new Set<string>(), task: new Set<string>() };
+  const addCue = (bucket: string[], s: Set<string>, val: string) => {
+    const clean = val.trim();
+    if (clean && !s.has(clean)) {
+      s.add(clean);
+      bucket.push(clean);
+    }
+  };
+  const placeRe = /(?:在([^\s，。！？,!?]{2,16}?)(?:吃|聚|见|开会|碰头|集合|喝|聊|订)|(?:老地方|会议室|咖啡厅|星巴克|万象城|静安大悦城|大悦城|包厢|茶室|餐厅|火锅店?|腾讯会议|飞书会议))/g;
+  const amountRe = /(?:(?:¥|￥|RMB|USD|\$)\s*\d+(?:[.,]\d+)?|\d+(?:\.\d+)?\s*(?:万元|万|元|块钱|块))/gi;
+  const clockRe = /\d{1,2}(?::\d{2}|点半|点\d{1,2}分?|点)/g;
+
+  for (const msg of messages) {
+    const clauses = msg.content.split(/[。\n；;！？!?]+/).map((c) => c.trim()).filter(Boolean);
+    for (const clause of clauses) {
+      for (const re of DUE_HINT_PATTERNS) {
+        const m = re.exec(clause);
+        if (m?.[0]) addCue(timeCues, seen.time, m[0]);
+      }
+      for (const m of clause.matchAll(clockRe)) addCue(timeCues, seen.time, m[0]);
+      for (const m of clause.matchAll(placeRe)) addCue(placeCues, seen.place, m[1] || m[0]);
+      for (const m of clause.matchAll(amountRe)) addCue(amountCues, seen.amount, m[0]);
+      if (ACTION_VERB_PATTERN.test(clause) || /\bAA\b/i.test(clause)) {
+        addCue(taskCues, seen.task, `${msg.senderName}: ${clause.slice(0, 60)}`);
+      }
+    }
+  }
+  return {
+    timeCues: timeCues.slice(0, 12),
+    placeCues: placeCues.slice(0, 12),
+    amountCues: amountCues.slice(0, 12),
+    taskCues: taskCues.slice(0, 12),
+  };
 }
 
 function escapeRegExp(s: string): string {
@@ -439,6 +506,11 @@ export class GroupChatScribe {
     if (clean) this.whitelistedGroups.add(clean);
   }
 
+  /** Dynamically allow a claimed group for silent rolling air capture. */
+  allowGroup(groupId: string): void {
+    this.addWhitelistedGroup(groupId);
+  }
+
   removeWhitelistedGroup(groupId: string): boolean {
     return this.whitelistedGroups.delete(groupId.trim());
   }
@@ -459,6 +531,9 @@ export class GroupChatScribe {
         groupName: gState.groupName || gid,
         messages: Array.isArray(gState.messages) ? gState.messages : [],
         seenMessageIds: Array.isArray(gState.seenMessageIds) ? gState.seenMessageIds : [],
+        ...(typeof gState.lastWhisperedMessageId === "string"
+          ? { lastWhisperedMessageId: gState.lastWhisperedMessageId }
+          : {}),
       });
     }
     for (const d of parsed.digests ?? []) {
@@ -504,6 +579,11 @@ export class GroupChatScribe {
     if (!this.atlasOnly) {
       writeAtomicJson600(this.statePath, payload);
     }
+  }
+
+  /** Alias for `recordGroupMessage` used by dynamically claimed group observers. */
+  recordMessage(input: RecordGroupMessageInput): RecordGroupMessageResult {
+    return this.recordGroupMessage(input);
   }
 
   recordGroupMessage(input: RecordGroupMessageInput): RecordGroupMessageResult {
@@ -582,6 +662,89 @@ export class GroupChatScribe {
       ? gState.messages.filter((m) => !m.archivedAtIso)
       : gState.messages;
     return list.map((m) => ({ ...m }));
+  }
+
+  /** Act 2: Return recent sanitized messages + extracted time/place/amount/task cues silently. */
+  getGroupAirSnapshot(groupId: string, maxMessages = 40): GroupAirSnapshot {
+    const cleanId = groupId.trim();
+    const gState = this.groups.get(cleanId);
+    const limit = Math.max(1, Math.trunc(maxMessages));
+    const recent = (gState?.messages ?? []).slice(-limit).map((m) => ({ ...m }));
+    const cues = extractGroupAirCues(recent);
+    const groupName = gState?.groupName ?? cleanId;
+    const parts = [
+      cues.timeCues.length ? `时间:${cues.timeCues.slice(0, 2).join("/")}` : "",
+      cues.placeCues.length ? `地点:${cues.placeCues.slice(0, 2).join("/")}` : "",
+      cues.taskCues.length ? `事项:${cues.taskCues.length}条` : "",
+    ].filter(Boolean);
+    return {
+      groupId: cleanId,
+      groupName,
+      messageCount: recent.length,
+      messages: recent,
+      cues,
+      summaryText: parts.length ? `${groupName}近期聊到 ${parts.join(" · ")}` : `${groupName}近期消息 ${recent.length} 条`,
+    };
+  }
+
+  /** Act 4: Emit 1-line private owner memos after >=15min silence following >=4 new messages with owner commitments. */
+  drainQuietGroupWhispers(opts?: {
+    nowMs?: number;
+    minSilentMs?: number;
+    minNewMessages?: number;
+    ownerAliases?: readonly string[];
+  }): QuietGroupWhisper[] {
+    const minSilentMs = opts?.minSilentMs ?? 15 * 60_000;
+    const minNewMessages = Math.max(1, opts?.minNewMessages ?? 4);
+    const parsedNow = Date.parse(this.nowIsoFn());
+    const nowMs = opts?.nowMs ?? (Number.isFinite(parsedNow) ? parsedNow : Date.now());
+    const ownerAliases = [...DEFAULT_OWNER_ALIASES, ...this.defaultOwnerAliases, ...(opts?.ownerAliases ?? [])];
+    const whispers: QuietGroupWhisper[] = [];
+    let mutated = false;
+
+    for (const gState of this.groups.values()) {
+      if (!this.whitelistedGroups.has(gState.groupId)) continue;
+      const lastIdx = gState.lastWhisperedMessageId
+        ? gState.messages.findIndex((m) => m.messageId === gState.lastWhisperedMessageId)
+        : -1;
+      const newMessages = (lastIdx >= 0 ? gState.messages.slice(lastIdx + 1) : gState.messages).filter((m) => !m.archivedAtIso);
+      if (newMessages.length < minNewMessages) continue;
+      const lastMsg = newMessages[newMessages.length - 1]!;
+      const lastMsgMs = Date.parse(lastMsg.timestampIso);
+      if (!Number.isFinite(lastMsgMs) || nowMs - lastMsgMs < minSilentMs) continue;
+
+      const extracted = extractGroupDigestDeterministic({
+        groupId: gState.groupId,
+        groupName: gState.groupName,
+        ownerAliases,
+        messages: newMessages,
+      });
+      if (extracted.iOweCommitments.length === 0) continue;
+
+      const commitments = extracted.iOweCommitments.map((c) => ({
+        kind: "i_owe" as const,
+        summary: c.summary,
+        ...(c.dueHint ? { dueHint: c.dueHint } : {}),
+      }));
+      const silentMinutes = Math.max(1, Math.round((nowMs - lastMsgMs) / 60_000));
+      const lead = commitments[0]!.summary.replace(/\s+/g, " ").trim().slice(0, 60);
+      const extra = commitments.length > 1 ? ` 等 ${commitments.length} 项` : "";
+      const memoText = `「${gState.groupName}」刚聊完静默了 ${silentMinutes} 分钟，里头有你这边的事：${lead}${extra}（只私信给你，群里没吱声）。`;
+
+      gState.lastWhisperedMessageId = lastMsg.messageId;
+      mutated = true;
+      whispers.push({
+        groupId: gState.groupId,
+        groupName: gState.groupName,
+        newMessageCount: newMessages.length,
+        lastMessageAtIso: lastMsg.timestampIso,
+        silentMinutes,
+        commitments,
+        memoText,
+      });
+    }
+    if (mutated) this.persist();
+    return whispers;
   }
 
   async autoDistillReadyGroups(opts?: {

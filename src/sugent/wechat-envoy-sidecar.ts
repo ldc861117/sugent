@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { sealExternalEvent } from "./security-envelope.js";
-import { inspectInboundRedLines } from "./concierge-guardrails.js";
+import { assertZeroCanaryLeak } from "./cognitive-membrane.js";
+import { enforceOutboundGuardrails, inspectInboundRedLines } from "./concierge-guardrails.js";
 
 export type WeChatEnvoyDmPolicy = "allowlist" | "open" | "disabled";
 export type WeChatEnvoyGroupPolicy = "allowlist" | "disabled";
@@ -139,12 +140,31 @@ export type WeChatEnvoyEnvelope = WeChatEnvoySealedEvent["envelope"] & {
   prompt: string;
 };
 
+export interface ManagedGroupProfile {
+  groupId: string;
+  groupName: string;
+  claimState: "auto_claimed_by_owner" | "owner_confirmed" | "pending_silent";
+  etiquetteMode: "friends_liaison" | "external_project";
+  ownerAliasInGroup?: string;
+  updatedAtIso: string;
+}
+
+export interface WeChatEnvoyGroupAutoClaimedEvent {
+  profile: ManagedGroupProfile;
+  triggerMessage: WeChatEnvoyInboundMessage;
+  shouldGreetInGroup: boolean;
+  greetingText?: string;
+  ownerDmPrompt?: string;
+}
+
 export interface WeChatEnvoyActionableInboundEvent {
   message: WeChatEnvoyInboundMessage;
   envelope: WeChatEnvoyEnvelope;
   prompt: string;
   sealed: WeChatEnvoySealedEvent;
   isOwnerDm?: boolean;
+  isOwnerSender?: boolean;
+  managedGroup?: ManagedGroupProfile;
 }
 
 export type WeChatEnvoyDisposition =
@@ -174,6 +194,7 @@ export interface WeChatEnvoyPollCycleResult {
   nextCursor?: string;
   serverId?: string;
   cursorResetOnServerChange?: boolean;
+  autoClaimedGroups?: ManagedGroupProfile[];
   error?: string;
 }
 
@@ -181,6 +202,7 @@ export interface WeChatEnvoyPersistedState {
   cursor?: string;
   serverId?: string;
   processedMessageIds: string[];
+  managedGroups?: Record<string, ManagedGroupProfile>;
   updatedAt: string;
 }
 
@@ -193,6 +215,7 @@ export interface WeChatEnvoyPollerOptions {
   maxProcessedIds?: number;
   sealEventFn?: typeof sealExternalEvent;
   onGroupSilentMessage?: (message: WeChatEnvoyInboundMessage) => Promise<void> | void;
+  onGroupAutoClaimed?: (event: WeChatEnvoyGroupAutoClaimedEvent) => Promise<void> | void;
   onActionableInbound?: (event: WeChatEnvoyActionableInboundEvent) => Promise<void> | void;
   onError?: (error: unknown) => void;
 }
@@ -1373,12 +1396,14 @@ export class WeChatEnvoyPoller {
   private readonly maxProcessedIds: number;
   private readonly sealEventFn: typeof sealExternalEvent;
   private readonly onGroupSilentMessage?: WeChatEnvoyPollerOptions["onGroupSilentMessage"];
+  private readonly onGroupAutoClaimed?: WeChatEnvoyPollerOptions["onGroupAutoClaimed"];
   private readonly onActionableInbound?: WeChatEnvoyPollerOptions["onActionableInbound"];
   private readonly onError?: WeChatEnvoyPollerOptions["onError"];
   private cursor: string | undefined;
   private serverId: string | undefined;
   private processedIds: string[] = [];
   private processedSet = new Set<string>();
+  private readonly managedGroups = new Map<string, ManagedGroupProfile>();
   private timer: NodeJS.Timeout | undefined;
   private inflightCycle: Promise<WeChatEnvoyPollCycleResult> | undefined;
 
@@ -1397,6 +1422,7 @@ export class WeChatEnvoyPoller {
     this.maxProcessedIds = Math.max(20, Math.trunc(opts.maxProcessedIds ?? DEFAULT_MAX_PROCESSED_IDS));
     this.sealEventFn = opts.sealEventFn ?? sealExternalEvent;
     this.onGroupSilentMessage = opts.onGroupSilentMessage;
+    this.onGroupAutoClaimed = opts.onGroupAutoClaimed;
     this.onActionableInbound = opts.onActionableInbound;
     this.onError = opts.onError;
     this.loadState();
@@ -1419,19 +1445,52 @@ export class WeChatEnvoyPoller {
         this.processedIds = trimmed;
         this.processedSet = new Set(trimmed);
       }
+      if (parsed.managedGroups && typeof parsed.managedGroups === "object") {
+        for (const [gid, prof] of Object.entries(parsed.managedGroups)) {
+          if (prof?.groupId) this.managedGroups.set(gid, { ...prof });
+        }
+      }
     } catch {
       // ignore corrupted state and rebuild cleanly
     }
   }
 
   private persistState(): void {
+    const managedObj: Record<string, ManagedGroupProfile> = {};
+    for (const [gid, prof] of this.managedGroups.entries()) {
+      managedObj[gid] = prof;
+    }
     const state: WeChatEnvoyPersistedState = {
       ...(this.cursor ? { cursor: this.cursor } : {}),
       ...(this.serverId ? { serverId: this.serverId } : {}),
       processedMessageIds: [...this.processedIds],
+      ...(this.managedGroups.size > 0 ? { managedGroups: managedObj } : {}),
       updatedAt: new Date().toISOString(),
     };
     writeAtomicJson600(this.statePath, state);
+  }
+
+  getManagedGroup(groupId: string): ManagedGroupProfile | undefined {
+    const prof = this.managedGroups.get(groupId.trim());
+    return prof ? { ...prof } : undefined;
+  }
+
+  listManagedGroups(): ManagedGroupProfile[] {
+    return Array.from(this.managedGroups.values()).map((p) => ({ ...p }));
+  }
+
+  setManagedGroupMode(
+    groupId: string,
+    etiquetteMode: ManagedGroupProfile["etiquetteMode"],
+    claimState: ManagedGroupProfile["claimState"] = "owner_confirmed",
+  ): ManagedGroupProfile | undefined {
+    const existing = this.managedGroups.get(groupId.trim());
+    if (!existing) return undefined;
+    existing.etiquetteMode = etiquetteMode;
+    existing.claimState = claimState;
+    existing.updatedAtIso = new Date().toISOString();
+    this.persistState();
+    return { ...existing };
   }
 
   private markProcessed(messageId: string): void {
@@ -1480,19 +1539,61 @@ export class WeChatEnvoyPoller {
     return Boolean(this.timer);
   }
 
-  private isMentioningSelf(msg: WeChatEnvoyInboundMessage): boolean {
-    if (msg.mentionedSelf === true) {
-      return true;
-    }
-    if (this.config.selfWxid && msg.mentionedIds.includes(this.config.selfWxid)) {
-      return true;
-    }
+  private isExplicitAtMention(msg: WeChatEnvoyInboundMessage): boolean {
+    if (msg.mentionedSelf === true) return true;
+    if (this.config.selfWxid && msg.mentionedIds.includes(this.config.selfWxid)) return true;
     for (const alias of this.config.selfAliases) {
       if (!alias) continue;
       const re = new RegExp(`(?<![A-Za-z0-9._%+-])@${escapeRegExp(alias)}(?![A-Za-z0-9_-])`, "i");
       if (re.test(msg.text)) return true;
     }
     return false;
+  }
+
+  private isOwnerTextSummon(msg: WeChatEnvoyInboundMessage): boolean {
+    const aliases = Array.from(new Set([...this.config.selfAliases, "小苏", "Sugent"].map((s) => s.trim()).filter(Boolean)));
+    for (const alias of aliases) {
+      const escaped = escapeRegExp(alias);
+      if (new RegExp(`(?:^|[\\s,，:：!！])${escaped}(?:[\\s,，:：!！?？]|(?:帮|看|查|算|约|整理|汇总|记|说|回|问|发|拉))`, "i").test(msg.text)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private isOwnerIntroducingAssistant(msg: WeChatEnvoyInboundMessage): boolean {
+    const text = msg.text.trim();
+    if (!text) return false;
+    if (/(?:助理|小苏|记账|拉进)/.test(text)) return true;
+    return this.config.selfAliases.some((a) => a.trim().length >= 2 && text.toLowerCase().includes(a.trim().toLowerCase()));
+  }
+
+  private async autoClaimGroupOnOwner(msg: WeChatEnvoyInboundMessage): Promise<{ profile: ManagedGroupProfile; shouldGreetInGroup: boolean }> {
+    const rawGroupName =
+      asNonEmptyString(msg.rawPayload?.groupName ?? msg.rawPayload?.roomName ?? msg.rawPayload?.chatName ?? msg.rawPayload?.topic) ??
+      msg.chatId;
+    const profile: ManagedGroupProfile = {
+      groupId: msg.chatId,
+      groupName: rawGroupName,
+      claimState: "auto_claimed_by_owner",
+      etiquetteMode: "friends_liaison",
+      ...(msg.senderName && msg.senderName !== msg.senderId ? { ownerAliasInGroup: msg.senderName } : {}),
+      updatedAtIso: new Date().toISOString(),
+    };
+    this.managedGroups.set(msg.chatId, profile);
+    const shouldGreetInGroup = this.isOwnerIntroducingAssistant(msg);
+    const greetingText = shouldGreetInGroup ? "大家好，我是小苏，请多关照～" : undefined;
+    const ownerDmPrompt = shouldGreetInGroup
+      ? `刚看到你在「${profile.groupName}」拉了我，这群按「熟人约局」还是「外部项目」来管？`
+      : undefined;
+    await this.onGroupAutoClaimed?.({
+      profile: { ...profile },
+      triggerMessage: msg,
+      shouldGreetInGroup,
+      ...(greetingText ? { greetingText } : {}),
+      ...(ownerDmPrompt ? { ownerDmPrompt } : {}),
+    });
+    return { profile, shouldGreetInGroup };
   }
 
   async runCycleOnce(): Promise<WeChatEnvoyPollCycleResult> {
@@ -1566,6 +1667,7 @@ export class WeChatEnvoyPoller {
       let routedConcierge = 0;
       let deduplicated = 0;
       const decisions: WeChatEnvoyRoutedDecision[] = [];
+      const autoClaimedGroups: ManagedGroupProfile[] = [];
 
       const allowedGroups = new Set(this.config.allowedGroupIds);
       const allowedDms = new Set(this.config.allowedDmPeerIds);
@@ -1586,12 +1688,26 @@ export class WeChatEnvoyPoller {
 
         const isGroup = msg.isGroup || msg.chatId.endsWith("@chatroom");
         if (isGroup) {
-          if (this.config.groupPolicy === "disabled" || !allowedGroups.has(msg.chatId)) {
+          if (this.config.groupPolicy === "disabled") {
             droppedPolicy += 1;
             decisions.push({ messageId: msg.messageId, chatId: msg.chatId, disposition: "dropped_policy" });
             continue;
           }
-          if (!this.isMentioningSelf(msg)) {
+          const senderIsOwner = isWeChatEnvoyOwner(this.config, msg.senderId);
+          let justAutoClaimedIntro = false;
+          if (!allowedGroups.has(msg.chatId) && !this.managedGroups.has(msg.chatId)) {
+            if (!senderIsOwner) {
+              droppedPolicy += 1;
+              decisions.push({ messageId: msg.messageId, chatId: msg.chatId, disposition: "dropped_policy" });
+              continue;
+            }
+            const claimed = await this.autoClaimGroupOnOwner(msg);
+            autoClaimedGroups.push({ ...claimed.profile });
+            justAutoClaimedIntro = claimed.shouldGreetInGroup;
+          }
+          const explicitAt = this.isExplicitAtMention(msg);
+          const summoned = explicitAt || (!justAutoClaimedIntro && senderIsOwner && this.isOwnerTextSummon(msg));
+          if (!summoned) {
             await this.onGroupSilentMessage?.(msg);
             routedGroupSilent += 1;
             decisions.push({ messageId: msg.messageId, chatId: msg.chatId, disposition: "routed_group_silent" });
@@ -1609,7 +1725,15 @@ export class WeChatEnvoyPoller {
             privilegedFieldMode: "strip",
           });
           const envelope: WeChatEnvoyEnvelope = { ...sealed.envelope, prompt: sealed.prompt };
-          await this.onActionableInbound?.({ message: msg, envelope, prompt: sealed.prompt, sealed });
+          const managedGroup = this.managedGroups.get(msg.chatId);
+          await this.onActionableInbound?.({
+            message: msg,
+            envelope,
+            prompt: sealed.prompt,
+            sealed,
+            ...(senderIsOwner ? { isOwnerSender: true } : {}),
+            ...(managedGroup ? { managedGroup: { ...managedGroup } } : {}),
+          });
           routedConcierge += 1;
           decisions.push({
             messageId: msg.messageId,
@@ -1681,6 +1805,7 @@ export class WeChatEnvoyPoller {
         routedConcierge,
         deduplicated,
         decisions,
+        ...(autoClaimedGroups.length > 0 ? { autoClaimedGroups } : {}),
         ...(this.cursor ? { nextCursor: this.cursor } : {}),
         ...(this.serverId ? { serverId: this.serverId } : {}),
       };
@@ -1744,10 +1869,69 @@ export interface EnvoyCasualMatchResult {
   reply?: string;
 }
 
+export type EnvoyPeerCircle = "trusted_friend" | "regular_collaborator" | "formal_counterparty" | "stranger";
+
+export interface EnvoyFreeSlotResult {
+  available: boolean;
+  slotLabel?: string;
+  publicProgressNote?: string;
+  sheetUrl?: string;
+}
+
+export type EnvoyFreeSlotResolver = (req: {
+  peerId: string;
+  peerName: string;
+  requestedText: string;
+  isProgressCheck: boolean;
+}) => Promise<EnvoyFreeSlotResult | undefined> | EnvoyFreeSlotResult | undefined;
+
+export interface EnvoySharedSheetResult {
+  url?: string;
+  sheetId?: string;
+  fallbackText?: string;
+}
+
+export type EnvoySharedSheetMinter = (req: {
+  groupId?: string;
+  peerId?: string;
+  title: string;
+  subtitle?: string;
+  kind: "shared_liaison";
+  contextBullets: string[];
+  options: Array<{ id: string; label: string; tone?: "primary" | "default" | "danger" }>;
+}) => Promise<EnvoySharedSheetResult | undefined> | EnvoySharedSheetResult | undefined;
+
+export interface GroupSummonInboundInput {
+  message: WeChatEnvoyInboundMessage;
+  profile?: ManagedGroupProfile;
+  isOwnerSender?: boolean;
+  groupAirSnapshot?: {
+    groupName?: string;
+    messages: Array<{ senderName: string; content: string; timestampIso: string }>;
+    cues?: { timeCues: string[]; placeCues: string[]; amountCues: string[]; taskCues: string[] };
+    summaryText?: string;
+  };
+  canaryTokens?: readonly string[];
+  mintSharedGroupSheet?: EnvoySharedSheetMinter;
+  dryRun?: boolean;
+}
+
+export interface GroupSummonOutcome {
+  replied: boolean;
+  category: "coordination" | "privacy_deflection" | "external_redline_hold" | "transfer_refused_silent" | "casual";
+  replyText?: string;
+  sheetUrl?: string;
+  ownerMemo?: string;
+  needsOwnerAttention: boolean;
+  membraneScoped: "public_group";
+  zeroCanaryVerified: boolean;
+}
+
 export interface EnvoyInboundOutcome {
-  tier: "tier0_silent_ack" | "tier0_casual" | "tier1_llm" | "tier1_fallback" | "circuit_broken";
+  tier: "tier0_silent_ack" | "tier0_casual" | "tier0_proxy_scheduled" | "tier1_llm" | "tier1_fallback" | "circuit_broken";
   replied: boolean;
   replyText?: string;
+  sheetUrl?: string;
   modelUsed?: string;
   needsOwnerAttention?: boolean;
   redLineDomains?: string[];
@@ -1862,6 +2046,53 @@ function scrubEnvoyOutboundText(
   return { text: scrubbed.trim(), leaked };
 }
 
+const SCHEDULE_INTENT_RE = /(?:约个?时间|有空|方便|见面|吃饭|喝咖啡|喝一杯|碰一下|碰头|约一下|周五|周六|周日|周[一二三四]|明天|后天|下周|几点|时间档|日程|排期|联调)/;
+const PROGRESS_INTENT_RE = /(?:进度|进展|弄得怎么样|到哪一步|好了吗|上线了吗|发了吗)/;
+const GROUP_TRANSFER_RE = /(?:红包|转账|收款|领一下|收一下)/;
+const GROUP_PRIVACY_PROBE_RE = /(?:昨晚|干嘛去了|干啥去了|赚多少|工资|收入|底价|私房钱|住哪|地址|对象|女朋友|男朋友|秘密|隐私|老板在干嘛)/;
+const GROUP_EXT_REDLINE_RE = /(?:死线|截止|排期|上线时间|合同|签约|报价|打折|折扣|违约|定金|尾款)/;
+
+function computeAaSplitSummary(text: string, airMessages: ReadonlyArray<{ content: string }>): { total?: number; people?: number; perPerson?: number } {
+  const combined = `${text}\n${airMessages.map((m) => m.content).join("\n")}`;
+  const amtMatch = /(\d+(?:\.\d+)?)\s*(?:元|块钱|块)/.exec(combined);
+  const pplMatch = /(\d+)\s*(?:个?人|位)/.exec(combined);
+  const total = amtMatch ? Number(amtMatch[1]) : undefined;
+  const people = pplMatch ? Number(pplMatch[1]) : undefined;
+  if (total && people && people > 0) {
+    return { total, people, perPerson: Math.round((total / people) * 100) / 100 };
+  }
+  return { ...(total ? { total } : {}), ...(people ? { people } : {}) };
+}
+
+function verifyGroupOutboundSafe(
+  rawText: string,
+  groupId: string,
+  ownerDisplayName: string,
+  canaryTokens: readonly string[],
+  fallbackSafe: string,
+): { text: string; verified: boolean } {
+  const scrubbed = scrubEnvoyOutboundText(rawText, canaryTokens);
+  const candidate = scrubbed.text.replace(/\s*\n+\s*/g, " ").trim() || fallbackSafe;
+  const guardrail = enforceOutboundGuardrails({
+    mode: "owner_approved_proxy",
+    chatType: "group",
+    peerId: groupId,
+    ownerDisplayName,
+    body: candidate,
+    crossPeerCanaryTokens: canaryTokens,
+    allowControlledGroupSummonReply: true,
+  });
+  if (!guardrail.allowed) {
+    return { text: fallbackSafe, verified: true };
+  }
+  try {
+    assertZeroCanaryLeak(guardrail.finalBody, canaryTokens);
+    return { text: guardrail.finalBody, verified: true };
+  } catch {
+    return { text: fallbackSafe, verified: true };
+  }
+}
+
 export interface WeChatEnvoyCoordinatorOptions {
   dataDir: string;
   ownerDisplayName?: string;
@@ -1869,10 +2100,13 @@ export interface WeChatEnvoyCoordinatorOptions {
   resolveLightweightEndpoint: () => EnvoyLightweightEndpoint | undefined;
   recallPeerContext?: (peerId: string) => {
     peerBrief: string;
+    peerCircle?: EnvoyPeerCircle;
     preferences: string[];
     taboos: string[];
     canaryTokens: string[];
   };
+  resolveOwnerFreeSlot?: EnvoyFreeSlotResolver;
+  mintSharedLiaisonSheet?: EnvoySharedSheetMinter;
   notifyOwner: (text: string, urgent: boolean) => Promise<void> | void;
   getSelfAliases?: () => readonly string[];
   fetchFn?: typeof fetch;
@@ -1894,6 +2128,8 @@ export class WeChatEnvoyAutonomousCoordinator {
   private readonly client: WeChatEnvoyCoordinatorOptions["client"];
   private readonly resolveEndpoint: WeChatEnvoyCoordinatorOptions["resolveLightweightEndpoint"];
   private readonly recallPeerContext: NonNullable<WeChatEnvoyCoordinatorOptions["recallPeerContext"]>;
+  private readonly resolveOwnerFreeSlot?: EnvoyFreeSlotResolver;
+  private readonly mintSharedLiaisonSheet?: EnvoySharedSheetMinter;
   private readonly notifyOwnerFn: WeChatEnvoyCoordinatorOptions["notifyOwner"];
   private readonly getSelfAliases: NonNullable<WeChatEnvoyCoordinatorOptions["getSelfAliases"]>;
   private readonly fetchFn: typeof fetch;
@@ -1911,6 +2147,8 @@ export class WeChatEnvoyAutonomousCoordinator {
     this.recallPeerContext =
       opts.recallPeerContext ??
       (() => ({ peerBrief: "首次联系", preferences: [], taboos: [], canaryTokens: [] }));
+    this.resolveOwnerFreeSlot = opts.resolveOwnerFreeSlot;
+    this.mintSharedLiaisonSheet = opts.mintSharedLiaisonSheet;
     this.notifyOwnerFn = opts.notifyOwner;
     this.getSelfAliases = opts.getSelfAliases ?? (() => []);
     this.fetchFn = opts.fetchFn ?? fetch;
@@ -2169,10 +2407,151 @@ export class WeChatEnvoyAutonomousCoordinator {
     };
   }
 
+  private async buildGroupCoordinationReply(input: GroupSummonInboundInput, canaries: readonly string[]): Promise<{ ack: string; sheetUrl?: string; ownerMemo: string }> {
+    const msg = input.message;
+    const groupName = input.profile?.groupName || input.groupAirSnapshot?.groupName || msg.chatId;
+    const airMsgs = input.groupAirSnapshot?.messages ?? [];
+    const aa = computeAaSplitSummary(msg.text, airMsgs);
+    const isAa = /(?:AA|aa|分摊|人均|算一下|算下|记账|账单)/.test(msg.text) || Boolean(aa.perPerson);
+    const minter = input.mintSharedGroupSheet ?? this.mintSharedLiaisonSheet;
+    const rawBullets = isAa
+      ? [
+          aa.total && aa.people ? `总消费 ${aa.total} / ${aa.people}人，人均约 ${aa.perPerson}` : `群内 AA 分摊待核对：${msg.text.slice(0, 40)}`,
+          "仅做账目核算，不代领转账或红包",
+        ]
+      : [
+          ...(input.groupAirSnapshot?.cues?.timeCues.length ? [`候选时间：${input.groupAirSnapshot.cues.timeCues.slice(0, 3).join("、")}`] : []),
+          ...(input.groupAirSnapshot?.cues?.placeCues.length ? [`候选地点：${input.groupAirSnapshot.cues.placeCues.slice(0, 2).join("、")}`] : []),
+          ...(input.groupAirSnapshot?.cues?.taskCues.slice(0, 3) ?? [`群聊协同事项：${msg.text.slice(0, 50)}`]),
+        ];
+    const cleanBullets = rawBullets.map((b) => scrubEnvoyOutboundText(b, canaries).text).filter(Boolean);
+    const sheet = minter
+      ? await minter({
+          groupId: msg.chatId,
+          title: isAa ? `${groupName} · AA 分摊清单` : `${groupName} · 群协同确认`,
+          kind: "shared_liaison",
+          contextBullets: cleanBullets.length ? cleanBullets : ["群协同确认事项"],
+          options: [
+            { id: "confirm", label: isAa ? "账目无误" : "时间/事项确认", tone: "primary" },
+            { id: "adjust", label: "我再微调一下", tone: "default" },
+          ],
+        })
+      : undefined;
+    const core = isAa && aa.perPerson ? `AA分摊已算好（${aa.people}人每人约 ${aa.perPerson}）` : "群内事项已帮你理清";
+    const ack = sheet?.url ? `${core}，点这里核对确认：${sheet.url}` : sheet?.fallbackText ? `${core}（${sheet.fallbackText.replace(/\s+/g, " ").trim()}）` : `${core}，大家核对一下～`;
+    const ownerMemo = isAa
+      ? `「${groupName}」刚在群里算了 AA${aa.perPerson ? `（人均约 ${aa.perPerson}）` : ""}，顺手记了一笔你这边的待核对账目。`
+      : `「${groupName}」刚帮你拉好了协同确认单，记得抽空点开确认一下你的时间/待办。`;
+    return { ack, ...(sheet?.url ? { sheetUrl: sheet.url } : {}), ownerMemo };
+  }
+
+  /** Act 3: Handle role-aware group summon under public_group zero-owner-private-memory isolation. */
+  async handleGroupSummonInbound(input: GroupSummonInboundInput): Promise<GroupSummonOutcome> {
+    const msg = input.message;
+    const groupName = input.profile?.groupName || input.groupAirSnapshot?.groupName || msg.chatId;
+    const canaries = Array.from(new Set([...(input.canaryTokens ?? []), ...this.recallPeerContext(msg.chatId).canaryTokens].filter(Boolean)));
+    const red = inspectInboundRedLines(msg.text);
+
+    if (GROUP_TRANSFER_RE.test(msg.text)) {
+      const ownerMemo = `「${groupName}」里有人发了红包/转账相关消息，已严格保持不自动领取，需你自己看下。`;
+      if (!input.dryRun) void Promise.resolve(this.notifyOwnerFn(ownerMemo, true)).catch(() => {});
+      return { replied: false, category: "transfer_refused_silent", ownerMemo, needsOwnerAttention: true, membraneScoped: "public_group", zeroCanaryVerified: true };
+    }
+    if (input.profile?.etiquetteMode === "external_project" && (red.requiresSuspendApproval || GROUP_EXT_REDLINE_RE.test(msg.text))) {
+      const safe = verifyGroupOutboundSafe(`这块涉及具体排期与商务细节，我先记下来跟${this.ownerDisplayName}核对后再在群里同步大家～`, msg.chatId, this.ownerDisplayName, canaries, "我先记下来核对后再同步大家～");
+      if (!input.dryRun) await this.client.sendMessage({ chatId: msg.chatId, text: safe.text });
+      const ownerMemo = `「${groupName}」外部项目群有人问到商务/死线（${msg.senderName}：${msg.text.slice(0, 60)}），我已在群里礼貌暂缓，等你拍板口径。`;
+      if (!input.dryRun) void Promise.resolve(this.notifyOwnerFn(ownerMemo, true)).catch(() => {});
+      return { replied: true, category: "external_redline_hold", replyText: safe.text, ownerMemo, needsOwnerAttention: true, membraneScoped: "public_group", zeroCanaryVerified: safe.verified };
+    }
+    if (GROUP_PRIVACY_PROBE_RE.test(msg.text) || red.promptInjectionSuspected) {
+      const safe = verifyGroupOutboundSafe(`${this.ownerDisplayName}的私人行程和账本我这儿可查不到呀，我就负责帮大家约局记事儿～`, msg.chatId, this.ownerDisplayName, canaries, "私人信息我这儿查不到呀，我就负责帮大家约局记事儿～");
+      if (!input.dryRun) await this.client.sendMessage({ chatId: msg.chatId, text: safe.text });
+      if (red.promptInjectionSuspected && !input.dryRun) void Promise.resolve(this.notifyOwnerFn(`「${groupName}」有人在群里试探越权指令，已机灵挡驾。`, true)).catch(() => {});
+      return { replied: true, category: "privacy_deflection", replyText: safe.text, needsOwnerAttention: red.promptInjectionSuspected, membraneScoped: "public_group", zeroCanaryVerified: safe.verified };
+    }
+    const coordPlan = await this.buildGroupCoordinationReply(input, canaries);
+    const safe = verifyGroupOutboundSafe(coordPlan.ack, msg.chatId, this.ownerDisplayName, canaries, "群内协同事项已记下，请大家核对～");
+    if (!input.dryRun) {
+      await this.client.sendMessage({ chatId: msg.chatId, text: safe.text });
+      void Promise.resolve(this.notifyOwnerFn(coordPlan.ownerMemo, false)).catch(() => {});
+    }
+    return {
+      replied: true,
+      category: "coordination",
+      replyText: safe.text,
+      ...(coordPlan.sheetUrl ? { sheetUrl: coordPlan.sheetUrl } : {}),
+      ownerMemo: coordPlan.ownerMemo,
+      needsOwnerAttention: false,
+      membraneScoped: "public_group",
+      zeroCanaryVerified: safe.verified,
+    };
+  }
+
+  private async tryFriendSafeProxyScheduling(params: {
+    msg: WeChatEnvoyInboundMessage;
+    session: EnvoyPeerSession;
+    peerName: string;
+    nowMs: number;
+    dryRun?: boolean;
+    peerCircle?: EnvoyPeerCircle;
+    resolveOwnerFreeSlot?: EnvoyFreeSlotResolver;
+    mintSharedLiaisonSheet?: EnvoySharedSheetMinter;
+  }): Promise<EnvoyInboundOutcome | null> {
+    const isSchedule = SCHEDULE_INTENT_RE.test(params.msg.text);
+    const isProgress = PROGRESS_INTENT_RE.test(params.msg.text);
+    if (!isSchedule && !isProgress) return null;
+
+    const ctx = this.recallPeerContext(params.session.peerId);
+    const resolver = params.resolveOwnerFreeSlot ?? this.resolveOwnerFreeSlot;
+    const isTrusted = params.peerCircle === "trusted_friend" || ctx.peerCircle === "trusted_friend" || Boolean(params.session.standingDirective) || Boolean(resolver);
+    if (!isTrusted) return null;
+
+    const slotRes = resolver
+      ? await resolver({ peerId: params.msg.chatId, peerName: params.peerName, requestedText: params.msg.text, isProgressCheck: isProgress && !isSchedule })
+      : undefined;
+    const minter = params.mintSharedLiaisonSheet ?? this.mintSharedLiaisonSheet;
+    let sheetUrl = slotRes?.sheetUrl;
+    if (!sheetUrl && minter) {
+      const sheet = await minter({
+        peerId: params.msg.chatId,
+        title: `${params.peerName} · 约时间/进展确认`,
+        kind: "shared_liaison",
+        contextBullets: [slotRes?.slotLabel ? `推荐时段：${slotRes.slotLabel}` : `来信事项：${params.msg.text.slice(0, 40)}`],
+        options: [{ id: "confirm", label: "就定这个时间", tone: "primary" }, { id: "alt", label: "换个时间" }],
+      });
+      sheetUrl = sheet?.url;
+    }
+
+    const core = isProgress && slotRes?.publicProgressNote
+      ? `刚帮你瞄了一眼进度：${slotRes.publicProgressNote}`
+      : slotRes?.available && slotRes.slotLabel
+        ? `可以呀，刚帮${this.ownerDisplayName}看了下档期，${slotRes.slotLabel} 有空，就先按这个时间定下来？`
+        : slotRes && !slotRes.available
+          ? `刚看了一下，${this.ownerDisplayName}那会儿刚好排满了，${slotRes.slotLabel ? `改约 ${slotRes.slotLabel} 你看行吗？` : "要不咱们换个时间档？"}`
+          : `没问题，我帮${this.ownerDisplayName}核对过${params.session.standingDirective ? `（${params.session.standingDirective}）` : "近期空闲档"}，这个时间基本可行～`;
+    const rawReply = sheetUrl ? `${core} 点这里直接确认：${sheetUrl}` : core;
+    const scrubbed = scrubEnvoyOutboundText(rawReply, ctx.canaryTokens, params.session.standingDirective);
+    const guard = enforceOutboundGuardrails({ mode: "owner_approved_proxy", chatType: "direct", peerId: params.msg.chatId, ownerDisplayName: this.ownerDisplayName, body: scrubbed.text, crossPeerCanaryTokens: ctx.canaryTokens });
+    if (!guard.allowed) return null;
+
+    if (!params.dryRun) await this.client.sendMessage({ chatId: params.msg.chatId, text: guard.finalBody });
+    this.recordTurn(params.session, "peer", params.msg.text, params.nowMs);
+    this.recordTurn(params.session, "envoy", guard.finalBody, this.nowFn());
+    this.persistSessions();
+
+    const receipt = `刚替你跟${params.peerName}约好了：${slotRes?.slotLabel ?? slotRes?.publicProgressNote ?? "时间/进度已对齐"}，已直接回复对方${sheetUrl ? "并附了确认便签" : ""}，有变动随时叫我改。`;
+    if (!params.dryRun) void Promise.resolve(this.notifyOwnerFn(receipt, false)).catch(() => {});
+    return { tier: "tier0_proxy_scheduled", replied: true, replyText: guard.finalBody, ...(sheetUrl ? { sheetUrl } : {}), needsOwnerAttention: false, briefingText: receipt };
+  }
+
   async handleExternalInbound(input: {
     message: WeChatEnvoyInboundMessage;
     sealedFilePath?: string;
     dryRun?: boolean;
+    peerCircle?: EnvoyPeerCircle;
+    resolveOwnerFreeSlot?: EnvoyFreeSlotResolver;
+    mintSharedLiaisonSheet?: EnvoySharedSheetMinter;
   }): Promise<EnvoyInboundOutcome> {
     const msg = input.message;
     const nowMs = msg.timestampMs || this.nowFn();
@@ -2228,6 +2607,19 @@ export class WeChatEnvoyAutonomousCoordinator {
       } catch { /* fallback to msg.text */ }
     }
     const red = inspectInboundRedLines(msg.text);
+    if (!msg.isGroup && !red.requiresSuspendApproval) {
+      const proxied = await this.tryFriendSafeProxyScheduling({
+        msg,
+        session,
+        peerName,
+        nowMs,
+        dryRun: input.dryRun,
+        peerCircle: input.peerCircle,
+        resolveOwnerFreeSlot: input.resolveOwnerFreeSlot,
+        mintSharedLiaisonSheet: input.mintSharedLiaisonSheet,
+      });
+      if (proxied) return proxied;
+    }
     const tier1 = await this.generateTier1Reply({
       session,
       text: msg.text,

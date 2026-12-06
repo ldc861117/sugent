@@ -32,6 +32,7 @@ export interface OutboundGuardrailInput {
   body: string;
   crossPeerCanaryTokens: readonly string[];
   allowApprovedGroupReply?: boolean;
+  allowControlledGroupSummonReply?: boolean;
 }
 
 export interface OutboundGuardrailVerdict {
@@ -134,7 +135,8 @@ function _baseInspectInboundRedLines(
 export function enforceOutboundGuardrails(input: OutboundGuardrailInput): OutboundGuardrailVerdict {
   const approvedGroupMentionReply =
     input.allowApprovedGroupReply === true && input.mode === "owner_approved_proxy";
-  if (input.chatType === "group" && !approvedGroupMentionReply) {
+  const controlledGroupSummonReply = input.allowControlledGroupSummonReply === true;
+  if (input.chatType === "group" && !approvedGroupMentionReply && !controlledGroupSummonReply) {
     return {
       allowed: false,
       violatedGuardrail: "G2_GROUP_SILENCE_LOCK",
