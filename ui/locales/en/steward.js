@@ -444,4 +444,13 @@ export default {
     },
     dissentDismissLabel: "Acknowledge",
   },
+  inlineCard: {
+    kindVerdict: "Needs Verdict",
+    kindDraftReview: "Draft Review",
+    kindSharedLiaison: "Shared Sheet",
+    kindDigest: "Group Digest",
+    kindFallback: "Steward Sheet",
+    openSheet: "MicroSheet",
+    freeTextPlaceholder: "Optional notes or edits…",
+  },
 };

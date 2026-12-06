@@ -1,13 +1,14 @@
 import { useState } from "preact/hooks";
 import { html, Badge } from "./ui.js";
 import { api } from "../lib/api.js";
+import { t } from "../lib/i18n.js";
 import { failed } from "../lib/store.js";
 
-const KIND_LABELS = {
-  verdict: "待拍板",
-  draft_review: "底稿审阅",
-  shared_liaison: "协同便签",
-  digest: "群聊纪要",
+const KIND_LABEL_KEYS = {
+  verdict: "steward.inlineCard.kindVerdict",
+  draft_review: "steward.inlineCard.kindDraftReview",
+  shared_liaison: "steward.inlineCard.kindSharedLiaison",
+  digest: "steward.inlineCard.kindDigest",
 };
 
 export function normalizeStewardCard(raw) {
@@ -90,7 +91,8 @@ export function StewardInlineCard({ card: rawCard, onAction, onActed }) {
   if (!current) return null;
 
   const isOpen = current.status === "open";
-  const kindLabel = KIND_LABELS[current.kind] || "幕僚便签";
+  const kindKey = KIND_LABEL_KEYS[current.kind];
+  const kindLabel = kindKey ? t(kindKey) : t("steward.inlineCard.kindFallback");
   const safeUrl = isSafeSheetUrl(current.url) ? current.url : "";
 
   const act = async (optionId) => {
@@ -118,13 +120,13 @@ export function StewardInlineCard({ card: rawCard, onAction, onActed }) {
     <div class="meta">
       <span>${kindLabel}${current.subtitle ? ` · ${current.subtitle}` : ""}</span>
       ${!isOpen && html`<${Badge} s=${current.status} />`}
-      ${safeUrl && html`<a class="text" href=${safeUrl} target="_blank" rel="noopener noreferrer">轻便签</a>`}
+      ${safeUrl && html`<a class="text" href=${safeUrl} target="_blank" rel="noopener noreferrer">${t("steward.inlineCard.openSheet")}</a>`}
     </div>
     <div class="q">${current.title}</div>
     ${current.contextBullets.length > 0 && html`<ul class="q-detail">${current.contextBullets.map((b, i) => html`<li key=${i}>${b}</li>`)}</ul>`}
     ${current.draftOrDiffBody && html`<pre class="cmd">${current.draftOrDiffBody}</pre>`}
     ${isOpen && current.allowFreeText && html`<div class="answer">
-      <input class="field" placeholder="补充说明或修改意见（选填）…" value=${freeText}
+      <input class="field" placeholder=${t("steward.inlineCard.freeTextPlaceholder")} value=${freeText}
         onInput=${(e) => setFreeText(e.target.value)} />
     </div>`}
     ${isOpen && current.options.length > 0 && html`<div class="actions">
