@@ -304,7 +304,7 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
   const usedOpsSsoNonces = new Map<string, number>();
   const DUO_ALLOWED_COMPARTMENTS = new Set(["life_steward", "personal_memory"]);
 
-  function authorized(req: http.IncomingMessage, url: URL, res: http.ServerResponse): boolean {
+  function passesTransportGuards(req: http.IncomingMessage, url: URL, res: http.ServerResponse): boolean {
     const pids = app.agent.childPids();
     if (pids.length && connectionFromPids(req.socket.remotePort, req.socket.localPort, pids)) {
       log.warn("blocked request from agent sandbox", { path: url.pathname });
@@ -315,6 +315,11 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       res.writeHead(421).end("bad host");
       return false;
     }
+    return true;
+  }
+
+  function authorized(req: http.IncomingMessage, url: URL, res: http.ServerResponse): boolean {
+    if (!passesTransportGuards(req, url, res)) return false;
     if (url.pathname.startsWith("/amb/api/steward/edge/")) {
       const bearer = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
       const edgeHdr = String(req.headers["x-sugent-edge-token"] || "").trim();
@@ -2988,6 +2993,54 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
     return true;
   }
 
+  async function handleMicroSheetRoutes(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    url: URL,
+    cleanPath: string,
+  ): Promise<boolean> {
+    const match = /^\/s\/([^/]+)(\/act)?$/.exec(cleanPath);
+    if (!match) return false;
+    if (!passesTransportGuards(req, url, res)) return true;
+    let sheetToken: string;
+    try {
+      sheetToken = decodeURIComponent(match[1]!);
+    } catch {
+      send(res, 400, { ok: false, error: "INVALID_TOKEN" });
+      return true;
+    }
+    const m = req.method || "GET";
+    if (!match[2]) {
+      if (m !== "GET" && m !== "HEAD") {
+        res.writeHead(405, { "content-type": "text/plain; charset=utf-8" }).end("method not allowed");
+        return true;
+      }
+      const rendered = app.stewardService.microSheets.renderHtml(sheetToken);
+      res.writeHead(rendered.status, {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+      });
+      res.end(m === "HEAD" ? undefined : rendered.html);
+      return true;
+    }
+    if (m !== "POST") {
+      send(res, 405, { ok: false, error: "METHOD_NOT_ALLOWED" });
+      return true;
+    }
+    const b = await readJson(req, 64_000);
+    const out = await app.stewardService.microSheets.submitAction({
+      token: sheetToken,
+      optionId: String(b?.optionId ?? ""),
+      ...(typeof b?.freeText === "string" ? { freeText: b.freeText } : {}),
+      ...(typeof b?.actorLabel === "string" ? { actorLabel: b.actorLabel } : {}),
+    });
+    const errStatus =
+      out.error === "INVALID_TOKEN" ? 403 : out.error === "EXPIRED" ? 410 : out.error === "NOT_FOUND" ? 404 : out.error === "ALREADY_ACTED" ? 409 : 400;
+    send(res, out.ok ? 200 : errStatus, out);
+    return true;
+  }
+
   const server = http.createServer((req, res) => {
     const scope = requestLang(normalizeLang(req.headers["x-amb-lang"]));
     res.once("close", scope.end);
@@ -3014,6 +3067,16 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       handleGeminiConnectedAppRoutes(req, res, url).catch((e) => {
         const status = e instanceof HttpError ? e.status : 400;
         if (!res.headersSent) sendJsonWithCors(res, status, { error: "invalid_request", error_description: (e as Error).message });
+      });
+      return;
+    }
+    if (
+      cleanPath.startsWith("/s/") &&
+      /^\/s\/[^/]+(\/act)?$/.test(cleanPath)
+    ) {
+      handleMicroSheetRoutes(req, res, url, cleanPath).catch((e) => {
+        const status = e instanceof HttpError ? e.status : 400;
+        if (!res.headersSent) send(res, status, { ok: false, error: (e as Error).message });
       });
       return;
     }

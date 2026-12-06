@@ -54,6 +54,8 @@ import { AutonomousInitiativeLoop, executeEnvelopedWebSearchBrief, resolveStewar
 import { DevOpsScratchStore, ScopedCapabilityIssuer } from "./scoped-capability-ifc.js";
 import { EnvironmentSourceStore } from "./environment-source-manifest.js";
 import { ConnectedFoldersManager } from "./connected-folders.js";
+import { MicroSheetService } from "./micro-sheet-service.js";
+import { OpenLoopSupervisor } from "./open-loop-supervisor.js";
 import { createRedlineAuditTracker, type DeterministicRedlineId, type RedlineAuditEvent, type RedlineScoreboard } from "./deterministic-redlines.js";
 import { DeterministicFanInReconciler, GoalPersistentScheduler } from "./parallel-goal-reconciler.js";
 import { isCommitmentWakeupDue, ownerWallClock, resolveFlexibleDueAtIso, resolveOwnerTimeZone } from "./owner-timezone.js";
@@ -81,17 +83,7 @@ import {
   type SugentStewardHostServiceOptions,
 } from "./host/types.js";
 
-export type {
-  LocalTaskDelegationInput,
-  LocalTaskDelegationResult,
-  P10ExplorationGoalSummary,
-  P10ExplorationSummary,
-  ProjectPrivacyView,
-  RecentDropRecord,
-  StewardScheduleRulePort,
-  StewardWorkbenchSnapshot,
-  SugentStewardHostServiceOptions,
-};
+export type { LocalTaskDelegationInput, LocalTaskDelegationResult, P10ExplorationGoalSummary, P10ExplorationSummary, ProjectPrivacyView, RecentDropRecord, StewardScheduleRulePort, StewardWorkbenchSnapshot, SugentStewardHostServiceOptions };
 
 export class SugentStewardHostService {
   readonly ledger: StewardshipLedger;
@@ -184,6 +176,8 @@ export class SugentStewardHostService {
   private readonly memoryDomainImpl: StewardMemoryAndDuoDomain;
   private readonly policyDomainImpl: StewardPolicyAndDshFleetDomain;
   readonly connectedFolders: ConnectedFoldersManager;
+  readonly microSheets: MicroSheetService;
+  readonly openLoopSupervisor: OpenLoopSupervisor;
   private readonly redlineAuditTracker: ReturnType<typeof createRedlineAuditTracker>;
 
   constructor(private readonly opts: SugentStewardHostServiceOptions) {
@@ -200,6 +194,12 @@ export class SugentStewardHostService {
     this.hostStore = new AtlasHostStateStore(this.atlas, this.nowIsoFn);
     this.connectedFolders = new ConnectedFoldersManager(this.hostStore);
     this.redlineAuditTracker = createRedlineAuditTracker(this.hostStore);
+    this.openLoopSupervisor = new OpenLoopSupervisor({ kv: this.atlas, timeZone: this.ownerTimeZone });
+    this.microSheets = new MicroSheetService({
+      kvStore: this.atlas,
+      nowFn: () => Date.parse(this.nowIsoFn()) || Date.now(),
+      onSheetActed: (evt) => this.opsDomainImpl.handleMicroSheetActed(evt),
+    });
     this.kg = opts.knowledgeGraph ?? new SugentKnowledgeGraph(":memory:");
     try {
       this.atlas.migrateLegacyJsonStoresToAtlas({
@@ -357,6 +357,7 @@ export class SugentStewardHostService {
       recallPeerContext: (peerId) => this.recallWeChatEnvoyPeerContext(peerId),
       notifyOwner: (text, urgent) => this.notifyOwnerFromWeChatEnvoy(text, urgent),
       getSelfAliases: () => this.wechatEnvoyPoller.getConfig().selfAliases,
+      mintSharedLiaisonSheet: (req) => this.envoyDomainImpl.mintSharedLiaisonSheet(req),
       ...(opts.llmFetch ? { fetchFn: opts.llmFetch } : {}),
       ...(opts.wechatEnvoyBriefingCoalesceMs !== undefined ? { briefingCoalesceMs: opts.wechatEnvoyBriefingCoalesceMs } : {}),
     });
@@ -370,19 +371,9 @@ export class SugentStewardHostService {
       config: wechatEnvoyCfg,
       client: this.wechatEnvoyClient,
       dataDir: opts.dataDir,
-      onGroupSilentMessage: (m) => {
-        this.groupScribe.recordGroupMessage({
-          groupId: m.chatId,
-          messageId: m.messageId,
-          senderId: m.senderId,
-          senderName: m.senderName,
-          content: m.text,
-          createdAtMs: m.timestampMs,
-        });
-      },
-      onActionableInbound: async (ev) => {
-        await this.handleWeChatEnvoyInbound(ev);
-      },
+      onGroupAutoClaimed: (ev) => this.envoyDomainImpl.handleWeChatEnvoyAutoClaimed(ev),
+      onGroupSilentMessage: (m) => this.envoyDomainImpl.handleWeChatEnvoySilentGroupMessage(m),
+      onActionableInbound: (ev) => this.envoyDomainImpl.dispatchWeChatEnvoyPollerInbound(ev),
     });
     this.capabilityAwareness = new CapabilityAwarenessEngine({
       dataDir: opts.dataDir,
@@ -715,8 +706,8 @@ export class SugentStewardHostService {
       memoryDomain: () => this.memoryDomainImpl,
       policyDomain: () => this.policyDomainImpl,
     };
-    this.opsDomainImpl = new StewardOpsAndCommitmentsDomain(ctx);
-    this.envoyDomainImpl = new StewardEnvoyAndStudioDomain(ctx);
+    this.opsDomainImpl = new StewardOpsAndCommitmentsDomain(ctx, { openLoopSupervisor: this.openLoopSupervisor, microSheets: this.microSheets, resolvePublicBaseUrl: () => this.resolvePublicBaseUrl(), getOwnerDuoAnchors: () => this.getOwnerDuoAnchors() });
+    this.envoyDomainImpl = new StewardEnvoyAndStudioDomain(ctx, { microSheets: this.microSheets, assembleOwnerCapsule: (o) => this.memoryDomainImpl.assembleOwnerHotReflexCapsule(o), recordOwnerStewardTurn: (t) => this.chatRecall.recordDirectStewardTurn(t), ingestOwnerTurn: (t) => this.ingestExternalOwnerTurn(t) });
     this.directorDomainImpl = new StewardDirectorAndEdgeDomain(ctx);
     this.memoryDomainImpl = new StewardMemoryAndDuoDomain(ctx);
     this.policyDomainImpl = new StewardPolicyAndDshFleetDomain(ctx);
@@ -743,6 +734,7 @@ export class SugentStewardHostService {
 
   dispose(): void {
     this.unsubscribeKgDelta();
+    this.envoyDomainImpl.dispose();
     this.wechatEnvoyCoordinator.dispose();
     this.postTurnDigester.dispose();
     this.duoCrystallizer.dispose();
@@ -1400,7 +1392,12 @@ export class SugentStewardHostService {
   buildHolisticOwnerPortraitSnapshot(): HolisticOwnerPortrait { return this.memoryDomainImpl.buildHolisticOwnerPortraitSnapshot(); }
   recallOwnerPanoramicForDsh(query = ""): string { return this.memoryDomainImpl.recallOwnerPanoramicForDsh(query); }
   ingestExternalOwnerTurn(turn: { channel: string; userText: string; assistantReply: string }): void { this.memoryDomainImpl.ingestExternalOwnerTurn(turn); }
-  buildOwnerAgentBrief(conversationId?: string, userText?: string): string { return this.memoryDomainImpl.buildOwnerAgentBrief(conversationId, userText); }
+  setPublicBaseUrl(url: string | undefined): void { this.envoyDomainImpl.setPublicBaseUrl(url); }
+  resolvePublicBaseUrl(): string | undefined { return this.envoyDomainImpl.resolvePublicBaseUrl(); }
+  setWeixinRemainingQuotaProvider(fn: (() => number | undefined) | undefined): void { this.envoyDomainImpl.setWeixinRemainingQuotaProvider(fn); }
+  buildOwnerAgentBrief(conversationId?: string, userText?: string, handoff?: { alreadySaidUtterance?: string; slowBrainFocus?: string }): string {
+    return this.memoryDomainImpl.buildOwnerAgentBrief(conversationId, userText, handoff ?? this.envoyDomainImpl.getSlowBrainHandoff(conversationId));
+  }
 
   comprehendSession(input: ArtifactComprehensionInput): Promise<ArtifactComprehensionResult> { return this.directorDomainImpl.comprehendSession(input); }
   dispatchAntigravity(input: Parameters<StewardDirectorAndEdgeDomain["dispatchAntigravity"]>[0]): Promise<DispatchOutcome> { return this.directorDomainImpl.dispatchAntigravity(input); }
@@ -1429,6 +1426,7 @@ export class SugentStewardHostService {
   unsnoozeDueCommitments(input?: { nowIso?: string; localDateKey?: string }): CommitmentItem[] { return this.opsDomainImpl.unsnoozeDueCommitments(input); }
   collectDueExactOpenCommitments(nowMs?: number, alreadyNotified?: ReadonlySet<string>) { return this.opsDomainImpl.collectDueExactOpenCommitments(nowMs, alreadyNotified); }
   nextCommitmentWakeupAtMs(nowMs?: number): number | undefined { return this.opsDomainImpl.nextCommitmentWakeupAtMs(nowMs); }
+  evaluateOpenLoopsTick(input?: Parameters<StewardOpsAndCommitmentsDomain["evaluateOpenLoopsTick"]>[0]) { return this.opsDomainImpl.evaluateOpenLoopsTick(input); }
   peekPendingOpsCommitmentUpdates(): OpsCommitmentStatusUpdate[] { return this.opsDomainImpl.peekPendingOpsCommitmentUpdates(); }
   ackOpsCommitmentUpdates(ids: readonly string[]): void { this.opsDomainImpl.ackOpsCommitmentUpdates(ids); }
   drainPendingOpsCommitmentUpdates(): OpsCommitmentStatusUpdate[] { return this.opsDomainImpl.drainPendingOpsCommitmentUpdates(); }

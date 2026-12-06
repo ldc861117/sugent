@@ -15,11 +15,54 @@ import type {
   OpsStewardProjectItem,
 } from "../ops-bridge-client.js";
 import { isCommitmentWakeupDue, ownerWallClock, resolveFlexibleDueAtIso } from "../owner-timezone.js";
+import type { MicroSheetActedEvent, MicroSheetService, MintedMicroSheet } from "../micro-sheet-service.js";
+import type { OpenLoopSupervisor, PrepareDraftFn, SupervisorTickResult } from "../open-loop-supervisor.js";
+import type { DuoProtectedWindowAnchor } from "../proactive-cadence.js";
+import { sanitizeStewardVoice } from "../reflex-cortex.js";
 import type { CallerAccessDomain, CommitmentItem } from "../stewardship-ledger.js";
 import { discoverConfigProjectRoots, discoverRegisteredProjectKeys, type StewardHostCoreContext } from "./types.js";
 
+export interface OpsOpenLoopDeps {
+  openLoopSupervisor?: OpenLoopSupervisor;
+  microSheets?: MicroSheetService;
+  resolvePublicBaseUrl?: () => string | undefined;
+  getOwnerDuoAnchors?: () => readonly DuoProtectedWindowAnchor[];
+  prepareDraft?: PrepareDraftFn;
+}
+
+export interface OpenLoopDeliveryItem {
+  loopId: string;
+  voiceText: string;
+  sheetId: string;
+  sheetUrl?: string;
+  offlineTicketText: string;
+}
+
 export class StewardOpsAndCommitmentsDomain {
-  constructor(private readonly ctx: StewardHostCoreContext) {}
+  constructor(
+    private readonly ctx: StewardHostCoreContext,
+    private readonly s1Deps?: OpsOpenLoopDeps,
+  ) {}
+
+  async handleMicroSheetActed(evt: MicroSheetActedEvent): Promise<void> {
+    if (
+      evt.sheet.linkedLoopId &&
+      (evt.optionId === "approve_send_or_close" || evt.optionId === "move_to_icebox" || evt.optionId === "defer_polite_notice")
+    ) {
+      this.s1Deps?.openLoopSupervisor?.resolveLoop(evt.sheet.linkedLoopId, evt.atMs);
+      this.ctx.opts.onWakeupScheduleChanged?.();
+    }
+    const hub = this.ctx.getDecisionHub();
+    if (evt.sheet.linkedDecisionId && hub) {
+      await hub
+        .act(evt.sheet.linkedDecisionId, {
+          actionId: evt.optionId,
+          ...(evt.freeText ? { text: evt.freeText } : {}),
+          by: evt.actorLabel,
+        })
+        .catch(() => undefined);
+    }
+  }
 
   setRemoteOpsSnapshot(snapshot: OpsStewardPendingSnapshot | undefined): void {
     this.ctx.setRemoteOpsSnapshotRaw(snapshot);
@@ -517,7 +560,74 @@ export class StewardOpsAndCommitmentsDomain {
       if (check.dueMs <= nowMs) return nowMs;
       if (earliest === undefined || check.dueMs < earliest) earliest = check.dueMs;
     }
+    const loopWake = this.s1Deps?.openLoopSupervisor?.nextWakeupAtMs(nowMs);
+    if (typeof loopWake === "number" && Number.isFinite(loopWake) && loopWake > 0) {
+      const clampedLoop = loopWake <= nowMs ? nowMs : loopWake;
+      if (earliest === undefined || clampedLoop < earliest) earliest = clampedLoop;
+    }
     return earliest;
+  }
+
+  async evaluateOpenLoopsTick(input?: {
+    nowMs?: number;
+    quietHoursActive?: boolean;
+    duoProtectedWindowActive?: boolean;
+    notify?: boolean;
+  }): Promise<SupervisorTickResult & { deliveries: OpenLoopDeliveryItem[] }> {
+    const nowMs = input?.nowMs ?? Date.now();
+    const supervisor = this.s1Deps?.openLoopSupervisor;
+    if (!supervisor) {
+      return { nowMs, inWorkHours: true, actions: [], preparedCount: 0, escalatedCount: 0, iceboxSuggestedCount: 0, closedCount: 0, deliveries: [] };
+    }
+    const microSheets = this.s1Deps?.microSheets;
+    const publicBaseUrl = this.s1Deps?.resolvePublicBaseUrl?.();
+    const mintedByLoopId = new Map<string, MintedMicroSheet>();
+    const res = await supervisor.evaluateTick({
+      nowMs,
+      ledger: this.ctx.ledger.snapshotForCaller("owner_private"),
+      quietHoursActive: input?.quietHoursActive ?? this.ctx.getQuietHoursActive(),
+      ...(input?.duoProtectedWindowActive !== undefined ? { duoProtectedWindowActive: input.duoProtectedWindowActive } : {}),
+      ...(this.s1Deps?.getOwnerDuoAnchors ? { duoProtectedAnchors: this.s1Deps.getOwnerDuoAnchors() } : {}),
+      timeZone: this.ctx.ownerTimeZone,
+      ...(this.s1Deps?.prepareDraft ? { prepareDraft: this.s1Deps.prepareDraft } : {}),
+      ...(microSheets
+        ? {
+            mintPrepSheet: (sheet) => {
+              const minted = microSheets.mintSheet(
+                {
+                  kind: sheet.kind,
+                  audience: sheet.audience,
+                  title: sheet.title,
+                  ...(sheet.subtitle ? { subtitle: sheet.subtitle } : {}),
+                  contextBullets: sheet.contextBullets,
+                  ...(sheet.draftOrDiffBody ? { draftOrDiffBody: sheet.draftOrDiffBody } : {}),
+                  options: sheet.options,
+                  ...(sheet.allowFreeText ? { allowFreeText: true } : {}),
+                  linkedLoopId: sheet.linkedLoopId,
+                },
+                { nowMs, ...(publicBaseUrl ? { publicBaseUrl } : {}) },
+              );
+              mintedByLoopId.set(sheet.linkedLoopId, minted);
+              return { sheetId: minted.sheet.sheetId };
+            },
+          }
+        : {}),
+    });
+
+    const deliveries: OpenLoopDeliveryItem[] = [];
+    for (const action of res.actions) {
+      const minted = mintedByLoopId.get(action.loopId);
+      const voiceText = sanitizeStewardVoice(action.voiceText);
+      const sheetId = minted?.sheet.sheetId ?? "";
+      const sheetUrl = minted?.url;
+      const offlineTicketText = minted?.offlineTicketText ?? "";
+      deliveries.push({ loopId: action.loopId, voiceText, sheetId, ...(sheetUrl ? { sheetUrl } : {}), offlineTicketText });
+      if (input?.notify !== false && this.ctx.opts.notifyOwner) {
+        const outbound = sheetUrl ? `${voiceText}\n${sheetUrl}` : offlineTicketText ? `${voiceText}\n${offlineTicketText}` : voiceText;
+        await Promise.resolve(this.ctx.opts.notifyOwner(outbound, { urgency: "normal", title: action.sheet.title })).catch(() => undefined);
+      }
+    }
+    return { ...res, deliveries };
   }
 
   peekPendingOpsCommitmentUpdates(): OpsCommitmentStatusUpdate[] {

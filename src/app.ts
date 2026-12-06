@@ -532,6 +532,7 @@ export class App {
     this.conciergeBridge.attachMindLoop(this.stewardService.mindLoop);
     this.conciergeBridge.attachAtlas(this.stewardService.atlas);
     this.stewardService.dialogThreads.attachStore(this.store);
+    this.stewardService.setWeixinRemainingQuotaProvider(() => this.resolveMinWeixinRemainingQuota());
     this.p2Service.attachStewardshipLedgerPort({
       exportLedger: () => this.stewardService.ledger.exportSnapshotForSync(),
       importLedger: (snap) => this.stewardService.ledger.mergeRemoteSnapshot(snap),
@@ -1010,6 +1011,15 @@ export class App {
       ];
       await this.pushToOwner(digestLines.join("\n")).catch(() => false);
     }
+    const quietWhispers = this.stewardService.groupScribe.drainQuietGroupWhispers({ nowMs: input.nowMs });
+    if (quietWhispers.length > 0 && !this.stewardService.getWorkbench("owner_private").quietHoursActive) {
+      for (const w of quietWhispers.slice(0, 3)) {
+        await this.pushToOwner(w.memoText).catch(() => false);
+      }
+    }
+    await this.stewardService
+      .evaluateOpenLoopsTick({ nowMs: input.nowMs })
+      .catch((e) => log.warn("open-loop supervisor tick failed", { message: (e as Error).message }));
     if (input.enableAutonomousTick ?? !process.env.VITEST) {
       await this.stewardService
         .runAutonomousIdleTick({
@@ -1694,6 +1704,19 @@ export class App {
       deliveredOrHeld = true;
     }
     return deliveredOrHeld;
+  }
+
+  private resolveMinWeixinRemainingQuota(): number | undefined {
+    let minRemaining: number | undefined;
+    for (const [, ch] of this.channels) {
+      if (ch?.weixin && typeof ch.weixin.ownerQuotaSnapshot === "function") {
+        const snap = ch.weixin.ownerQuotaSnapshot();
+        if (typeof snap.remaining === "number" && Number.isFinite(snap.remaining)) {
+          minRemaining = minRemaining === undefined ? snap.remaining : Math.min(minRemaining, snap.remaining);
+        }
+      }
+    }
+    return minRemaining;
   }
 
   async setBotBudget(botId: string, budget: BotSettings["budget"]): Promise<Bot> {
