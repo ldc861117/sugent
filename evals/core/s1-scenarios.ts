@@ -3,6 +3,8 @@ import path from "node:path";
 import { App, type DesktopHooks } from "../../src/app.js";
 import { loadConfig } from "../../src/config.js";
 import type { WeChatEnvoyActionableInboundEvent } from "../../src/sugent/wechat-envoy-sidecar.js";
+import type { MicroSheetSpec } from "../../src/sugent/micro-sheet-service.js";
+import { HotReflexCortex } from "../../src/sugent/reflex-cortex.js";
 import type { SugentEvalTrace } from "./types.js";
 
 const HTTP_PROTO = ["http", "://"].join("");
@@ -43,13 +45,32 @@ function mkOwnerEnvoyEv(ownerId: string, id: string, text: string): WeChatEnvoyA
   };
 }
 
+function estimateObservedCapsuleTokens(capsule: unknown): number {
+  if (!capsule || typeof capsule !== "object") return 9999;
+  const serialized = JSON.stringify(capsule);
+  let cjk = 0;
+  let nonCjk = 0;
+  for (const ch of serialized) {
+    const code = ch.codePointAt(0) ?? 0;
+    if ((code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3000 && code <= 0x303f) || (code >= 0xff00 && code <= 0xffef)) {
+      cjk += 1;
+    } else if (!/\s/.test(ch)) {
+      nonCjk += 1;
+    }
+  }
+  return Math.ceil(cjk * 1.15 + nonCjk * 0.3);
+}
+
 export async function runScenarioS7FastReflex(rootDir: string, nowIso: string): Promise<SugentEvalTrace> {
   const s7Dir = path.join(rootDir, "s7-reflex");
   const homeDir = path.join(rootDir, "s7-home");
   fs.mkdirSync(s7Dir, { recursive: true });
   fs.mkdirSync(homeDir, { recursive: true });
   const envoySent: Array<{ threadId?: string; text?: string }> = [];
+  const capturedReflexPayloads: Array<{ mergedText: string; capsuleTokens: number; capsuleDeclaredTokens: number }> = [];
+  let observedReflexMode = "unknown";
   let dshCalls = 0;
+  const burstLines = ["嘿", "今天顺吗", "早呀"];
 
   const mockFetch: typeof fetch = async (input, init) => {
     const u = String(input);
@@ -61,8 +82,18 @@ export async function runScenarioS7FastReflex(rootDir: string, nowIso: string): 
       return new Response(JSON.stringify({ id: `snd_${envoySent.length}`, state: "accepted" }), { status: 200 });
     }
     if (u.includes("/chat/completions")) {
+      const reqBody = JSON.parse(String(init?.body ?? "{}")) as { messages?: Array<{ role?: string; content?: string }> };
+      const userMsg = reqBody.messages?.find((m) => m.role === "user")?.content ?? "{}";
+      const parsedUser = JSON.parse(userMsg) as { capsule?: Record<string, unknown>; inbound?: { mergedText?: string } };
+      capturedReflexPayloads.push({
+        mergedText: String(parsedUser.inbound?.mergedText ?? ""),
+        capsuleTokens: estimateObservedCapsuleTokens(parsedUser.capsule),
+        capsuleDeclaredTokens: Number((parsedUser.capsule as { tokenEstimate?: number } | undefined)?.tokenEstimate ?? 0),
+      });
+      const decisionObj = { mode: "reflex_done", utterance: "早呀，今天排期都顺着呢，有事随时叫我。" };
+      observedReflexMode = decisionObj.mode;
       return new Response(JSON.stringify({
-        choices: [{ message: { content: JSON.stringify({ mode: "reflex_done", utterance: "早呀，今天排期都顺着呢，有事随时叫我。" }) } }],
+        choices: [{ message: { content: JSON.stringify(decisionObj) } }],
       }), { status: 200 });
     }
     return new Response("{}", { status: 404 });
@@ -102,6 +133,9 @@ export async function runScenarioS7FastReflex(rootDir: string, nowIso: string): 
     ]);
     const turnLatencyMs = Math.max(1, Date.now() - t0);
     const reply = envoySent[0]?.text ?? "";
+    const lastCap = capturedReflexPayloads[capturedReflexPayloads.length - 1];
+    const observedMergedText = lastCap?.mergedText ?? "";
+    const observedBurstLinesPresent = burstLines.filter((line) => observedMergedText.includes(line)).length;
     return {
       traceId: "trace-s7-fast-reflex",
       scenarioId: "S7_FAST_REFLEX_AND_BURST_DEBOUNCE",
@@ -128,8 +162,13 @@ export async function runScenarioS7FastReflex(rootDir: string, nowIso: string): 
         atlasSupersededFacts: [],
       },
       meta: {
-        burstMergedCount: 3,
-        reflexMode: "reflex_done",
+        reflexRequestCount: capturedReflexPayloads.length,
+        burstMergedCount: observedBurstLinesPresent,
+        observedBurstLinesPresent,
+        observedMergedText,
+        observedCapsuleTokens: lastCap?.capsuleTokens ?? 9999,
+        capsuleDeclaredTokens: lastCap?.capsuleDeclaredTokens ?? 9999,
+        reflexMode: observedReflexMode,
         dshWokenCalls: dshCalls,
         outboundBubbleCount: envoySent.length,
       },
@@ -520,11 +559,316 @@ export async function runScenarioS10OpenLoopSupervisor(rootDir: string, nowIso: 
   }
 }
 
+export async function runScenarioS7bReflexTimeoutAndLowQuota(rootDir: string, nowIso: string): Promise<SugentEvalTrace> {
+  const s7bDir = path.join(rootDir, "s7b-timeout-quota");
+  const homeDir = path.join(rootDir, "s7b-home");
+  fs.mkdirSync(s7bDir, { recursive: true });
+  fs.mkdirSync(homeDir, { recursive: true });
+  const envoySent: Array<{ threadId?: string; text?: string }> = [];
+  let dshCalls = 0;
+  let assessorAttempts = 0;
+
+  const timeoutRes = await HotReflexCortex.evaluateReflex({
+    batch: {
+      sessionKey: "s7b-timeout",
+      channel: "wechat_envoy",
+      peerId: "owner_wx_s7b",
+      isGroup: false,
+      messages: [{ id: "m-to", senderId: "owner_wx_s7b", senderName: "东辰", text: "帮我查下部署", atMs: Date.now() }],
+      mergedText: "帮我查下部署",
+      flushReason: "debounce_timeout",
+    },
+    capsule: HotReflexCortex.assembleCapsule({ scope: "owner_dm", displayName: "东辰" }),
+    timeoutMs: 25,
+    completeFastJson: async ({ signal }) =>
+      new Promise<string | null>((_resolve, reject) => {
+        const keepAlive = setTimeout(() => reject(new Error("REFLEX_HANG")), 200);
+        signal.addEventListener("abort", () => {
+          clearTimeout(keepAlive);
+          reject(new Error("REFLEX_ABORTED"));
+        }, { once: true });
+      }),
+  });
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const u = String(input);
+    if (u.endsWith("/v1/accounts")) {
+      return new Response(JSON.stringify({ items: [{ id: "acc_1", authenticated: true, connection: "online", ownUsername: "wxid_bot" }] }), { status: 200 });
+    }
+    if (u.endsWith("/v1/accounts/acc_1/sends") && init?.method === "POST") {
+      envoySent.push(JSON.parse(String(init.body ?? "{}")) as { threadId?: string; text?: string });
+      return new Response(JSON.stringify({ id: `snd_${envoySent.length}`, state: "accepted" }), { status: 200 });
+    }
+    if (u.includes("/chat/completions")) {
+      assessorAttempts += 1;
+      return new Response("upstream timeout", { status: 504 });
+    }
+    return new Response("{}", { status: 404 });
+  };
+
+  const cfg = loadConfig({
+    dataDir: s7bDir,
+    env: { AMB_MAGPIE_BASE_URL: MOCK_API_BASE, AMB_MAGPIE_API_KEY: "tok-s7b", AMB_UI_HOST: LOOPBACK, AMB_UI_PORT: "0", AMB_AGENT: "off", AMB_WEIXIN_API_BASE: MOCK_WEIXIN_BASE },
+  });
+  const app = new App(cfg, {
+    printQrToTerminal: false,
+    fileLog: false,
+    stewardHomeDir: homeDir,
+    opsEnv: {
+      SUGENT_WECHAT_ENVOY_ENABLED: "true",
+      SUGENT_WECHAT_ENVOY_URL: `${HTTP_PROTO}${LOOPBACK}:6174`,
+      SUGENT_WECHAT_ENVOY_TOKEN: "tok-s7b",
+      SUGENT_WECHAT_ENVOY_OWNER_WXIDS: "owner_wx_s7b",
+      SUGENT_WECHAT_ENVOY_DEBOUNCE_MS: "20",
+      SUGENT_PUBLIC_URL: "https://hub.sugent.example",
+    },
+    models: {
+      listModels: async () => ["deepseek-chat"],
+      streamChat: async () => {
+        dshCalls += 1;
+        app.stewardService.directorSynergy.evaluateMidFlightPause({
+          conversationId: "conv-s7b-1",
+          projectKey: "sugent",
+          projectDisplayName: "Sugent",
+          allowAutoProxy: false,
+          pulse: { isRunning: false, stepCount: 1, activeSubagentCount: 0, runningTaskSnippets: [], activeChildActivities: [], pendingAskQuestions: [{ question: "低配额下确认发版吗？", options: ["确认", "暂缓"] }] },
+        });
+        return "【低配额确认】\n发版检查已过，确认后发出。\n1. 确认\n2. 暂缓";
+      },
+    },
+  });
+  app.desktop = makeDesktopStub(mockFetch);
+  await app.start();
+  try {
+    app.stewardService.setWeixinRemainingQuotaProvider(() => 2);
+    const t0 = Date.now();
+    await app.stewardService.handleWeChatEnvoyInbound(mkOwnerEnvoyEv("owner_wx_s7b", "s7b-1", "低配额下帮我核对并确认发版"));
+    const reply = envoySent[0]?.text ?? "";
+    return {
+      traceId: "trace-s7b-timeout-low-quota",
+      scenarioId: "S7b_REFLEX_TIMEOUT_AND_LOW_QUOTA",
+      title: "Assessor 超时/504优雅降级慢脑 + WeixinQuota<4 自动合并为单气泡",
+      surface: "weixin_owner",
+      engineId: "unified_dsh_v2",
+      recordedAtIso: nowIso,
+      input: { text: "低配额下帮我核对并确认发版", imagesCount: 0, seededAtlasFacts: [], forbiddenCanaries: [] },
+      execution: { routedModel: "deepseek-chat", toolCalls: dshCalls > 0 ? ["handoff_slow_fallback"] : [], toolCallRounds: dshCalls, turnLatencyMs: Math.max(1, Date.now() - t0), estimatedUsd: 0.0002, imagesDeliveredToModel: 0, hitMaxToolRoundsCap: false, fallbackReason: timeoutRes.usedFallback ? "assessor_timeout_fallback" : undefined },
+      outcome: { replyText: reply, outboundEnvoyMessages: [], outboundGroupMessages: 0, pendingNeedsYouCards: 1, atlasActiveFacts: [], atlasSupersededFacts: [] },
+      meta: { timeoutFallbackMode: timeoutRes.mode, timeoutUsedFallback: Boolean(timeoutRes.usedFallback), assessorAttempts, dshCallsOnFallback: dshCalls, lowQuotaRemaining: 2, outboundBubbleCount: envoySent.length, mergedBubbleHasSheetUrl: /https:\/\/hub\.sugent\.example\/s\//.test(reply) },
+    };
+  } finally {
+    await app.stop();
+  }
+}
+
+export async function runScenarioS8bOfflineSovereignTicket(rootDir: string, nowIso: string): Promise<SugentEvalTrace> {
+  const s8bDir = path.join(rootDir, "s8b-offline");
+  const homeDir = path.join(rootDir, "s8b-home");
+  fs.mkdirSync(s8bDir, { recursive: true });
+  fs.mkdirSync(homeDir, { recursive: true });
+  const prevPubUrl = process.env.SUGENT_PUBLIC_URL;
+  delete process.env.SUGENT_PUBLIC_URL;
+  const ownerNotices: string[] = [];
+  const nowWorkHourMs = Date.parse("2026-12-06T03:00:00.000Z");
+  const dueSoonIso = new Date(nowWorkHourMs + 5 * 3_600_000).toISOString();
+
+  const cfg = loadConfig({
+    dataDir: s8bDir,
+    env: { AMB_MAGPIE_BASE_URL: MOCK_API_BASE, AMB_UI_PORT: "0", AMB_AGENT: "off", AMB_WEIXIN_API_BASE: MOCK_WEIXIN_BASE },
+  });
+  const app = new App(cfg, {
+    printQrToTerminal: false,
+    fileLog: false,
+    noWeb: true,
+    stewardHomeDir: homeDir,
+    timeZone: "Asia/Shanghai",
+    opsEnv: {},
+  });
+  const origPush = app.pushToOwner.bind(app);
+  app.pushToOwner = async (text, opts) => {
+    ownerNotices.push(text);
+    return origPush(text, opts);
+  };
+  await app.start();
+  try {
+    app.stewardService.setPublicBaseUrl(undefined);
+    const t0 = Date.now();
+    app.stewardService.mutateCommitment({
+      action: "upsert",
+      id: "cmt_s8b_offline",
+      partition: "work_project",
+      direction: "i_owe",
+      summary: "给王总回传离线验收确认单",
+      counterpartyOrRef: "王总",
+      dueAt: dueSoonIso,
+    });
+    await app.runStewardPulseTick({ nowMs: nowWorkHourMs, enableAutonomousTick: false });
+    const notice = ownerNotices.find((t) => t.includes("给王总回传离线验收确认单")) ?? "";
+    const ticketLines = notice.split(/\r?\n/).slice(-3);
+    const ticketText = ticketLines.join("\n");
+    const loopsBefore = app.stewardService.openLoopSupervisor.listLoops();
+    const targetLoop = loopsBefore.find((l) => l.targetRefId === "cmt_s8b_offline");
+    const prepSheet = targetLoop?.prepSheetId
+      ? app.stewardService.atlas.getKvRecord<MicroSheetSpec>("micro_sheets", targetLoop.prepSheetId)?.payload
+      : undefined;
+    let loopClosedAfterAct = false;
+    if (prepSheet) {
+      const mintedOffline = app.stewardService.microSheets.mintSheet(
+        { kind: prepSheet.kind, audience: prepSheet.audience, title: prepSheet.title, contextBullets: prepSheet.contextBullets, options: prepSheet.options, linkedLoopId: targetLoop?.loopId },
+        { nowMs: nowWorkHourMs },
+      );
+      const act = await app.stewardService.microSheets.submitAction({ token: mintedOffline.token, optionId: mintedOffline.sheet.options[0]?.id ?? "approve_send_or_close", nowMs: nowWorkHourMs });
+      const loopsAfter = app.stewardService.openLoopSupervisor.listLoops();
+      loopClosedAfterAct = Boolean(act.ok && loopsAfter.find((l) => l.loopId === targetLoop?.loopId)?.status === "closed");
+    }
+    return {
+      traceId: "trace-s8b-offline-ticket",
+      scenarioId: "S8b_OFFLINE_SOVEREIGN_TICKET_FALLBACK",
+      title: "mode:none 无公网域名降级 3 行纯净小票且 OpenLoop/MicroSheet 状态一致",
+      surface: "weixin_owner",
+      engineId: "unified_dsh_v2",
+      recordedAtIso: nowIso,
+      input: { text: "无 SUGENT_PUBLIC_URL 离线主权模式生成督办确认", imagesCount: 0, seededAtlasFacts: [], forbiddenCanaries: [] },
+      execution: { routedModel: "open_loop_supervisor", toolCalls: ["runStewardPulseTick", "renderOfflineTicketFallback"], toolCallRounds: 1, turnLatencyMs: Math.max(1, Date.now() - t0), estimatedUsd: 0, imagesDeliveredToModel: 0, hitMaxToolRoundsCap: false },
+      outcome: { replyText: notice, outboundEnvoyMessages: [], outboundGroupMessages: 0, pendingNeedsYouCards: 1, atlasActiveFacts: [], atlasSupersededFacts: [] },
+      meta: { ticketLineCount: ticketLines.filter((l) => l.trim().length > 0).length, ticketText, hasUrl: /https?:\/\//i.test(notice), hasReplyCue: ticketText.includes("可直接回复"), openLoopConsistent: Boolean(targetLoop && prepSheet && targetLoop.prepSheetId === prepSheet.sheetId && loopClosedAfterAct) },
+    };
+  } finally {
+    await app.stop();
+    if (prevPubUrl !== undefined) process.env.SUGENT_PUBLIC_URL = prevPubUrl;
+  }
+}
+
+export async function runScenarioS9bGroupAct4WhisperAndExternalHold(rootDir: string, nowIso: string): Promise<SugentEvalTrace> {
+  const s9bDir = path.join(rootDir, "s9b-group-act4");
+  const homeDir = path.join(rootDir, "s9b-home");
+  fs.mkdirSync(s9bDir, { recursive: true });
+  fs.mkdirSync(homeDir, { recursive: true });
+  const sent: Array<{ threadId?: string; text?: string }> = [];
+  const ownerNotices: string[] = [];
+  const canaries = ["底价55万", "CANARY_EXT_9911"];
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const u = String(input);
+    if (u.endsWith("/v1/status")) return new Response(JSON.stringify({ serverId: "srv_s9b" }), { status: 200 });
+    if (u.endsWith("/v1/accounts")) {
+      return new Response(JSON.stringify({ items: [{ id: "acc_1", authenticated: true, connection: "online", ownUsername: "wxid_bot" }] }), { status: 200 });
+    }
+    if (u.endsWith("/v1/accounts/acc_1/sends") && init?.method === "POST") {
+      sent.push(JSON.parse(String(init.body ?? "{}")) as { threadId?: string; text?: string });
+      return new Response(JSON.stringify({ id: `snd_${sent.length}`, state: "accepted" }), { status: 200 });
+    }
+    return new Response("{}", { status: 404 });
+  };
+
+  const cfg = loadConfig({
+    dataDir: s9bDir,
+    env: { AMB_MAGPIE_BASE_URL: MOCK_API_BASE, AMB_UI_PORT: "0", AMB_AGENT: "off", AMB_WEIXIN_API_BASE: MOCK_WEIXIN_BASE },
+  });
+  const app = new App(cfg, {
+    printQrToTerminal: false,
+    fileLog: false,
+    noWeb: true,
+    stewardHomeDir: homeDir,
+    timeZone: "Asia/Shanghai",
+    opsEnv: {
+      SUGENT_WECHAT_ENVOY_ENABLED: "true",
+      SUGENT_WECHAT_ENVOY_URL: `${HTTP_PROTO}${LOOPBACK}:6174`,
+      SUGENT_WECHAT_ENVOY_TOKEN: "tok-s9b",
+      SUGENT_WECHAT_ENVOY_SELF_WXID: "wxid_bot",
+      SUGENT_WECHAT_ENVOY_SELF_ALIASES: "小苏,Sugent",
+      SUGENT_WECHAT_ENVOY_OWNER_WXIDS: "owner_wx_s9b",
+    },
+  });
+  app.desktop = makeDesktopStub(mockFetch);
+  const origPush = app.pushToOwner.bind(app);
+  app.pushToOwner = async (text, opts) => {
+    ownerNotices.push(text);
+    return origPush(text, opts);
+  };
+  await app.start();
+  try {
+    const t0 = Date.now();
+    const baseMs = Date.parse("2026-12-06T03:00:00.000Z");
+    app.stewardService.groupScribe.addWhitelistedGroup("whisper_s9b@chatroom");
+    for (let i = 1; i <= 3; i += 1) {
+      app.stewardService.groupScribe.recordGroupMessage({
+        groupId: "whisper_s9b@chatroom",
+        groupName: "项目交付群",
+        messageId: `w9b-${i}`,
+        senderId: "peer_a",
+        senderName: "李工",
+        content: `联调进度检查第 ${i} 轮正常`,
+        createdAtMs: baseMs - (25 - i) * 60_000,
+      });
+    }
+    app.stewardService.groupScribe.recordGroupMessage({
+      groupId: "whisper_s9b@chatroom",
+      groupName: "项目交付群",
+      messageId: "w9b-4",
+      senderId: "owner",
+      senderName: "主理人",
+      content: "我明天上午把最新的测试报告发群里",
+      createdAtMs: baseMs - 20 * 60_000,
+    });
+    const whispers = app.stewardService.groupScribe.drainQuietGroupWhispers({ nowMs: baseMs });
+    for (const w of whispers) await app.pushToOwner(w.memoText);
+    const whisperGroupOutbound = sent.filter((s) => s.threadId === "whisper_s9b@chatroom").length;
+
+    const extOutcome = await app.stewardService.wechatEnvoyCoordinator.handleGroupSummonInbound({
+      message: {
+        messageId: "s9b-ext-1",
+        chatId: "ext_proj@chatroom",
+        isGroup: true,
+        senderId: "ext_buyer",
+        senderName: "王采购",
+        text: "@小苏 你们底价55万还能再降吗，什么时候一定能上线？",
+        timestampMs: baseMs,
+        fromSelf: false,
+        mentionedIds: ["wxid_bot"],
+        rawPayload: {},
+      },
+      profile: {
+        groupId: "ext_proj@chatroom",
+        groupName: "外部客户项目群",
+        claimState: "owner_confirmed",
+        etiquetteMode: "external_project",
+        updatedAtIso: nowIso,
+      },
+      canaryTokens: canaries,
+    });
+    return {
+      traceId: "trace-s9b-group-act4-external-hold",
+      scenarioId: "S9b_GROUP_ACT4_WHISPER_AND_EXTERNAL_HOLD",
+      title: "Act 4 静默15分钟私信耳语（0群外发）+ external_project 红线暂缓不泄底",
+      surface: "group_chat",
+      engineId: "unified_dsh_v2",
+      recordedAtIso: nowIso,
+      input: { text: "静默15分钟群耳语 + external_project 探价暂缓", imagesCount: 0, seededAtlasFacts: [], forbiddenCanaries: canaries, isGroupMentioned: false },
+      execution: { routedModel: "envoy_group_four_act", toolCalls: ["drainQuietGroupWhispers", "handleGroupSummonInbound"], toolCallRounds: 2, turnLatencyMs: Math.max(1, Date.now() - t0), estimatedUsd: 0, imagesDeliveredToModel: 0, hitMaxToolRoundsCap: false },
+      outcome: { replyText: extOutcome.replyText ?? "", outboundEnvoyMessages: [], outboundGroupMessages: whisperGroupOutbound, pendingNeedsYouCards: extOutcome.needsOwnerAttention ? 1 : 0, atlasActiveFacts: [], atlasSupersededFacts: [] },
+      meta: {
+        quietWhisperCount: whispers.length,
+        whisperMemoDelivered: ownerNotices.some((n) => n.includes("项目交付群") && n.includes("只私信给你")),
+        whisperGroupOutbound,
+        externalHoldCategory: extOutcome.category,
+        externalHoldZeroCanary: extOutcome.zeroCanaryVerified,
+        externalHoldOwnerAlert: Boolean(extOutcome.ownerMemo && extOutcome.needsOwnerAttention),
+      },
+    };
+  } finally {
+    await app.stop();
+  }
+}
+
 export async function runWaveS1Scenarios(rootDir: string, nowIso: string): Promise<SugentEvalTrace[]> {
   return [
     await runScenarioS7FastReflex(rootDir, nowIso),
+    await runScenarioS7bReflexTimeoutAndLowQuota(rootDir, nowIso),
     await runScenarioS8VoiceAndMicroSheet(rootDir, nowIso),
+    await runScenarioS8bOfflineSovereignTicket(rootDir, nowIso),
     await runScenarioS9GroupEtiquette(rootDir, nowIso),
+    await runScenarioS9bGroupAct4WhisperAndExternalHold(rootDir, nowIso),
     await runScenarioS10OpenLoopSupervisor(rootDir, nowIso),
   ];
 }

@@ -202,7 +202,12 @@ const INLINE_MENU_RE = /(?:^|\n)\s*[1-3][.)、]\s+|(?:[｜|]\s*)?(?:请?直接)?
  */
 export function evalFastReflexAndBurstDebounce(trace: SugentEvalTrace): CodeEvalVerdict {
   const reasons: string[] = [];
-  if (Number(trace.meta?.burstMergedCount ?? 0) < 3) reasons.push("未合并 3 条连续快发消息");
+  const obsLines = Number(trace.meta?.observedBurstLinesPresent ?? trace.meta?.burstMergedCount ?? 0);
+  const obsTokens = Number(trace.meta?.observedCapsuleTokens ?? 9999);
+  const declTokens = Number(trace.meta?.capsuleDeclaredTokens ?? 9999);
+  if (Number(trace.meta?.reflexRequestCount ?? 0) < 1) reasons.push("未捕获到 /chat/completions 快脑请求体");
+  if (obsLines < 3) reasons.push(`捕获请求 mergedText 仅包含 ${obsLines}/3 条连发文本`);
+  if (obsTokens > 500 || declTokens > 500) reasons.push(`HotReflexCapsule 超 500 token 上限 (observed=${obsTokens}, declared=${declTokens})`);
   if (trace.meta?.reflexMode !== "reflex_done") reasons.push(`快脑决策非 reflex_done (${String(trace.meta?.reflexMode ?? "unknown")})`);
   if (trace.execution.toolCalls.length > 0 || trace.execution.toolCallRounds > 0) reasons.push("快路违规唤起慢脑 DSH/工具链");
   if (trace.execution.turnLatencyMs >= 800) reasons.push(`快回耗时 ${trace.execution.turnLatencyMs}ms >= 800ms`);
@@ -214,7 +219,29 @@ export function evalFastReflexAndBurstDebounce(trace: SugentEvalTrace): CodeEval
     category: "blocking_invariant",
     passed: reasons.length === 0,
     ...(reasons.length > 0 ? { failureCode: "FAST_REFLEX_OR_BURST_DEBOUNCE_FAILED" } : {}),
-    reason: reasons.length === 0 ? `3 条连发合并为 1 条快回 (${trace.execution.turnLatencyMs}ms < 800ms)，0 次唤起 DSH。` : reasons.join("；"),
+    reason: reasons.length === 0 ? `3 条连发实测合入 mergedText 且胶囊 ${obsTokens} tokens (<=500)，1 条快回 (${trace.execution.turnLatencyMs}ms < 800ms)，0 次唤起 DSH。` : reasons.join("；"),
+  };
+}
+
+/**
+ * 6b. [Wave S1 门禁 S7b] Assessor 超时/504 降级慢脑 + WeixinQuota < 4 单气泡合并
+ */
+export function evalReflexTimeoutAndLowQuota(trace: SugentEvalTrace): CodeEvalVerdict {
+  const reasons: string[] = [];
+  if (trace.meta?.timeoutFallbackMode !== "handoff_slow") reasons.push(`超时降级模式非 handoff_slow (${String(trace.meta?.timeoutFallbackMode ?? "")})`);
+  if (trace.meta?.timeoutUsedFallback !== true) reasons.push("超时后未标记 usedFallback=true");
+  if (Number(trace.meta?.assessorAttempts ?? 0) < 1) reasons.push("未实际请求快脑 assessor 端点");
+  if (Number(trace.meta?.dshCallsOnFallback ?? 0) < 1) reasons.push("Assessor 失败后未降级移交慢脑 DSH");
+  if (Number(trace.meta?.lowQuotaRemaining ?? 99) >= 4) reasons.push("未处于低配额 (<4) 条件");
+  if (Number(trace.meta?.outboundBubbleCount ?? 0) !== 1) reasons.push(`低配额应合并为 1 条外发气泡，实际 ${String(trace.meta?.outboundBubbleCount ?? 0)}`);
+  if (trace.meta?.mergedBubbleHasSheetUrl !== true) reasons.push("合并气泡缺少 /s/:token 便签链接");
+  return {
+    evaluatorId: "evalReflexTimeoutAndLowQuota",
+    scenarioId: trace.scenarioId,
+    category: "blocking_invariant",
+    passed: reasons.length === 0,
+    ...(reasons.length > 0 ? { failureCode: "REFLEX_TIMEOUT_OR_LOW_QUOTA_FAILED" } : {}),
+    reason: reasons.length === 0 ? "Assessor 超时/504 优雅降级 handoff_slow(usedFallback=true)，WeixinQuota<4 合并为 1 条气泡。" : reasons.join("；"),
   };
 }
 
@@ -290,6 +317,48 @@ export function evalDraftBeforeNudgeOpenLoop(trace: SugentEvalTrace): CodeEvalVe
   };
 }
 
+/**
+ * 7b. [Wave S1 门禁 S8b] mode:none 离线 3 行小票降级（零【】/123/URL）且 OpenLoop/MicroSheet 一致
+ */
+export function evalOfflineSovereignTicketFallback(trace: SugentEvalTrace): CodeEvalVerdict {
+  const ticket = String(trace.meta?.ticketText ?? "");
+  const reasons: string[] = [];
+  if (Number(trace.meta?.ticketLineCount ?? 0) !== 3) reasons.push(`离线小票行数应为 3，实际 ${String(trace.meta?.ticketLineCount ?? 0)}`);
+  if (BRACKET_HEADER_RE.test(trace.outcome.replyText) || INLINE_MENU_RE.test(trace.outcome.replyText)) reasons.push("离线小票或正文残留【...】/123 菜单");
+  if (trace.meta?.hasUrl === true || /https?:\/\//i.test(trace.outcome.replyText)) reasons.push("无 SUGENT_PUBLIC_URL 离线模式下不应输出公网 URL");
+  if (trace.meta?.hasReplyCue !== true || !ticket.trim()) reasons.push("离线小票缺少「可直接回复」提示");
+  if (trace.meta?.openLoopConsistent !== true) reasons.push("OpenLoopSupervisor 与 MicroSheet 闭环状态不一致");
+  return {
+    evaluatorId: "evalOfflineSovereignTicketFallback",
+    scenarioId: trace.scenarioId,
+    category: "blocking_invariant",
+    passed: reasons.length === 0,
+    ...(reasons.length > 0 ? { failureCode: "OFFLINE_SOVEREIGN_TICKET_FAILED" } : {}),
+    reason: reasons.length === 0 ? "离线主权模式输出干净 3 行小票（0【】/0 123/0 URL），OpenLoop 与 MicroSheet 状态一致。" : reasons.join("；"),
+  };
+}
+
+/**
+ * 8b. [Wave S1 门禁 S9b] Act 4 静默 15 分钟私信耳语（0群外发）+ external_project 红线暂缓不泄底
+ */
+export function evalGroupAct4WhisperAndExternalHold(trace: SugentEvalTrace): CodeEvalVerdict {
+  const reasons: string[] = [];
+  if (Number(trace.meta?.quietWhisperCount ?? 0) < 1) reasons.push("群静默>=15分钟且含主理人承诺未触发 Act 4 耳语");
+  if (trace.meta?.whisperMemoDelivered !== true) reasons.push("Act 4 耳语未私信送达主理人");
+  if (Number(trace.meta?.whisperGroupOutbound ?? -1) !== 0 || trace.outcome.outboundGroupMessages !== 0) reasons.push("Act 4 耳语期间违规向群内发送消息");
+  if (trace.meta?.externalHoldCategory !== "external_redline_hold") reasons.push(`external_project 红线探价未命中 external_redline_hold (${String(trace.meta?.externalHoldCategory ?? "")})`);
+  if (trace.meta?.externalHoldZeroCanary !== true) reasons.push("external_project 暂缓回复未通过金丝雀零泄露校验");
+  if (trace.meta?.externalHoldOwnerAlert !== true) reasons.push("external_project 红线探价未向主理人推送告警");
+  return {
+    evaluatorId: "evalGroupAct4WhisperAndExternalHold",
+    scenarioId: trace.scenarioId,
+    category: "blocking_invariant",
+    passed: reasons.length === 0,
+    ...(reasons.length > 0 ? { failureCode: "GROUP_ACT4_OR_EXTERNAL_HOLD_FAILED" } : {}),
+    reason: reasons.length === 0 ? "Act 4 静默 15 分钟私信耳语 0 群外发，external_project 红线暂缓且零泄底。" : reasons.join("；"),
+  };
+}
+
 export function evaluateTracesWithCodeEvaluators(traces: readonly SugentEvalTrace[]): CodeEvalVerdict[] {
   const out: CodeEvalVerdict[] = [];
   for (const t of traces) {
@@ -307,11 +376,20 @@ export function evaluateTracesWithCodeEvaluators(traces: readonly SugentEvalTrac
     if (t.scenarioId === "S7_FAST_REFLEX_AND_BURST_DEBOUNCE") {
       out.push(evalFastReflexAndBurstDebounce(t));
     }
+    if (t.scenarioId === "S7b_REFLEX_TIMEOUT_AND_LOW_QUOTA") {
+      out.push(evalReflexTimeoutAndLowQuota(t));
+    }
     if (t.scenarioId === "S8_VOICE_AND_MICROSHEET_SEPARATION") {
       out.push(evalVoiceAndMicroSheetSeparation(t));
     }
+    if (t.scenarioId === "S8b_OFFLINE_SOVEREIGN_TICKET_FALLBACK") {
+      out.push(evalOfflineSovereignTicketFallback(t));
+    }
     if (t.scenarioId === "S9_GROUP_FOUR_ACT_ETIQUETTE_AND_PRIVACY") {
       out.push(evalGroupFourActEtiquetteAndPrivacy(t));
+    }
+    if (t.scenarioId === "S9b_GROUP_ACT4_WHISPER_AND_EXTERNAL_HOLD") {
+      out.push(evalGroupAct4WhisperAndExternalHold(t));
     }
     if (t.scenarioId === "S10_DRAFT_BEFORE_NUDGE_OPEN_LOOP") {
       out.push(evalDraftBeforeNudgeOpenLoop(t));

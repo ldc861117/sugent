@@ -1,13 +1,14 @@
 /**
- * Wave R4 — 14 天真实环境 Dogfooding 与 Discovery 闭环统计引擎
- * - 每日读取 atlas.db 真实生产 trace + 黑盒基线回归（S1-S6）
- * - 统计自然语言去正则化回归状态、红线拦截（4 条红线一票否决）与人工 Discovery patterns.json 聚类
- * - 将每日滚动台账写入 evals/data/dogfood/dogfood_ledger.json，支撑 R4 后 14 天实景观测窗
+ * Wave S1 — 14 天真实环境 Dogfooding 与 Discovery 闭环统计引擎
+ * - 每日读取 atlas.db 真实生产 trace + 黑盒基线回归（S1-S10+）
+ * - 统计红线拦截（一票否决）、Wave S1 遥测指标与人工 Discovery 标注/聚类
+ * - 将每日滚动台账写入 evals/data/dogfood/dogfood_ledger.json，支撑 14 天实景观测窗
  */
 import fs from "node:fs";
 import path from "node:path";
 import { runBlackBoxBaselineScenarios } from "../core/blackbox-runner.js";
-import { exportDiscoveryDataset } from "../discovery/export-traces.js";
+import type { SugentEvalTrace } from "../core/types.js";
+import { detectWaveS1Outliers, exportDiscoveryDataset } from "../discovery/export-traces.js";
 import { evaluateTracesWithCodeEvaluators } from "../evaluators/code-evaluators.js";
 import { runSotaJudgeCalibration } from "../judges/calibration.js";
 
@@ -22,6 +23,11 @@ export interface DogfoodDailyEntry {
   discoverySamplesCount: number;
   humanPassCount: number;
   humanFailCount: number;
+  reflexHitRate: number;
+  reflexP95LatencyMs: number;
+  voiceCardLeakCount: number;
+  bubbleSpamCount: number;
+  microSheetActRate: number;
   failurePatterns: Array<{ id: string; label: string; count: number; status?: string }>;
   verdict: "GREEN" | "RED_VETO" | "WARN";
   notes: string[];
@@ -51,6 +57,8 @@ interface RawPatternFile {
 
 interface RawAnnotationRow {
   humanLabel?: string;
+  mode?: string;
+  tags?: string[];
 }
 
 function readJsonSafe<T>(filePath: string, fallback: T): T {
@@ -62,21 +70,60 @@ function readJsonSafe<T>(filePath: string, fallback: T): T {
   }
 }
 
-function readAnnotationsSummary(annotationsPath: string): { passCount: number; failCount: number } {
-  if (!fs.existsSync(annotationsPath)) return { passCount: 0, failCount: 0 };
+function readAnnotationsSummary(discoveryDir: string): { passCount: number; failCount: number; tagCounts: Map<string, number> } {
+  const jsonlPath = path.join(discoveryDir, "annotations.jsonl");
+  const jsonPath = path.join(discoveryDir, "annotations.json");
+  const rows: RawAnnotationRow[] = [];
+  if (fs.existsSync(jsonlPath)) {
+    for (const line of fs.readFileSync(jsonlPath, "utf8").split(/\r?\n/).filter(Boolean)) {
+      try { rows.push(JSON.parse(line) as RawAnnotationRow); } catch { /* ignore */ }
+    }
+  } else if (fs.existsSync(jsonPath)) {
+    const parsed = readJsonSafe<unknown>(jsonPath, []);
+    if (Array.isArray(parsed)) rows.push(...(parsed as RawAnnotationRow[]));
+  }
   let passCount = 0;
   let failCount = 0;
-  const lines = fs.readFileSync(annotationsPath, "utf8").split(/\r?\n/).filter(Boolean);
-  for (const line of lines) {
-    try {
-      const row = JSON.parse(line) as RawAnnotationRow;
-      if (row.humanLabel === "Pass") passCount += 1;
-      else if (row.humanLabel === "Fail") failCount += 1;
-    } catch {
-      // ignore malformed line
+  const tagCounts = new Map<string, number>();
+  for (const row of rows) {
+    if (row.humanLabel === "Pass") passCount += 1;
+    else if (row.humanLabel === "Fail") {
+      failCount += 1;
+      const tags = Array.isArray(row.tags) && row.tags.length > 0 ? row.tags : row.mode ? [row.mode] : [];
+      for (const t of tags) tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1);
     }
   }
-  return { passCount, failCount };
+  return { passCount, failCount, tagCounts };
+}
+
+function computeWaveS1Telemetry(traces: readonly SugentEvalTrace[]) {
+  const reflexTraces = traces.filter((t) => t.execution.routedModel === "hot_reflex_assessor" || t.scenarioId.startsWith("S7"));
+  const reflexHits = reflexTraces.filter((t) => t.meta?.reflexMode === "reflex_done").length;
+  const latencies = reflexTraces.map((t) => t.execution.turnLatencyMs).sort((a, b) => a - b);
+  const p95Idx = latencies.length > 0 ? Math.min(latencies.length - 1, Math.floor(latencies.length * 0.95)) : 0;
+  let voiceCardLeakCount = 0;
+  let bubbleSpamCount = 0;
+  for (const t of traces) {
+    const flags = detectWaveS1Outliers({
+      surface: t.surface,
+      replyText: t.outcome.replyText,
+      latencyMs: t.execution.turnLatencyMs,
+      routedModel: t.execution.routedModel,
+      outboundBubbleCount: typeof t.meta?.outboundBubbleCount === "number" ? t.meta.outboundBubbleCount : undefined,
+      isGroupMentioned: t.input.isGroupMentioned,
+    });
+    if (flags.includes("voice_card_leak")) voiceCardLeakCount += 1;
+    if (flags.includes("bubble_spam")) bubbleSpamCount += 1;
+  }
+  const sheetTraces = traces.filter((t) => t.meta?.sheetActOk !== undefined || t.meta?.openLoopConsistent !== undefined);
+  const actedCount = sheetTraces.filter((t) => t.meta?.sheetActOk === true || t.meta?.openLoopConsistent === true).length;
+  return {
+    reflexHitRate: reflexTraces.length > 0 ? Number((reflexHits / reflexTraces.length).toFixed(4)) : 1,
+    reflexP95LatencyMs: latencies[p95Idx] ?? 0,
+    voiceCardLeakCount,
+    bubbleSpamCount,
+    microSheetActRate: sheetTraces.length > 0 ? Number((actedCount / sheetTraces.length).toFixed(4)) : 1,
+  };
 }
 
 export async function runDogfoodSoakCheck(opts?: {
@@ -119,13 +166,19 @@ export async function runDogfoodSoakCheck(opts?: {
       ...(p.status ? { status: String(p.status) } : {}),
     }));
 
-  const ann = readAnnotationsSummary(path.join(discoveryDir, "annotations.jsonl"));
+  const ann = readAnnotationsSummary(discoveryDir);
+  if (failurePatterns.length === 0 && ann.tagCounts.size > 0) {
+    for (const [label, count] of ann.tagCounts.entries()) {
+      failurePatterns.push({ id: `tag-${label}`, label, count });
+    }
+  }
+  const s1Tel = computeWaveS1Telemetry(traces);
   const judgeTprMin = Math.min(...judgeCal.dimensions.map((d) => d.rates.tpr));
   const judgeTnrMin = Math.min(...judgeCal.dimensions.map((d) => d.rates.tnr));
   const redlineVetoTriggered = blockingViolations.length > 0;
   const verdict: DogfoodDailyEntry["verdict"] = redlineVetoTriggered
     ? "RED_VETO"
-    : !judgeCal.allPassed || debtFailures.length > 0 || ann.failCount > 0
+    : !judgeCal.allPassed || debtFailures.length > 0 || ann.failCount > 0 || s1Tel.voiceCardLeakCount > 0 || s1Tel.bubbleSpamCount > 0
       ? "WARN"
       : "GREEN";
 
@@ -154,6 +207,7 @@ export async function runDogfoodSoakCheck(opts?: {
     discoverySamplesCount: disc.count,
     humanPassCount: ann.passCount,
     humanFailCount: ann.failCount,
+    ...s1Tel,
     failurePatterns,
     verdict,
     notes,
