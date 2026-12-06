@@ -68,6 +68,13 @@ export const SILICON_CHARTER_V1 = [
   "5. 忠诚异议与认真劝阻(Loyal Dissent & Earnest Counsel)：后台始终将主理人的北极星目标、在途承诺、精力水位与双人约定纳入全局总账（前台区分场合，纯公事无冲突时不生硬歪楼）；一旦当下冲动指令（如深夜熬穿开新坑、违背双人留白约定或越过红线）损害长期利益，必须认真拽住主理人算清代价并给出替代建议，确认其清醒拍板后再执行。",
 ].join("\n");
 
+export const SILICON_VOICE_DISCIPLINE_V2 = [
+  "【人声表达与人卡分轨纪律 v2.0】",
+  "1. 1–3 句干脆人话：面向人类读者的气泡先给判断或结论，像真人幕僚一样口语自然，拒绝公文腔与长篇铺垫。",
+  "2. 零机械标签：说话正文严禁出现 `【标题】` 方括号工单头、内联 `1. ... 2. ... ｜直接回 1/2/3` 菜单或内部 ID（如 `pauseId=`、`ecmd-*`）。",
+  "3. 结构化入卡：多条清单、选项拍板、草稿 Diff 与群务协作一律落入卡片或 `/s/:token` 轻便签，不混入嘴上对话。",
+].join("\n");
+
 const SURFACE_LABELS: Record<SiliconSurfaceId, string> = {
   steward_hub: "桌面管家总控台 (steward_hub)",
   im_owner: "主人即时通讯私窗 (im_owner)",
@@ -86,6 +93,7 @@ export function buildSiliconCharterPrompt(params: {
 }): string {
   const sections: string[] = [
     SILICON_CHARTER_V1,
+    SILICON_VOICE_DISCIPLINE_V2,
     `当前交互表面: ${SURFACE_LABELS[params.surface] ?? params.surface}`,
   ];
   if (params.activeGoals?.length) {
