@@ -743,6 +743,11 @@ export class StewardMemoryAndDuoDomain {
       loyalDissentSignal: loyalDissent,
     });
     const guards = snap.guardrails.filter((g) => g.kind === "hard_redline" || g.kind === "tombstone").slice(0, 3);
+    const domainNodes = this.ctx.atlas.listRecentNodes({
+      planePrefix: "domain_work",
+      strata: ["crystallized_wisdom", "verified_fact"],
+      limit: 2,
+    });
     const duoView = this.getOwnerDuoPanoramicView();
     const trimmedUserText = String(userText ?? "").trim();
     const duoRelevance = trimmedUserText
@@ -755,6 +760,7 @@ export class StewardMemoryAndDuoDomain {
       : undefined;
     const parts = [charter];
     if (guards.length) parts.push(`【红线与墓碑】\n${guards.map((g) => `- ${g.statement.slice(0, 60)}`).join("\n")}`);
+    if (domainNodes.length) parts.push(`【领域沉淀 (domain_work)】\n${domainNodes.map((n) => `- [${n.plane}] ${n.name}：${n.summary.slice(0, 60)}`).join("\n")}`);
     if (duoRelevance?.mode === "background_silent_ledger") {
       parts.push(duoRelevance.promptDirective);
     } else if (duoView.synastrySummary || duoView.crystallizedCrystals.length || duoView.activeCommitments.length) {
@@ -769,13 +775,15 @@ export class StewardMemoryAndDuoDomain {
       parts.push(`【双人空间摘要 (看场合不硬歪楼)】\n${duoLines.join("\n")}`);
     }
     const fleet = this.ctx.opsDomain().getMergedOpsFleetSnapshot();
-    const attentionProjects = (fleet?.projects ?? [])
-      .filter((p) => p.status === "running" || p.boardStatus === "pending_review" || p.gitSync?.needsAttention)
+    const filteredProjects = (fleet?.projects ?? [])
+      .filter((p) => p.status === "running" || p.boardStatus === "pending_review" || p.gitSync?.needsAttention);
+    const attentionProjects = (filteredProjects.length > 0 ? filteredProjects : (fleet?.projects ?? []))
       .slice(0, 3)
       .map((p) => {
         const gs = p.gitSync;
         const gitTag = gs?.needsAttention ? " · Git待处理" : "";
-        return `- ${p.displayName || p.projectKey} [${p.boardStatus || p.status || "idle"}${gitTag}]`;
+        const st = p.boardStatus || p.status || "idle";
+        return `- ${p.displayName || p.projectKey} [${st.slice(0, 60)}${gitTag}]`;
       });
     parts.push([
       "【按需工具与语音纪律】",

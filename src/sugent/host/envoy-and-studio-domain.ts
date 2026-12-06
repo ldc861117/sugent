@@ -298,6 +298,10 @@ export class StewardEnvoyAndStudioDomain {
     }
     if (msg.isGroup) {
       const profile = ev.managedGroup ?? this.ctx.wechatEnvoyPoller.getManagedGroup(msg.chatId);
+      if (!profile && this.ctx.opts.conciergeBridge?.getStatus().enabled) {
+        await this.ctx.opts.conciergeBridge.ingestWeChatEnvoyEvent(ev);
+        return;
+      }
       if (profile || this.ctx.wechatEnvoyPoller.getConfig().allowedGroupIds.includes(msg.chatId)) {
         this.ctx.groupScribe.allowGroup(msg.chatId);
       }
