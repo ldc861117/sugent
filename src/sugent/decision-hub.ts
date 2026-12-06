@@ -6,6 +6,7 @@ import type { Attention, AttentionItem, AttentionKind } from "../tasks/attention
 import type { TaskService } from "../tasks/service.js";
 import type { ConciergeChannelBridge } from "./concierge-channel-bridge.js";
 import type { WebDialogThreadRegistry, WebDialogThreadView } from "./dialog-threads.js";
+import type { MicroSheetKind, MicroSheetMintInput, MicroSheetOption } from "./micro-sheet-service.js";
 import type { SugentStewardHostService } from "./steward-host-service.js";
 
 export type DecisionCategory =
@@ -1241,4 +1242,59 @@ export class SugentDecisionHub {
     }
     return "";
   }
+
+  toMicroSheetSpec(item: DecisionBriefItem): MicroSheetMintInput {
+    return toMicroSheetSpec(item);
+  }
+}
+
+/**
+ * 将 DecisionBriefItem 转换为 MicroSheetService.mintSheet 所需的轻便签输入规格。
+ */
+export function toMicroSheetSpec(item: DecisionBriefItem): MicroSheetMintInput {
+  const kind: MicroSheetKind =
+    item.category === "group_digest"
+      ? "digest"
+      : item.category === "concierge" || item.category === "ag_pause"
+        ? "draft_review"
+        : "verdict";
+
+  const rawBullets = [
+    item.summary,
+    ...(item.whyAndOrigin?.stepsTaken ?? []),
+    ...(item.contextAndGuardrails?.relatedFacts ?? []),
+    ...(item.contextAndGuardrails?.guardrails ?? []),
+  ];
+  const seen = new Set<string>();
+  const contextBullets: string[] = [];
+  for (const raw of rawBullets) {
+    const clean = clip(raw, 180);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    contextBullets.push(clean);
+    if (contextBullets.length >= 6) break;
+  }
+
+  const options: MicroSheetOption[] = (item.options ?? []).map((o) => ({
+    id: o.actionId,
+    label: o.label,
+    tone: o.variant ?? (o.recommended ? "primary" : "default"),
+    ...(o.consequencePreview ? { consequenceHint: o.consequencePreview } : {}),
+  }));
+
+  const loopId = typeof item.metadata?.loopId === "string" ? item.metadata.loopId : undefined;
+  const detail = item.whyAndOrigin?.detailText ? String(item.whyAndOrigin.detailText).trim() : "";
+
+  return {
+    kind,
+    audience: "owner_only",
+    title: item.title,
+    ...(item.whyAndOrigin?.triggerSource ? { subtitle: item.whyAndOrigin.triggerSource } : {}),
+    contextBullets,
+    ...(detail && detail !== item.summary ? { draftOrDiffBody: detail } : {}),
+    options,
+    ...(item.allowCustomInput ? { allowFreeText: true } : {}),
+    ...(loopId ? { linkedLoopId: loopId } : {}),
+    linkedDecisionId: item.id,
+  };
 }
