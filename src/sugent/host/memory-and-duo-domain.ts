@@ -505,13 +505,14 @@ export class StewardMemoryAndDuoDomain {
     return { ...out, sleepConsolidation: asyncSleep };
   }
 
-  async curateHistoricalPortraitBatch(opts: { maxConversations?: number; maxFootprints?: number } = {}): Promise<{
+  async curateHistoricalPortraitBatch(opts: { maxConversations?: number; maxFootprints?: number; minIntervalMs?: number } = {}): Promise<{
     ok: true;
     processedConversations: number;
     processedFootprints: number;
     added: number;
     removed: number;
     caughtUp: boolean;
+    throttled?: boolean;
   }> {
     const cursorRec = this.ctx.atlas.getKvRecord<{
       transcriptSeq?: number;
@@ -519,7 +520,14 @@ export class StewardMemoryAndDuoDomain {
       batchesRun?: number;
       totalAdded?: number;
       totalRemoved?: number;
+      updatedAtIso?: string;
     }>("historical_curation", "cursor_v1")?.payload ?? {};
+    if (opts.minIntervalMs && opts.minIntervalMs > 0 && cursorRec.updatedAtIso) {
+      const elapsed = (Date.parse(this.ctx.nowIsoFn()) || Date.now()) - (Date.parse(cursorRec.updatedAtIso) || 0);
+      if (elapsed >= 0 && elapsed < opts.minIntervalMs) {
+        return { ok: true, processedConversations: 0, processedFootprints: 0, added: 0, removed: 0, caughtUp: false, throttled: true };
+      }
+    }
     const completeFn = this.ctx.buildRoleCompleteFn("steward");
     if (!completeFn) {
       return { ok: true, processedConversations: 0, processedFootprints: 0, added: 0, removed: 0, caughtUp: false };

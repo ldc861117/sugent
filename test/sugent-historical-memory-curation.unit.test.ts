@@ -264,6 +264,8 @@ describe("DSH Historical Memory Curation & Envoy Anti-Noise Invariants", () => {
 
     const b3 = await service.curateHistoricalPortraitBatch();
     expect(b3.caughtUp).toBe(true);
+    const bThrottled = await service.curateHistoricalPortraitBatch({ minIntervalMs: 60_000 });
+    expect(bThrottled.throttled).toBe(true);
     expect(synced.length).toBe(2);
     expect(synced[0]?.topic).toBe("项目");
     expect(synced[1]?.topic).toBe("兴趣与审美");
