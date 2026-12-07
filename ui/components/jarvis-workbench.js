@@ -265,7 +265,7 @@ export function EnvoyReloginDialog({ modal, onClose, onCopyCmd }) {
     </div>
     <div class="sg-mind-body">
       ${modal?.qrImageBase64
-        ? html`<div style="display:flex;justify-content:center;padding:8px 0;"><img src=${`data:image/png;base64,${modal.qrImageBase64}`} alt="WeChat Envoy Login QR" style="max-width:240px;border-radius:10px;" /></div>`
+        ? html`<div style="display:flex;justify-content:center;padding:var(--space-2) 0;"><img src=${`data:image/png;base64,${modal.qrImageBase64}`} alt="WeChat Envoy Login QR" style="max-width:240px;border-radius:var(--r-lg);" /></div>`
         : modal?.qrAscii
           ? html`<pre class="sg-preview-pre">${modal.qrAscii}</pre>`
           : modal?.qrUrl
