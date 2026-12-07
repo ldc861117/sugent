@@ -26,6 +26,7 @@ import {
   type DirectStewardTurnInput,
 } from "./chat-transcript-recall.js";
 import { sealExternalEvent } from "./security-envelope.js";
+import type { EnvironmentSourceStore } from "./environment-source-manifest.js";
 import type { GraphPlaneId, StereoscopicAtlas } from "./stereoscopic-atlas.js";
 
 type AtlasDeltaInput = Parameters<StereoscopicAtlas["applyDelta"]>[0];
@@ -48,6 +49,31 @@ export interface ParsedGeminiExchange {
   assistantResponse: string;
   sourceVariant: "details" | "user_interactions" | "safe_html" | "conversations" | "html";
 }
+
+export interface ParsedPassiveFootprint {
+  recordId: string;
+  timestampMs: number;
+  inlineText: string;
+  originChannel: "youtube" | "google_search" | "google_activity";
+}
+
+const PASSIVE_FOOTPRINT_PREFIX_RE =
+  /^(?:Watched|Liked|Disliked|Subscribed to|Saved|Visited|Viewed|Searched for|Listened to)(?:[\s\u00a0:：]|$)/i;
+const GEMINI_HTML_PROMPT_RE = /^(?:Prompted|Used Gemini Apps\s*[-—:]?\s*|提问[：:\s]*)/i;
+const NON_GEMINI_PRODUCT_HEADERS = new Set([
+  "youtube",
+  "youtube music",
+  "youtube and youtube music",
+  "search",
+  "video search",
+  "image search",
+  "chrome",
+  "google play store",
+  "maps",
+  "discover",
+  "ads",
+  "assistant",
+]);
 
 export interface ReconstructedGeminiConversation {
   conversationId: string;
@@ -74,6 +100,7 @@ export interface ImportGeminiTakeoutOptions {
   dataDir: string;
   atlas: StereoscopicAtlas;
   chatRecall: ChatTranscriptRecallService;
+  envSources?: EnvironmentSourceStore;
   dryRun?: boolean;
   maxConversations?: number;
   maxAtlasNodes?: number;
@@ -92,6 +119,8 @@ export interface ImportGeminiTakeoutResult {
   importedExchanges: number;
   reconstructedConversations: number;
   salientAtlasNodesCreated: number;
+  coldFootprintsIndexed?: number;
+  skippedNonGeminiActivities?: number;
   dryRun: boolean;
   conversationsPreview: Array<{
     conversationId: string;
@@ -223,8 +252,11 @@ export function stripHtmlPreservingStructure(rawHtml: string): string {
     const tagToken = rawTag.split(/[\s/>]/)[0] ?? "";
     if (
       tagToken === "br" ||
+      tagToken === "p" ||
       tagToken === "/p" ||
+      tagToken === "div" ||
       tagToken === "/div" ||
+      tagToken === "li" ||
       tagToken === "/li" ||
       tagToken === "/tr" ||
       tagToken === "/blockquote" ||
@@ -386,8 +418,17 @@ export function parseGeminiTakeoutJson(rawJson: string, fallbackNowMs = Date.now
     const item = parsed[i];
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
+    const headerLower = typeof rec.header === "string" ? rec.header.trim().toLowerCase() : "";
     const ts = parseTimestamp(rec.time ?? rec.timestamp, fallbackNowMs + i * 1000);
     const titleUrl = typeof rec.titleUrl === "string" ? rec.titleUrl : undefined;
+    const rawTitlePreview = typeof rec.title === "string" ? rec.title.trim() : "";
+    const hasGeminiUrl = Boolean(titleUrl && /(?:gemini|bard)\.google\.com/i.test(titleUrl));
+    if (
+      (headerLower && NON_GEMINI_PRODUCT_HEADERS.has(headerLower)) ||
+      (!hasGeminiUrl && PASSIVE_FOOTPRINT_PREFIX_RE.test(rawTitlePreview))
+    ) {
+      continue;
+    }
 
     // Variant A: details array [{ name: "Request", value }, { name: "Response", value }]
     if (Array.isArray(rec.details)) {
@@ -496,7 +537,6 @@ export function parseGeminiTakeoutHtml(rawHtml: string, fallbackNowMs = Date.now
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i] ?? "";
     const urlMatch = /href="(https:\/\/gemini\.google\.com\/app\/(?:c\/)?[A-Za-z0-9_-]+[^"]{0,256})"/i.exec(block);
-    const convId = extractConversationIdFromUrl(urlMatch?.[1]) ?? `gem_html_${fallbackNowMs}_${i + 1}`;
 
     const contentOpen = /<div[^>]{0,512}class="[^"]{0,256}\bcontent-cell\b[^"]{0,256}"[^>]{0,256}>/i.exec(block);
     let cellBody = block;
@@ -527,13 +567,24 @@ export function parseGeminiTakeoutHtml(rawHtml: string, fallbackNowMs = Date.now
     if (bodyLines.length === 0) continue;
 
     const firstLine = bodyLines[0] ?? "";
+    if (!urlMatch && !GEMINI_HTML_PROMPT_RE.test(firstLine) && PASSIVE_FOOTPRINT_PREFIX_RE.test(firstLine)) {
+      continue;
+    }
+    if (!urlMatch && !GEMINI_HTML_PROMPT_RE.test(firstLine)) {
+      const hasProductSignal = /\b(?:Gemini Apps|Bard)\b|Gemini 应用/i.test(block);
+      if (!hasProductSignal) continue;
+    }
+
     const promptMatch = /^(?:Prompted|Used Gemini Apps\s*[-—:]?\s*|提问[：:\s]*)([\s\S]*)$/i.exec(firstLine);
     const userPrompt = clipTurnContent((promptMatch?.[1]?.trim() || firstLine).trim());
     const assistantResponse = clipTurnContent(bodyLines.slice(1).join("\n").trim());
     if (!userPrompt && !assistantResponse) continue;
 
     const tsIso = new Date(tsMs).toISOString();
-    const exchangeId = sha256Hex(`${convId}:${tsIso}:${userPrompt}:${assistantResponse}`).slice(0, 24);
+    const stableTimeKey = dateLineIdx >= 0 ? tsIso : "notime";
+    const convId =
+      extractConversationIdFromUrl(urlMatch?.[1]) ?? `gem_html_${sha256Hex(`${stableTimeKey}:${userPrompt}`).slice(0, 16)}`;
+    const exchangeId = sha256Hex(`${convId}:${stableTimeKey}:${userPrompt}:${assistantResponse}`).slice(0, 24);
     out.push({
       exchangeId,
       conversationId: convId,
@@ -542,6 +593,83 @@ export function parseGeminiTakeoutHtml(rawHtml: string, fallbackNowMs = Date.now
       userPrompt,
       assistantResponse,
       sourceVariant: "html",
+    });
+  }
+  return out;
+}
+
+function resolveFootprintChannel(text: string, hintPath?: string): ParsedPassiveFootprint["originChannel"] {
+  const lower = `${hintPath ?? ""} ${text}`.toLowerCase();
+  if (lower.includes("youtube") || /^(?:watched|liked|disliked|subscribed to|saved)\b/i.test(text)) return "youtube";
+  if (lower.includes("search") || /^searched for\b/i.test(text)) return "google_search";
+  return "google_activity";
+}
+
+export function parsePassiveFootprintsFromTakeout(
+  rawContent: string,
+  isJson: boolean,
+  fallbackNowMs = Date.now(),
+  hintPath = "",
+): ParsedPassiveFootprint[] {
+  const out: ParsedPassiveFootprint[] = [];
+  if (isJson) {
+    try {
+      const parsed = JSON.parse(rawContent) as unknown;
+      if (!Array.isArray(parsed)) return out;
+      for (let i = 0; i < parsed.length; i++) {
+        const rec = parsed[i] as Record<string, unknown>;
+        if (!rec || typeof rec !== "object") continue;
+        const header = typeof rec.header === "string" ? rec.header.trim().toLowerCase() : "";
+        const title = typeof rec.title === "string" ? rec.title.trim() : "";
+        const titleUrl = typeof rec.titleUrl === "string" ? rec.titleUrl : "";
+        if (/(?:gemini|bard)\.google\.com/i.test(titleUrl) || GEMINI_HTML_PROMPT_RE.test(title)) continue;
+        if (!NON_GEMINI_PRODUCT_HEADERS.has(header) && !PASSIVE_FOOTPRINT_PREFIX_RE.test(title)) continue;
+        const ts = parseTimestamp(rec.time ?? rec.timestamp, fallbackNowMs + i * 1000);
+        const sub = Array.isArray(rec.subtitles)
+          ? rec.subtitles.map((s) => String((s as Record<string, unknown>)?.name ?? "").trim()).filter(Boolean).join(" · ")
+          : "";
+        const inlineText = redactTranscriptSecrets(`${title}${sub ? ` (${sub})` : ""}`.replace(/\u00a0/g, " ").trim()).slice(0, 320);
+        if (!inlineText) continue;
+        out.push({
+          recordId: `fp_${sha256Hex(`${ts.ms}:${inlineText}`).slice(0, 20)}`,
+          timestampMs: ts.ms,
+          inlineText,
+          originChannel: resolveFootprintChannel(inlineText, `${header} ${hintPath}`),
+        });
+      }
+    } catch {
+      return out;
+    }
+    return out;
+  }
+
+  const blocks = rawContent.split(/<div[^>]{0,512}class="[^"]{0,256}\bouter-cell\b[^"]{0,256}"[^>]{0,256}>/i).slice(1);
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i] ?? "";
+    if (/href="https:\/\/(?:gemini|bard)\.google\.com\/app/i.test(block)) continue;
+    const contentOpen = /<div[^>]{0,512}class="[^"]{0,256}\bcontent-cell\b[^"]{0,256}"[^>]{0,256}>/i.exec(block);
+    const cellBody = contentOpen ? block.slice(contentOpen.index + contentOpen[0].length, block.indexOf("</div>", contentOpen.index + contentOpen[0].length) >= 0 ? block.indexOf("</div>", contentOpen.index + contentOpen[0].length) : undefined) : block;
+    const lines = stripHtmlPreservingStructure(cellBody).split("\n").map((l) => l.replace(/\u00a0/g, " ").trim()).filter(Boolean);
+    if (lines.length === 0) continue;
+    let tsMs = fallbackNowMs + i * 1000;
+    let dateIdx = -1;
+    for (let li = lines.length - 1; li >= 0; li--) {
+      if (lines[li]!.length <= 80 && /\d{4}/.test(lines[li]!)) {
+        const parsed = Date.parse(lines[li]!);
+        if (Number.isFinite(parsed)) { tsMs = parsed; dateIdx = li; break; }
+      }
+    }
+    const body = (dateIdx >= 0 ? lines.filter((_, idx) => idx !== dateIdx) : lines);
+    const first = body[0] ?? "";
+    if (!first || GEMINI_HTML_PROMPT_RE.test(first)) continue;
+    if (!PASSIVE_FOOTPRINT_PREFIX_RE.test(first) && !hintPath) continue;
+    const inlineText = redactTranscriptSecrets(body.slice(0, 2).join(" — ")).slice(0, 320);
+    if (!inlineText) continue;
+    out.push({
+      recordId: `fp_${sha256Hex(`${dateIdx >= 0 ? tsMs : "notime"}:${inlineText}`).slice(0, 20)}`,
+      timestampMs: tsMs,
+      inlineText,
+      originChannel: resolveFootprintChannel(inlineText, hintPath),
     });
   }
   return out;
@@ -749,7 +877,7 @@ function readExactAt(fd: number, offset: number, length: number): Buffer {
 export function readZipActivityEntriesFromFile(
   zipPath: string,
   maxUncompressedBytes = DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
-): { entries: ExtractedArchiveEntry[]; allFileNames: string[] } {
+): { entries: ExtractedArchiveEntry[]; footprintEntries: ExtractedArchiveEntry[]; allFileNames: string[] } {
   const fd = fs.openSync(zipPath, "r");
   try {
     const fileSize = fs.fstatSync(fd).size;
@@ -794,6 +922,7 @@ export function readZipActivityEntriesFromFile(
     const cdBuf = readExactAt(fd, centralDirOffset, Math.min(centralDirSize, Math.max(0, fileSize - centralDirOffset)));
     const allFileNames: string[] = [];
     const entries: ExtractedArchiveEntry[] = [];
+    const footprintEntries: ExtractedArchiveEntry[] = [];
     let cumulativeBytes = 0;
     let ptr = 0;
 
@@ -843,7 +972,9 @@ export function readZipActivityEntriesFromFile(
       if (!fileName || fileName.endsWith("/")) continue;
       allFileNames.push(fileName);
 
-      if (!isGeminiActivityFilePath(fileName)) {
+      const isGemCand = isGeminiActivityFilePath(fileName, fileName.includes("/"));
+      const isFpCand = !isGemCand && isPassiveFootprintFilePath(fileName);
+      if (!isGemCand && !isFpCand) {
         continue;
       }
 
@@ -870,13 +1001,16 @@ export function readZipActivityEntriesFromFile(
         continue;
       }
       cumulativeBytes += outBuf.length;
-      entries.push({
+      const targetList = isGemCand ? entries : footprintEntries;
+      targetList.push({
         relativePath: fileName,
         contentUtf8: outBuf.toString("utf8"),
       });
     }
 
-    return { entries, allFileNames };
+    const multi = allFileNames.length > 1;
+    const filteredEntries = entries.filter((e) => isGeminiActivityFilePath(e.relativePath, multi));
+    return { entries: filteredEntries, footprintEntries, allFileNames };
   } finally {
     try {
       fs.closeSync(fd);
@@ -973,7 +1107,10 @@ function walkDirectoryFiles(rootDir: string, maxDepth = 5): string[] {
   return results;
 }
 
-function isGeminiActivityFilePath(relPath: string): boolean {
+const NON_GEMINI_PRODUCT_PATH_RE =
+  /(?:^|\/)(?:youtube(?: and youtube music|\s*music)?|search|video search|image search|chrome|maps|google play store|play|discover|ads|assistant)\//i;
+
+function isGeminiActivityFilePath(relPath: string, hasMultipleFiles = false): boolean {
   const norm = relPath.replace(/\\/g, "/").toLowerCase();
   const base = path.posix.basename(norm);
   if (norm.includes("gemini apps/") && (base.startsWith("myactivity.") || base.startsWith("my activity."))) {
@@ -982,7 +1119,28 @@ function isGeminiActivityFilePath(relPath: string): boolean {
   if (norm.includes("gemini 应用/") && (base.startsWith("myactivity.") || base.includes("记录."))) {
     return true;
   }
+  if (NON_GEMINI_PRODUCT_PATH_RE.test(norm)) {
+    return false;
+  }
+  if (hasMultipleFiles) {
+    return false;
+  }
   return base === "myactivity.json" || base === "myactivity.html";
+}
+
+function isPassiveFootprintFilePath(relPath: string): boolean {
+  const norm = relPath.replace(/\\/g, "/").toLowerCase();
+  const base = path.posix.basename(norm);
+  return (
+    /(?:^|\/)(?:youtube(?: and youtube music|\s*music)?|search|video search|image search)\//.test(norm) &&
+    (base.startsWith("myactivity.") ||
+      base.startsWith("my activity.") ||
+      base.startsWith("watch-history.") ||
+      base.startsWith("search-history.") ||
+      base.includes("记录.") ||
+      base.includes("观看历史记录.")) &&
+    (base.endsWith(".json") || base.endsWith(".html") || base.endsWith(".htm"))
+  );
 }
 
 function hasGemsOnlySelectionSignature(allPaths: readonly string[]): boolean {
@@ -1010,6 +1168,8 @@ interface PreparedTakeoutPayload {
   deduplicatedExchanges: number;
   existingExchangeIds: string[];
   conversations: ReconstructedGeminiConversation[];
+  footprints: ParsedPassiveFootprint[];
+  skippedNonGeminiActivities: number;
 }
 
 function prepareGeminiTakeoutConversations(params: {
@@ -1048,6 +1208,8 @@ function prepareGeminiTakeoutConversations(params: {
     deduplicatedExchanges: 0,
     existingExchangeIds: [],
     conversations: [],
+    footprints: [],
+    skippedNonGeminiActivities: 0,
   });
 
   if (!params.sourcePath || !fs.existsSync(resolvedSource)) {
@@ -1055,6 +1217,7 @@ function prepareGeminiTakeoutConversations(params: {
   }
 
   let candidateEntries: ExtractedArchiveEntry[] = [];
+  let footprintEntries: ExtractedArchiveEntry[] = [];
   let allRelativePaths: string[] = [];
 
   try {
@@ -1062,10 +1225,16 @@ function prepareGeminiTakeoutConversations(params: {
     if (stat.isDirectory()) {
       const files = walkDirectoryFiles(resolvedSource);
       allRelativePaths = files.map((f) => path.relative(resolvedSource, f).replace(/\\/g, "/"));
+      const multi = files.length > 1;
       for (const fullPath of files) {
         const rel = path.relative(resolvedSource, fullPath).replace(/\\/g, "/");
-        if (isGeminiActivityFilePath(rel)) {
+        if (isGeminiActivityFilePath(rel, multi)) {
           candidateEntries.push({
+            relativePath: rel,
+            contentUtf8: fs.readFileSync(fullPath, "utf8"),
+          });
+        } else if (isPassiveFootprintFilePath(rel)) {
+          footprintEntries.push({
             relativePath: rel,
             contentUtf8: fs.readFileSync(fullPath, "utf8"),
           });
@@ -1078,15 +1247,12 @@ function prepareGeminiTakeoutConversations(params: {
       );
       allRelativePaths = unzipped.allFileNames;
       candidateEntries = unzipped.entries;
+      footprintEntries = unzipped.footprintEntries;
     } else {
       const baseName = path.basename(resolvedSource);
       allRelativePaths = [baseName];
-      candidateEntries = [
-        {
-          relativePath: baseName,
-          contentUtf8: fs.readFileSync(resolvedSource, "utf8"),
-        },
-      ];
+      const singleContent = fs.readFileSync(resolvedSource, "utf8");
+      candidateEntries = [{ relativePath: baseName, contentUtf8: singleContent }];
     }
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === "ZIP_SIZE_LIMIT_EXCEEDED") {
@@ -1117,6 +1283,16 @@ function prepareGeminiTakeoutConversations(params: {
   }
 
   const parsedExchanges: ParsedGeminiExchange[] = [];
+  const footprints: ParsedPassiveFootprint[] = [];
+  const seenFpIds = new Set<string>();
+  const collectFootprints = (entry: ExtractedArchiveEntry) => {
+    const isJson = entry.relativePath.toLowerCase().endsWith(".json");
+    for (const fp of parsePassiveFootprintsFromTakeout(entry.contentUtf8, isJson, nowMs, entry.relativePath)) {
+      if (seenFpIds.has(fp.recordId)) continue;
+      seenFpIds.add(fp.recordId);
+      footprints.push(fp);
+    }
+  };
   try {
     for (const entry of selectedEntries) {
       if (entry.relativePath.toLowerCase().endsWith(".json")) {
@@ -1124,6 +1300,10 @@ function prepareGeminiTakeoutConversations(params: {
       } else {
         parsedExchanges.push(...parseGeminiTakeoutHtml(entry.contentUtf8, nowMs));
       }
+      collectFootprints(entry);
+    }
+    for (const fpEntry of footprintEntries) {
+      collectFootprints(fpEntry);
     }
   } catch (err) {
     return makeErr(
@@ -1173,6 +1353,8 @@ function prepareGeminiTakeoutConversations(params: {
     deduplicatedExchanges,
     existingExchangeIds: Array.from(importedSet),
     conversations,
+    footprints,
+    skippedNonGeminiActivities: footprints.length,
   };
 }
 
@@ -1332,6 +1514,47 @@ function finalizeTakeoutCommitSync(
       );
     }
 
+    let coldFootprintsIndexed = 0;
+    if (opts.envSources && prepared.footprints.length > 0) {
+      const sourceId = "google_takeout_footprint";
+      const collectionId = "activity_stream";
+      if (!opts.envSources.getManifest(sourceId)) {
+        opts.envSources.upsertManifest({
+          schemaVersion: "1.0",
+          sourceId,
+          sourceKind: "chat_archive",
+          manifestEtag: "takeout-footprint-v1",
+          generatedAtIso: nowIso,
+          ttlMs: 86_400_000,
+          capabilities: { supportsChangesCursor: false, supportsWebhookOrSsePush: false, supportsRangeBlobFetch: false },
+          rbac: { delegatorSub: "owner:M", compartment: "personal_memory", grantedScopes: ["read:cold_index"], writeBack: "none", requiresThirdPartyPiiScrub: false },
+          collections: [{ collectionId, title: "Google Activity Footprints", modalities: ["text"], syncMode: "incremental_watermark", highWatermark: null, approxUnreadCount: 0, supportsTombstones: false, estimatedAvgTokens: 24 }],
+        });
+      }
+      for (let i = 0; i < prepared.footprints.length; i += 500) {
+        const chunk = prepared.footprints.slice(i, i + 500);
+        const batchRes = opts.envSources.ingestChangeBatchAtomic({
+          sourceId,
+          collectionId,
+          syncMode: "incremental_watermark",
+          compartment: "personal_memory",
+          originChannel: "google_takeout_footprint",
+          nextCursor: String(i + chunk.length),
+          items: chunk.map((fp) => ({
+            recordId: fp.recordId,
+            op: "upsert" as const,
+            eventTimestampMs: fp.timestampMs,
+            authorKind: "external_system" as const,
+            sourceContentHash: sha256Hex(`${fp.recordId}:${fp.inlineText}`).slice(0, 16),
+            inlineText: fp.inlineText,
+            originChannel: fp.originChannel,
+          })),
+          nowIso,
+        });
+        coldFootprintsIndexed += batchRes.insertedCount;
+      }
+    }
+
     const tmpLedger = `${ledgerPath}.tmp`;
     fs.writeFileSync(
       tmpLedger,
@@ -1344,6 +1567,26 @@ function finalizeTakeoutCommitSync(
     } catch {
       // ignore chmod on unsupported fs
     }
+    return {
+      ok: true,
+      detectedSourceFiles: prepared.detectedSourceFiles,
+      totalExchangesParsed: prepared.totalExchangesParsed,
+      deduplicatedExchanges: prepared.deduplicatedExchanges,
+      importedExchanges,
+      reconstructedConversations: conversations.length,
+      salientAtlasNodesCreated,
+      coldFootprintsIndexed,
+      skippedNonGeminiActivities: prepared.skippedNonGeminiActivities,
+      dryRun,
+      conversationsPreview: conversations.slice(0, 20).map((c) => ({
+        conversationId: c.conversationId,
+        title: c.title,
+        turnCount: c.exchanges.length,
+        startedAtIso: c.startedAtIso,
+        salient: c.salient,
+        plane: c.inferredPlane,
+      })),
+    };
   } else {
     importedExchanges = conversations.reduce((acc, c) => acc + c.exchanges.length, 0);
     salientAtlasNodesCreated = Math.min(maxAtlasNodes, conversations.filter((c) => c.salient).length);
@@ -1357,6 +1600,7 @@ function finalizeTakeoutCommitSync(
     importedExchanges,
     reconstructedConversations: conversations.length,
     salientAtlasNodesCreated,
+    skippedNonGeminiActivities: prepared.skippedNonGeminiActivities,
     dryRun,
     conversationsPreview: conversations.slice(0, 20).map((c) => ({
       conversationId: c.conversationId,
@@ -1452,6 +1696,8 @@ function runPrepareInWorker(params: {
         deduplicatedExchanges: 0,
         existingExchangeIds: [],
         conversations: [],
+        footprints: [],
+        skippedNonGeminiActivities: 0,
       });
     }, params.timeoutMs);
     timer.unref?.();
@@ -1483,6 +1729,8 @@ function runPrepareInWorker(params: {
           deduplicatedExchanges: 0,
           existingExchangeIds: [],
           conversations: [],
+          footprints: [],
+          skippedNonGeminiActivities: 0,
         });
       }
     });
@@ -1511,6 +1759,8 @@ function runPrepareInWorker(params: {
         deduplicatedExchanges: 0,
         existingExchangeIds: [],
         conversations: [],
+        footprints: [],
+        skippedNonGeminiActivities: 0,
       });
     });
 
@@ -1538,6 +1788,8 @@ function runPrepareInWorker(params: {
         deduplicatedExchanges: 0,
         existingExchangeIds: [],
         conversations: [],
+        footprints: [],
+        skippedNonGeminiActivities: 0,
       });
     });
   });

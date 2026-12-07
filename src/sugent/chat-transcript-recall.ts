@@ -17,7 +17,7 @@ const MAX_SNIPPET_CHARS = 360;
 const FTS_CANDIDATE_LIMIT = 800;
 
 export type TranscriptRole = "user" | "assistant";
-export type RecallChannelFilter = "all" | "weixin" | "feishu" | "web" | "web_ui" | "gemini_app";
+export type RecallChannelFilter = "all" | "weixin" | "feishu" | "web" | "web_ui" | "gemini_app" | "footprint";
 
 export interface AtlasTranscriptDbPort {
   getDatabaseHandle(): DatabaseSync;
@@ -1265,6 +1265,7 @@ export class ChatTranscriptRecallService {
         if (channelFilter !== "all") {
           const channelMatches =
             r.channel === channelFilter ||
+            (channelFilter === "weixin" && r.channel === "wechat_envoy") ||
             (Boolean(allowWebChannelAlias) && channelFilter === "web_ui" && r.channel === "web");
           if (!channelMatches) continue;
         }
@@ -1339,10 +1340,13 @@ export class ChatTranscriptRecallService {
         ? { clause: "AND t.channel IN (?, ?)", args: ["web_ui", "web"] }
         : { clause: "AND t.channel = ?", args: ["web_ui"] };
     }
+    if (channelFilter === "weixin") {
+      return { clause: "AND t.channel IN (?, ?)", args: ["weixin", "wechat_envoy"] };
+    }
     if (channelFilter === "gemini_app") {
       return { clause: "AND t.channel = ?", args: ["gemini_app"] };
     }
-    // Direct turns recorded under weixin / feishu if any
+    // Direct turns recorded under feishu / etc.
     return { clause: "AND t.channel = ?", args: [channelFilter] };
   }
 

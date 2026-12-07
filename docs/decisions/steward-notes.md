@@ -350,3 +350,21 @@
    - **锁版本保随动**：`compose.wechat-envoy.yml` 锁定 `:v4.0.0`（保留 `depends-on=sugent-gce-hub` 维持共享环回重建）；
    - **状态机 + 有界免扫码自愈**：[`WeChatEnvoyPoller`](../../src/sugent/envoy-group-etiquette.ts) 追踪 `disabled/unknown/online/reconnecting/auth_required/unreachable`（持久化至 `atlas_kv_store`），普通断线最多 2 次有界免扫码恢复，遇 `-13`/`autoLoginSuppressed` 立即熔断零高频重试防风控；
    - **四通道跨端强提醒 + 一键重登**：同时修正 `/ops` `envoyConnected`/`envoyState`、写入 [`SugentDecisionHub`](../../src/sugent/decision-hub.ts) `steward:wechat-envoy:login`、经 `edge/pulse` `hubAlerts` 触发 [`EdgeTentacleRunner`](../../src/sugent/edge-tentacle-hub.ts) `local-mac` 桌面通知（12h 冷却 + 离席免打扰），并在 `#/steward` 驾驶舱展示「免扫码重连 / 扫码重登（兼容 `v4.0.0` `/account-operations/{id}/qr`）/ 复制终端命令」。
+
+
+## 2026-12-07 · 产品化重置：IM 承诺推进定位、双号路线、30 天冻结与评测职责分离
+
+1. **产品定位与渠道路线定标（[`2026-12-07-sugent-holistic-review.md`](../../research/2026-12-07-sugent-holistic-review.md)）**：
+   - 明确走产品化路线而非仅做个人 OS，面向一人公司聚焦**基于 IM 的承诺与事项管理及执行推进**（撤回既有文档中的“外贸”定位）；不采用“只走官方 ClawBot”，保留“主号 iLink + 助理号边车”双号路线与一键快速建 VM / 部署脚本，其协议风险与 `AGENTS.md` §3.1 冲突交由 **R-E** 评估后拍板。
+2. **30 天冻结减法与去耦合纪律（[`2026-12-07-productization-reset-and-research-agenda.md`](../plans/2026-12-07-productization-reset-and-research-agenda.md)）**：
+   - 自 `2026-12-07` 起冻结新增 `src/sugent/` 模块 30 天，仅放行 Bug 修复、本地遥测埋点、休眠代码归档、去耦合重构与评测基建；要求建立 Core / Pack / Owner Profile 三层架构及可机检门禁（**R-B**），并系统性重设上游同步策略（**R-C**）。
+3. **跨平台评测防自证（R-A）**：
+   - 确认“Agent 同时写功能与评测导致自证闭环”为跨平台普遍现象，后续通过 `evals/data/` 与 `evals/judges/` 人类只写锁、仓外 Holdout 集、每周 30 条实盘人工标注与跨厂商交叉审阅根治。
+
+## 2026-12-07 · DSH 原生历史记忆三层分工与 Envoy 连发/消歧污染根治
+
+1. **三层零重复造轮子架构（[`2026-12-07-historical-memory-and-dsh-native-curation.md`](../plans/2026-12-07-historical-memory-and-dsh-native-curation.md)）**：
+   - **温/热层画像（异步理解）**：在 [`StewardMemoryAndDuoDomain.curateHistoricalPortraitBatch`](../../src/sugent/host/memory-and-duo-domain.ts) 直接复用 DSH `REVIEW_SYSTEM`/`parseReview`、`buildRoleCompleteFn("steward")` 及 `MemoryStore`（`MEMORY.md` + `topics/{项目,兴趣与审美,健康与生活,私域与关系,环境}.md`），增量游标从 `transcript_turns` 与冷足迹 `source_episodes` 提炼长期偏好并双写 `portrait:*` Atlas 节点，自动挂载 `<dataDir>/dsh/<botId>/skills/historical-memory/SKILL.md`。
+   - **冷层 A（对话原话）与冷层 B（被动足迹）隔离**：[`gemini-takeout-importer.ts`](../../src/sugent/gemini-takeout-importer.ts) 对 `YouTube and YouTube Music` / `Search` `Watched` / `Searched for` 记录改走 Wave P10 [`EnvironmentSourceStore`](../../src/sugent/environment-source-manifest.ts)（`google_takeout_footprint` FTS5 零堆索引），杜绝进入 `gemini_app` 会话与 `atlas_nodes`；[`memory-gardener.ts`](../../src/sugent/memory-gardener.ts) 移除 4 字中文标题前缀聚簇并剔除 `YYYYMMDD` 与 `YYYY年MM月DD日` 假数值互斥。
+2. **微信 Envoy 顺滑聚合与消歧卡防串台**：
+   - [`resolveMinWeixinRemainingQuota`](../../src/app.ts) 仅计入 `open: true` 的 `iLink` 通道，防空闲配额 `0` 触发 `lowQuotaMerge`；默认防抖升至 `Math.max(3_800, pollIntervalMs + 800)`；[`SugentDecisionHub`](../../src/sugent/decision-hub.ts) 恢复 `disambig` 持久化时间戳且 [`StewardEnvoyAndStudioDomain`](../../src/sugent/host/envoy-and-studio-domain.ts) 禁止后台 `disambig/mind/skill/login` 卡劫持闲聊回复尾巴。

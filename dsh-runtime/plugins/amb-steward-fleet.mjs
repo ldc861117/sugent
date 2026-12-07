@@ -39,7 +39,7 @@ export function apply(ctx) {
       action: {
         type: 'string',
         required: true,
-        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'recall_chat_history', 'dispatch_coding', 'delegate_local_task', 'upsert_todo', 'list_todos', 'complete_todo', 'director_synergy', 'think_tank', 'decision_hub', 'avatar_studio', 'wechat_envoy', 'manage_goals', 'concierge_messages', 'read_authorized_file', 'connected_folders', 'airtoken_ops', 'model_routing', 'search_web_brief'],
+        enum: ['overview', 'read_doc', 'panoramic_portrait', 'recall_memory', 'recall_chat_history', 'curate_historical_memory', 'dispatch_coding', 'delegate_local_task', 'upsert_todo', 'list_todos', 'complete_todo', 'director_synergy', 'think_tank', 'decision_hub', 'avatar_studio', 'wechat_envoy', 'manage_goals', 'concierge_messages', 'read_authorized_file', 'connected_folders', 'airtoken_ops', 'model_routing', 'search_web_brief'],
         description: 'Operation to perform.',
       },
       projectQuery: {
@@ -76,8 +76,8 @@ export function apply(ctx) {
       },
       channel: {
         type: 'string',
-        enum: ['all', 'weixin', 'web', 'feishu', 'gemini_app'],
-        description: 'Optional channel filter for recall_chat_history (default all).',
+        enum: ['all', 'weixin', 'web', 'feishu', 'gemini_app', 'footprint'],
+        description: "Optional channel filter for recall_chat_history (default 'all'; use 'footprint' for cold YouTube/Search activity footprints).",
       },
       daysBack: {
         type: 'number',

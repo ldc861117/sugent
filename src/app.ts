@@ -460,6 +460,19 @@ export class App {
         const botId = this.store.listBots()[0]?.id || "default";
         this.agent?.rememberFromSteward(botId, text, topic);
       },
+      readBotMemorySnapshot: (topic) => {
+        const botId = this.store.listBots()[0]?.id || "default";
+        const scope = { kind: "bot" as const, id: botId };
+        return topic ? this.agent?.memory.topicText(scope, topic) ?? "" : this.agent?.memory.snapshot([scope]) ?? "";
+      },
+      forgetBotMemoryEntry: (match, topic) => {
+        const botId = this.store.listBots()[0]?.id || "default";
+        try {
+          this.agent?.memory.forget({ kind: "bot", id: botId }, match, { ...(topic ? { topic } : {}), all: true, by: "steward_curator" });
+        } catch {
+          /* ignore missing/ambiguous entry */
+        }
+      },
       listBotIds: () => this.store.listBots().map((b) => b.id),
       notifyOwner: (text, o) => this.pushToOwner(text, o),
       demoteProactiveRule: (ruleId) => {
@@ -1777,7 +1790,7 @@ export class App {
     for (const [, ch] of this.channels) {
       if (ch?.weixin && typeof ch.weixin.ownerQuotaSnapshot === "function") {
         const snap = ch.weixin.ownerQuotaSnapshot();
-        if (typeof snap.remaining === "number" && Number.isFinite(snap.remaining)) {
+        if (snap.open && typeof snap.remaining === "number" && Number.isFinite(snap.remaining)) {
           minRemaining = minRemaining === undefined ? snap.remaining : Math.min(minRemaining, snap.remaining);
         }
       }
