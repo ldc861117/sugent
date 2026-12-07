@@ -555,12 +555,33 @@ export class StewardPolicyAndDshFleetDomain {
     if (op === "recall_chat_history") {
       const q = String(args.query ?? args.projectQuery ?? "").trim();
       const rawChannel = String(args.channel ?? "all").trim();
+      const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : 16;
+      if (rawChannel === "footprint") {
+        const hits =
+          this.ctx.envSources?.searchColdIndex(q, {
+            allowedCompartments: ["personal_memory"],
+            sourceId: "google_takeout_footprint",
+            limit,
+          }) ?? [];
+        return {
+          ok: true,
+          query: q,
+          channel: "footprint",
+          totalMatched: hits.length,
+          channelsCovered: ["footprint"],
+          items: hits.map((h) => ({
+            atIso: new Date(h.eventTimestampMs).toISOString(),
+            channel: h.originChannel,
+            snippet: h.snippet,
+            recordId: h.recordId,
+          })),
+        };
+      }
       const channel =
         rawChannel === "weixin" || rawChannel === "web" || rawChannel === "feishu" || rawChannel === "gemini_app"
           ? rawChannel
           : "all";
       const daysBack = typeof args.daysBack === "number" && Number.isFinite(args.daysBack) ? args.daysBack : undefined;
-      const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : 16;
       const recalled = this.ctx.recallChatHistory({
         ...(q ? { query: q } : {}),
         channel,
@@ -630,6 +651,13 @@ export class StewardPolicyAndDshFleetDomain {
     }
     if (params.isObserveRule) {
       return { ok: false, errorCode: "OBSERVE_RULE_READ_ONLY", error: "只读观察规则禁止执行写操作" };
+    }
+    if (op === "curate_historical_memory") {
+      return this.ctx.memoryDomain().curateHistoricalPortraitBatch({
+        ...(typeof args.limit === "number" && Number.isFinite(args.limit)
+          ? { maxConversations: Math.max(1, Math.min(20, Math.trunc(args.limit))) }
+          : {}),
+      });
     }
     if (op === "wechat_envoy") {
       return this.ctx.envoyDomain().executeWeChatEnvoyToolAction({

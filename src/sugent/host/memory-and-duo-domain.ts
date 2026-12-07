@@ -1,4 +1,8 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { canonicalizeProjectKey } from "../antigravity-bridge.js";
+import { REVIEW_SYSTEM, parseReview } from "../../agent/steward.js";
 import {
   distillPartnerWeatherCapsule,
   distillRelationalHeuristicToSelfCore,
@@ -44,6 +48,37 @@ export class StewardMemoryAndDuoDomain {
 
   constructor(private readonly ctx: StewardHostCoreContext) {}
 
+  ensureHistoricalMemoryDshSkill(): void {
+    const botIds = Array.from(new Set(this.ctx.opts.listBotIds?.().filter(Boolean) ?? ["default"]));
+    if (botIds.length === 0) botIds.push("default");
+    const body = [
+      "---",
+      "name: historical-memory",
+      "description: Use DSH 3-layer historical memory cleanly (MEMORY.md/topics portrait vs cross-year dialogue recall vs cold YouTube/Search footprints) without mixing logs into active state.",
+      "---",
+      "",
+      "# 历史记忆三层取用规范",
+      "",
+      "1. **长期理解与人格底色（温/热层）**：对话与 `recall()` 已携带 `MEMORY.md` 与 `topics/*.md` 精炼侧写，理解冬辰的价值观、习惯、人脉偏好与项目边界时优先直接读取或 `recall(query)`，少做重复打扰。",
+      "2. **跨渠道原话溯源（冷层 A）**：核对过往讨论细节、原话或 Gemini 历史对话时，调用 `steward_fleet(action=\"recall_chat_history\", channel=\"all\"|\"gemini_app\"|\"weixin\", query=...)`。",
+      "3. **观看与搜索足迹（冷层 B）**：仅当被问及过往看过的视频、搜过的内容或追溯兴趣演变时，调用 `steward_fleet(action=\"recall_chat_history\", channel=\"footprint\", query=...)`，绝不把单条历史观看当作当前冲突状态。",
+      "4. **异步消化与更新**：发现跨时间稳定结论用 `remember` / `forget`；如需推进历史档案异步消化，可按需触发 `steward_fleet(action=\"curate_historical_memory\")`。",
+      "",
+    ].join("\n");
+    for (const botId of botIds) {
+      try {
+        const skillPath = path.join(this.ctx.opts.dataDir, "dsh", botId, "skills", "historical-memory", "SKILL.md");
+        const prev = fs.existsSync(skillPath) ? fs.readFileSync(skillPath, "utf8") : "";
+        if (prev !== body) {
+          fs.mkdirSync(path.dirname(skillPath), { recursive: true, mode: 0o700 });
+          fs.writeFileSync(skillPath, body, { encoding: "utf8", mode: 0o600 });
+        }
+      } catch {
+        /* ignore non-writable sandbox dirs */
+      }
+    }
+  }
+
   importGeminiTakeout(input: {
     sourcePath: string;
     dryRun?: boolean;
@@ -55,6 +90,7 @@ export class StewardMemoryAndDuoDomain {
       dataDir: this.ctx.opts.dataDir,
       atlas: this.ctx.atlas,
       chatRecall: this.ctx.chatRecall,
+      ...(this.ctx.envSources ? { envSources: this.ctx.envSources } : {}),
       ...(input.dryRun !== undefined ? { dryRun: input.dryRun } : {}),
       ...(input.maxConversations !== undefined ? { maxConversations: input.maxConversations } : {}),
       ...(input.maxAtlasNodes !== undefined ? { maxAtlasNodes: input.maxAtlasNodes } : {}),
@@ -75,6 +111,7 @@ export class StewardMemoryAndDuoDomain {
         dataDir: this.ctx.opts.dataDir,
         atlas: this.ctx.atlas,
         chatRecall: this.ctx.chatRecall,
+        ...(this.ctx.envSources ? { envSources: this.ctx.envSources } : {}),
         ...(input.dryRun !== undefined ? { dryRun: input.dryRun } : {}),
         ...(input.maxConversations !== undefined ? { maxConversations: input.maxConversations } : {}),
         ...(input.maxAtlasNodes !== undefined ? { maxAtlasNodes: input.maxAtlasNodes } : {}),
@@ -431,6 +468,7 @@ export class StewardMemoryAndDuoDomain {
     const savedState = this.ctx.gardenerStore.load();
     const lastSleep = savedState.lastSleepConsolidation;
     if (!lastSleep?.triggered) {
+      await this.curateHistoricalPortraitBatch().catch(() => undefined);
       return out;
     }
     const nowIso = savedState.updatedAtIso;
@@ -463,7 +501,203 @@ export class StewardMemoryAndDuoDomain {
         archivedNoiseEdgeIds: asyncSleep.archivedNoiseEdgeIds,
       },
     });
+    await this.curateHistoricalPortraitBatch().catch(() => undefined);
     return { ...out, sleepConsolidation: asyncSleep };
+  }
+
+  async curateHistoricalPortraitBatch(opts: { maxConversations?: number; maxFootprints?: number } = {}): Promise<{
+    ok: true;
+    processedConversations: number;
+    processedFootprints: number;
+    added: number;
+    removed: number;
+    caughtUp: boolean;
+  }> {
+    const cursorRec = this.ctx.atlas.getKvRecord<{
+      transcriptSeq?: number;
+      footprintRowId?: number;
+      batchesRun?: number;
+      totalAdded?: number;
+      totalRemoved?: number;
+    }>("historical_curation", "cursor_v1")?.payload ?? {};
+    const completeFn = this.ctx.buildRoleCompleteFn("steward");
+    if (!completeFn) {
+      return { ok: true, processedConversations: 0, processedFootprints: 0, added: 0, removed: 0, caughtUp: false };
+    }
+    const db = this.ctx.atlas.getDatabaseHandle();
+    const maxConv = Math.max(1, Math.min(20, Math.trunc(opts.maxConversations ?? 6)));
+    const maxFp = Math.max(1, Math.min(120, Math.trunc(opts.maxFootprints ?? 60)));
+    let nextTranscriptSeq = Math.max(0, Math.trunc(cursorRec.transcriptSeq ?? 0));
+    let nextFootprintRowId = Math.max(0, Math.trunc(cursorRec.footprintRowId ?? 0));
+    const turnRows = db
+      .prepare(
+        `SELECT seq, channel, peer_id, role, content, created_at_ms
+         FROM transcript_turns
+         WHERE seq > ? AND peer_id NOT LIKE 'gem_html_%'
+         ORDER BY seq ASC
+         LIMIT 160`,
+      )
+      .all(nextTranscriptSeq) as Array<{
+        seq: number;
+        channel: string;
+        peer_id: string;
+        role: string;
+        content: string;
+        created_at_ms: number;
+      }>;
+    const convBlocks: Array<{ key: string; lines: string[]; lastSeq: number }> = [];
+    const blockByKey = new Map<string, { key: string; lines: string[]; lastSeq: number }>();
+    let usedChars = 0;
+    for (const row of turnRows) {
+      const key = `${row.channel}:${row.peer_id}`;
+      let block = blockByKey.get(key);
+      if (!block) {
+        if (convBlocks.length >= maxConv || (convBlocks.length > 0 && usedChars >= 6_500)) break;
+        block = { key, lines: [], lastSeq: row.seq };
+        blockByKey.set(key, block);
+        convBlocks.push(block);
+      }
+      const snippet = String(row.content ?? "").replace(/\s+/g, " ").trim().slice(0, 500);
+      if (snippet) {
+        const ts = new Date(Number(row.created_at_ms) || 0).toISOString().slice(0, 10);
+        const line = `[${ts}|${row.channel}|${row.role}] ${snippet}`;
+        block.lines.push(line);
+        usedChars += line.length + 1;
+      }
+      if (row.seq > block.lastSeq) block.lastSeq = row.seq;
+      if (row.seq > nextTranscriptSeq) nextTranscriptSeq = row.seq;
+    }
+    const processedConversations = convBlocks.length;
+    let processedFootprints = 0;
+    const fpLines: string[] = [];
+    if (processedConversations === 0) {
+      const fpRows = db
+        .prepare(
+          `SELECT rowid, origin_channel, event_timestamp_ms, inline_text
+           FROM source_episodes
+           WHERE rowid > ? AND source_id = 'google_takeout_footprint' AND deleted_at_ms IS NULL
+           ORDER BY rowid ASC
+           LIMIT ?`,
+        )
+        .all(nextFootprintRowId, maxFp) as Array<{
+          rowid: number;
+          origin_channel: string;
+          event_timestamp_ms: number;
+          inline_text: string;
+        }>;
+      let fpChars = 0;
+      for (const fp of fpRows) {
+        if (fpLines.length > 0 && fpChars >= 3_500) break;
+        const ts = new Date(Number(fp.event_timestamp_ms) || 0).toISOString().slice(0, 10);
+        const line = `- [${ts}|${fp.origin_channel}] ${String(fp.inline_text ?? "").replace(/\s+/g, " ").trim().slice(0, 180)}`;
+        fpLines.push(line);
+        fpChars += line.length + 1;
+        processedFootprints += 1;
+        if (fp.rowid > nextFootprintRowId) nextFootprintRowId = fp.rowid;
+      }
+    }
+    if (processedConversations === 0 && processedFootprints === 0) {
+      return { ok: true, processedConversations: 0, processedFootprints: 0, added: 0, removed: 0, caughtUp: true };
+    }
+    return this.applyHistoricalCurationLlmBatch({
+      completeFn,
+      batchTitle: processedConversations > 0 ? "历史真实对话批次" : "冷归档浏览与搜索足迹批次",
+      batchBody:
+        processedConversations > 0
+          ? convBlocks.map((b) => `### 会话 ${b.key}\n${b.lines.join("\n")}`).join("\n\n")
+          : fpLines.join("\n"),
+      processedConversations,
+      processedFootprints,
+      nextTranscriptSeq,
+      nextFootprintRowId,
+      prevBatchesRun: cursorRec.batchesRun ?? 0,
+      prevTotalAdded: cursorRec.totalAdded ?? 0,
+      prevTotalRemoved: cursorRec.totalRemoved ?? 0,
+    });
+  }
+
+  private async applyHistoricalCurationLlmBatch(params: {
+    completeFn: (system: string, user: string) => Promise<string>;
+    batchTitle: string;
+    batchBody: string;
+    processedConversations: number;
+    processedFootprints: number;
+    nextTranscriptSeq: number;
+    nextFootprintRowId: number;
+    prevBatchesRun: number;
+    prevTotalAdded: number;
+    prevTotalRemoved: number;
+  }): Promise<{
+    ok: true;
+    processedConversations: number;
+    processedFootprints: number;
+    added: number;
+    removed: number;
+    caughtUp: boolean;
+  }> {
+    const existingMem = (this.ctx.opts.readBotMemorySnapshot?.() ?? "").slice(0, 6_000) || "(空)";
+    const systemPrompt = [
+      REVIEW_SYSTEM,
+      "补充纪律：topic 仅从「项目」「兴趣与审美」「健康与生活」「私域与关系」「环境」五选一（极其核心的身份锚点可留空写入 MEMORY.md）。",
+      "严禁记录单条观看过的视频标题、单次搜索词或一次性问答琐事；仅当多条记录共同指向稳定的长期品味、认知兴趣、生活习惯、项目脉络或沟通偏好时，才提炼为高信噪比的一句话画像。",
+      '若无值得长期保留的新增认知，返回 {"add":[],"remove":[]}。',
+    ].join("\n");
+    const userPrompt = `## 当前长期记忆\n${existingMem}\n\n## 待归纳的${params.batchTitle}\n${params.batchBody}`;
+    const rawOut = await params.completeFn(systemPrompt, userPrompt);
+    const ops = parseReview(rawOut);
+    for (const r of ops.remove) {
+      this.ctx.opts.forgetBotMemoryEntry?.(r);
+    }
+    const nowIso = this.ctx.nowIsoFn();
+    for (const a of ops.add) {
+      this.ctx.opts.syncBotMemoryEntry?.(a.text, a.topic);
+      const id = `portrait:${crypto.createHash("sha256").update(a.text, "utf8").digest("hex").slice(0, 12)}`;
+      try {
+        this.ctx.atlas.applyDelta(
+          {
+            nodes: [
+              {
+                id,
+                plane: a.topic === "项目" ? "domain_work:default" : "owner_life",
+                stratum: "digested_state",
+                kind: "preference",
+                name: `${a.topic ? `[${a.topic}] ` : ""}${a.text.slice(0, 36)}`,
+                summary: a.text,
+                tags: ["historical_curated", ...(a.topic ? [`topic:${a.topic}`] : [])],
+                principalAcl: ["sugent_self", "owner:M"],
+                sourceTrust: "steward_verified",
+                reinforcements: 2,
+              },
+            ],
+          },
+          nowIso,
+        );
+      } catch {
+        /* ignore secret-like or membrane errors */
+      }
+    }
+    this.ctx.atlas.upsertKvRecord(
+      "historical_curation",
+      "cursor_v1",
+      {
+        transcriptSeq: params.nextTranscriptSeq,
+        footprintRowId: params.nextFootprintRowId,
+        batchesRun: params.prevBatchesRun + 1,
+        totalAdded: params.prevTotalAdded + ops.add.length,
+        totalRemoved: params.prevTotalRemoved + ops.remove.length,
+        updatedAtIso: nowIso,
+      },
+      nowIso,
+      false,
+    );
+    return {
+      ok: true,
+      processedConversations: params.processedConversations,
+      processedFootprints: params.processedFootprints,
+      added: ops.add.length,
+      removed: ops.remove.length,
+      caughtUp: false,
+    };
   }
 
   getOwnerDuoAnchors(spaceId?: string): OwnerDuoAnchor[] {
@@ -718,6 +952,21 @@ export class StewardMemoryAndDuoDomain {
     }
     if (duoMatches.length > 0) {
       sections.push("【双人空间回流命中 (duo-site M+共创域，已物理隔离伴侣私密口袋)】\n" + duoMatches.map((x) => `- ${x}`).join("\n"));
+    }
+    if (this.ctx.envSources && /youtube|观看|视频|看过的|浏览|搜索|搜过|足迹|听过/i.test(qLower)) {
+      const fpHits = this.ctx.envSources.searchColdIndex(q, {
+        allowedCompartments: ["personal_memory"],
+        sourceId: "google_takeout_footprint",
+        limit: 6,
+      });
+      if (fpHits.length > 0) {
+        sections.push(
+          "【冷归档浏览与搜索足迹命中】\n" +
+            fpHits
+              .map((h) => `- [${new Date(h.eventTimestampMs).toISOString().slice(0, 10)} | ${h.originChannel}] ${h.snippet}`)
+              .join("\n"),
+        );
+      }
     }
     if (/了解我|懂我|画像|性格|我是怎样/.test(qLower)) {
       sections.push(this.ctx.buildHolisticOwnerPortraitSnapshot().renderedBriefForLlm);

@@ -772,9 +772,12 @@ export class SugentDecisionHub {
       });
     }
 
-    for (const card of this.deps.stewardService.gardenerStore.getState().pendingDisambiguationCards ?? []) {
+    const gardenerState = this.deps.stewardService.gardenerStore.getState();
+    const gardenerFallbackTs = Date.parse(gardenerState.lastRunAtIso || gardenerState.updatedAtIso || "") || 0;
+    for (const card of gardenerState.pendingDisambiguationCards ?? []) {
       const id = `steward:disambig:${card.cardId}`;
       const linked = linkedMap.get(id);
+      const createdAt = (card.createdAt ? Date.parse(card.createdAt) : 0) || gardenerFallbackTs;
       out.push({
         id,
         source: "steward",
@@ -784,7 +787,7 @@ export class SugentDecisionHub {
         botName: bot.name,
         title: `互斥记忆待消歧 · ${card.topicKey}`,
         summary: clip(card.question, 200),
-        createdAt: this.nowFn(),
+        createdAt,
         whyAndOrigin: {
           triggerSource: `睡眠记忆园丁 · ${card.plane}`,
           stepsTaken: [`记忆 A：${clip(card.nodeA.summary, 90)}`, `记忆 B：${clip(card.nodeB.summary, 90)}`],

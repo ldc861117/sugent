@@ -31,6 +31,7 @@ import type { DirectorSynergyOrchestrator, PendingCompletionReviewRecord, Pendin
 import type { DomainPackRegistry } from "../domain-packs.js";
 import type { DuoBridgeDiagnostics, DuoPocketPartnerSummary, DuoStewardCrystallizer } from "../duo-steward-crystallizer.js";
 import type { EdgeTentacleHub } from "../edge-tentacle-hub.js";
+import type { EnvironmentSourceStore } from "../environment-source-manifest.js";
 import type { ConnectedFoldersManager } from "../connected-folders.js";
 import type { DeterministicRedlineId, RedlineAuditEvent } from "../deterministic-redlines.js";
 import type { EnvironmentSourceSummaryItem } from "../environment-source-manifest.js";
@@ -168,6 +169,8 @@ export interface SugentStewardHostServiceOptions {
   airtokenFetch?: typeof fetch;
   stewardCompleteFn?: (system: string, user: string) => Promise<string>;
   syncBotMemoryEntry?: (text: string, topic?: string) => void;
+  readBotMemorySnapshot?: (topic?: string) => string;
+  forgetBotMemoryEntry?: (match: string, topic?: string) => void;
   listBotIds?: () => string[];
   demoteProactiveRule?: (ruleId: string) => void;
   notifyOwner?: (text: string, opts?: { urgency?: "normal" | "high" | "urgent"; title?: string }) => Promise<boolean> | boolean | void;
@@ -465,6 +468,7 @@ export interface StewardHostCoreContext {
   readonly duoCrystallizer: DuoStewardCrystallizer;
   readonly domainPacks: DomainPackRegistry;
   readonly gardenerStore: GardenerStateStore;
+  readonly envSources?: EnvironmentSourceStore;
   readonly postTurnDigester: PostTurnDigester;
   readonly mindLoop: EpistemicDigestionLoop;
   readonly directorSynergy: DirectorSynergyOrchestrator;
@@ -566,6 +570,14 @@ export interface StewardMemoryPort {
   ingestDomainWorkNode(input: { id: string; projectKey: string; kind: string; stratum: "verified_fact" | "digested_state" | "crystallized_wisdom"; name: string; summary: string; tags: string[] }): void;
   runGardener(partial?: Record<string, unknown>): GardenerCycleOutput;
   runGardenerAsync(partial?: Record<string, unknown>): Promise<GardenerCycleOutput>;
+  curateHistoricalPortraitBatch(opts?: { maxConversations?: number; maxFootprints?: number }): Promise<{
+    ok: true;
+    processedConversations: number;
+    processedFootprints: number;
+    added: number;
+    removed: number;
+    caughtUp: boolean;
+  }>;
   getOwnerDuoAnchors(spaceId?: string): OwnerDuoAnchor[];
   collectConfidentialCanaryTokens(partnerLabels?: { M?: string; W?: string }): string[];
   getDuoWeatherCapsule(spaceId?: string): PartnerWeatherCapsule;

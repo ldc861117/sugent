@@ -3,29 +3,30 @@ status_version: 1
 project: sugent
 review_state: pending_review
 updated_by: agent@local-mac
-updated_at: "2026-12-07T10:03:00+08:00"
+updated_at: "2026-12-07T12:48:00+08:00"
 confirmed_by: ""
 confirmed_at: ""
 ---
 
 ## 阶段目标
 
-微信小号防静默掉线已上线，推进连发拆包与记忆污染治理
+产品化重置：冻结新模块30天，去个人耦合与评测真实化
 
 ## 最近完成
 
-- **微信小号（Envoy）防静默掉线四层闭环合入上线（[`compose.wechat-envoy.yml`](deploy/gce-hub/compose.wechat-envoy.yml)、[`wechat-envoy-sidecar.ts`](src/sugent/wechat-envoy-sidecar.ts)、[`envoy-group-etiquette.ts`](src/sugent/envoy-group-etiquette.ts)、[`edge-tentacle-hub.ts`](src/sugent/edge-tentacle-hub.ts)）**：锁定 `agent-wechat-native:v4.0.0`、解析 `-13` / `logged_out` 事件与 `getStatus().connected`、新增有界免扫码自愈与 `v4.0.0` 二维码路由兼容，并打通 `/ops` 真实 `envoyConnected`、`DecisionHub` 登录卡、`local-mac` 桌面告警横幅与 `#/steward` 一键重登弹窗。
-- **微信连发拆双包与 Takeout 记忆污染复盘**：定位 `wechat_envoy` 误读 `iLink` 零配额屏蔽快脑、`3s` 轮询与 `2s` 防抖错拍、`DecisionHub` 消歧卡动态 `nowFn()` 导致打招呼乱挂旧卡，以及 Google Takeout 误吞 `49,776` 条 YouTube/Search 历史并被日期正则误判数值互斥的根因。
-- **Wave S1 全量落地与 S1.1 审查加固（[`silicon-partner-contracts.ts`](src/sugent/silicon-partner-contracts.ts)、[`steward-host-service.ts`](src/sugent/steward-host-service.ts)）**：完成快慢双脑、`/s/:token` 轻便签、`OpenLoopSupervisor` 督办与 4 维正交 SOTA 评测闭环。
+- **Sugent 全景盘点与产品化重置规划（[`2026-12-07-sugent-holistic-review.md`](research/2026-12-07-sugent-holistic-review.md)、[`2026-12-07-productization-reset-and-research-agenda.md`](docs/plans/2026-12-07-productization-reset-and-research-agenda.md)）**：完成代码体量/接线/评测真实性/个人耦合系统审计，定标一人公司“IM 承诺与事项推进”定位与双号一键部署路线，设立 30 天新模块冻结规则并排定 R-A~R-F 补充研究议程。
+- **Wave S1 全量落地与微信小号（Envoy）防静默掉线合入上线（[`wechat-envoy-sidecar.ts`](src/sugent/wechat-envoy-sidecar.ts)、[`envoy-group-etiquette.ts`](src/sugent/envoy-group-etiquette.ts)）**：完成快慢双脑、`/s/:token` 轻便签、`OpenLoopSupervisor`、锁定 `agent-wechat-native:v4.0.0` 及四通道掉线提醒与重登弹窗。
+- **DSH 原生历史记忆三层闭环与微信连发/消歧卡修复（[`memory-and-duo-domain.ts`](src/sugent/host/memory-and-duo-domain.ts)、[`gemini-takeout-importer.ts`](src/sugent/gemini-takeout-importer.ts)、[`envoy-and-studio-domain.ts`](src/sugent/host/envoy-and-studio-domain.ts)）**：零新模块复用 DSH `MemoryStore`/`REVIEW_SYSTEM` 与冷足迹 `EnvironmentSourceStore`，移除 4 字前缀伪聚合与 `YYYYMMDD` 假互斥，修复 Envoy 误读离线 `iLink` 配额、`3.8s` 防抖与 `DecisionHub` 旧消歧卡污染。
 
 ## 在途
 
-- [观察窗·14天] 结合 Bento 驾驶舱观测微信快慢双脑、`/s/:token` 轻便签与 Envoy 防静默掉线实盘指标。
+- [观察窗·14天] S1 与 Envoy 实盘指标
+- [AI] 本轮历史记忆与 Envoy 修复已全量本地验证通过，正推进合入 `main` 与 GCE `atlas.db` 脏节点清理及实盘画像消化
 
 ## 下一步
 
-1. [我] 审阅微信连发拆包与 Takeout 记忆污染复盘方案，确认执行代码修复与云端脏节点清理
-2. [AI] 获批后修复 Envoy 防抖/旧消歧卡挂载/Takeout 导入过滤，并清理云端 49,776 条误导入节点
+1. [我] 拍板研究顺序、AGENTS §3.1 与 fork 倾向
+2. [AI] 按拍板启动 R-A / R-B / R-F
 
 ## 卡点
 

@@ -45,6 +45,7 @@ export interface MemoryDisambiguationCard {
   conflictReason: string;
   question: string;
   options: [string, string];
+  createdAt?: string;
 }
 
 export interface SleepConsolidationOutput {
@@ -689,14 +690,6 @@ function extractExplicitTopicTag(tags: readonly string[]): string | undefined {
   return undefined;
 }
 
-function extractNameEntityPrefix(name: string): string | undefined {
-  const clean = name.trim();
-  const cjk = clean.match(/[\u4e00-\u9fff]{4}/)?.[0];
-  if (cjk) return cjk;
-  const ascii = clean.toLowerCase().match(/[a-z0-9][a-z0-9_-]{2,}/)?.[0];
-  return ascii;
-}
-
 export type MemoryConflictDetection = {
   kind: "numeric" | "polarity";
   reason: string;
@@ -763,7 +756,7 @@ function extractGenericScopedNumbers(
   const out: Array<{ attrTokens: string[]; num: number; unit: string; rawAttr: string }> = [];
   const topicLower = topicKey?.trim().toLowerCase() ?? "";
   const re =
-    /([\u4e00-\u9fffa-z0-9_-]{2,10}?)(?:上限|最多|不超过|不高于|至少|最低|不低于|不少于|设为|定为|控制在|限制在|保留|锁定)?\s*(\d+(?:\.\d+)?)\s*(天|日|小时|分钟|秒|ms|%|万|元|次|个|条|gb|mb)(?=$|[^a-z0-9])/gi;
+    /([\u4e00-\u9fffa-z0-9_-]{2,10}?)(?:上限|最多|不超过|不高于|至少|最低|不低于|不少于|设为|定为|控制在|限制在|保留|锁定)?\s*(\d+(?:\.\d+)?)\s*(天|日|小时|分钟|秒|ms|%|万|元|次|个|条|gb|mb)(?=$|[^a-z0-9\u4e00-\u9fff]|[内后前以左右之])/gi;
   for (const m of text.matchAll(re)) {
     let rawAttr = m[1]!.trim();
     if (topicLower && rawAttr.toLowerCase().startsWith(topicLower)) {
@@ -771,12 +764,14 @@ function extractGenericScopedNumbers(
     }
     rawAttr = rawAttr.replace(/(?:上限|最多|不超过|不高于|至少|最低|不低于|不少于|比例|额度|标准|要求|调整为|改为)/g, "").trim();
     if (rawAttr.length < 2) continue;
+    if (/(?:\d{2,4}年|\d{1,2}月)$/.test(rawAttr)) continue;
     const attrTokens = tokenizeForSearch(rawAttr).filter((t) => t.length >= 2);
     if (attrTokens.length === 0) continue;
     const num = Number(m[2]);
     if (!Number.isFinite(num)) continue;
     const rawUnit = m[3]!.toLowerCase();
     const unit = rawUnit === "日" ? "天" : rawUnit;
+    if (unit === "天" && Number.isInteger(num) && num >= 19000101 && num <= 20991231) continue;
     out.push({ attrTokens, num, unit, rawAttr });
   }
   return out;
@@ -1035,7 +1030,8 @@ export function runAtlasSleepConsolidation(params: {
 
   // Step A: Same-plane topic clustering & pairwise contradiction scan
   const eligibleForClustering = params.atlas.allNodes({ includeSuperseded: false }).filter((n) => {
-    if (n.kind === "episode_anchor" || n.tags.includes("episode_anchor") || n.id.startsWith("ep:")) return false;
+    if (n.kind === "episode_anchor" || n.kind === "episode" || n.tags.includes("episode_anchor") || n.tags.includes("episode")) return false;
+    if (n.id.startsWith("ep:") || n.id.startsWith("episode:") || n.id.startsWith("gemini:takeout:") || n.tags.includes("gemini_takeout")) return false;
     if (n.tags.includes("sleep_consolidated") || n.id.startsWith("syn:")) return false;
     return true;
   });
@@ -1085,7 +1081,6 @@ export function runAtlasSleepConsolidation(params: {
         }
         topicKey =
           bestTag ??
-          extractNameEntityPrefix(n.name) ??
           n.tags.find(isSpecificClusterTag)?.trim().toLowerCase() ??
           n.id;
       }
@@ -1120,6 +1115,7 @@ export function runAtlasSleepConsolidation(params: {
       for (let j = i + 1; j < sorted.length; j++) {
         const a = sorted[i]!;
         const b = sorted[j]!;
+        if (a.stratum === "raw_episodic" || b.stratum === "raw_episodic") continue;
         const conflict = detectPairwiseMemoryConflict(a, b, cluster.topicKey);
         if (!conflict) continue;
         conflictedClusterKeys.add(clusterKey);
@@ -1140,6 +1136,7 @@ export function runAtlasSleepConsolidation(params: {
             `保留「${a.summary.slice(0, 36)}」并归档旧条`,
             `保留「${b.summary.slice(0, 36)}」并归档旧条`,
           ],
+          createdAt: nowIso,
         });
       }
     }

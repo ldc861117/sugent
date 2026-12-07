@@ -665,6 +665,7 @@ export class SugentStewardHostService {
       duoCrystallizer: this.duoCrystallizer,
       domainPacks: this.domainPacks,
       gardenerStore: this.gardenerStore,
+      envSources: this.envSources,
       postTurnDigester: this.postTurnDigester,
       mindLoop: this.mindLoop,
       directorSynergy: this.directorSynergy,
@@ -730,6 +731,7 @@ export class SugentStewardHostService {
     this.memoryDomainImpl = new StewardMemoryAndDuoDomain(ctx);
     this.policyDomainImpl = new StewardPolicyAndDshFleetDomain(ctx);
     this.syncDuoMembraneToAtlas();
+    this.memoryDomainImpl.ensureHistoricalMemoryDshSkill();
   }
 
   attachWebSearch(port: HostWebSearchPort | undefined): void { this.webSearchPort = port; }
@@ -1355,6 +1357,7 @@ export class SugentStewardHostService {
   reconcileMindJudgment(input: Parameters<StewardMemoryAndDuoDomain["reconcileMindJudgment"]>[0]) { return this.memoryDomainImpl.reconcileMindJudgment(input); }
   runGardener(partial: Partial<Omit<GardenerCycleInput, "nowIso" | "ledger" | "recentRounds">> & { forceWeeklyCalibration?: boolean } = {}): GardenerCycleOutput { return this.memoryDomainImpl.runGardener(partial); }
   runGardenerAsync(partial: Partial<Omit<GardenerCycleInput, "nowIso" | "ledger" | "recentRounds">> & { forceWeeklyCalibration?: boolean } = {}): Promise<GardenerCycleOutput & { sleepConsolidation?: SleepConsolidationOutput }> { return this.memoryDomainImpl.runGardenerAsync(partial); }
+  curateHistoricalPortraitBatch(opts?: Parameters<StewardMemoryAndDuoDomain["curateHistoricalPortraitBatch"]>[0]) { return this.memoryDomainImpl.curateHistoricalPortraitBatch(opts); }
   getOwnerDuoAnchors(spaceId?: string): OwnerDuoAnchor[] { return this.memoryDomainImpl.getOwnerDuoAnchors(spaceId); }
   getOwnerDuoPanoramicView(spaceId?: string): DuoOwnerPanoramicView { return this.memoryDomainImpl.getOwnerDuoPanoramicView(spaceId); }
   syncDuoMembraneToAtlas(spaceId?: string) { return this.memoryDomainImpl.syncDuoMembraneToAtlas(spaceId); }

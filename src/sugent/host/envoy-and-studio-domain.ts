@@ -89,7 +89,10 @@ export class StewardEnvoyAndStudioDomain {
     const rawDebounce =
       s1Deps?.burstDebounceMs ??
       Number(ctx.opts.wechatEnvoyEnv?.SUGENT_WECHAT_ENVOY_DEBOUNCE_MS ?? process.env.SUGENT_WECHAT_ENVOY_DEBOUNCE_MS);
-    const debounceMs = Number.isFinite(rawDebounce) && rawDebounce >= 0 ? rawDebounce : 2000;
+    const rawPoll = Number(ctx.opts.wechatEnvoyEnv?.SUGENT_WECHAT_ENVOY_POLL_MS ?? process.env.SUGENT_WECHAT_ENVOY_POLL_MS);
+    const pollIntervalMs = Number.isFinite(rawPoll) && rawPoll >= 500 ? rawPoll : 3_000;
+    const debounceMs =
+      Number.isFinite(rawDebounce) && rawDebounce >= 0 ? rawDebounce : Math.max(3_800, pollIntervalMs + 800);
     this.ownerBurstAggregator = new TurnBurstAggregator({
       debounceMs,
       onFlush: (batch) => this.flushOwnerBurstBatch(batch),
@@ -612,7 +615,10 @@ export class StewardEnvoyAndStudioDomain {
     let b3 = "";
     const microSheets = this.s1Deps?.microSheets;
     if (hub && microSheets) {
-      const surfaced = hub.listDecisions().items.find((it) => !beforeDecisionIds.has(it.id) || it.createdAt >= turnStartMs);
+      const BACKGROUND_ONLY_DECISION_CATEGORIES = new Set(["disambig", "mind", "skill", "login"]);
+      const surfaced = hub
+        .listDecisions()
+        .items.find((it) => !beforeDecisionIds.has(it.id) && !BACKGROUND_ONLY_DECISION_CATEGORIES.has(it.category));
       if (surfaced) {
         const publicBaseUrl = this.resolvePublicBaseUrl();
         const minted = microSheets.mintSheet(hub.toMicroSheetSpec(surfaced), { ...(publicBaseUrl ? { publicBaseUrl } : {}) });
