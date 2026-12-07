@@ -1447,6 +1447,10 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
         const b = await readJson(req);
         return send(res, 200, { ok: true, gardener: app.stewardService.runGardener(b ?? {}), workbench: app.stewardService.getWorkbench(domain) });
       }
+      if (sub === "gardener/curate-history" && m === "POST") {
+        const b = (await readJson(req)) ?? {};
+        return send(res, 200, await app.stewardService.curateHistoricalPortraitBatch(b));
+      }
       if (sub === "cadence/scan" && m === "POST") {
         return send(res, 200, app.stewardService.scanCadence(await readJson(req)));
       }

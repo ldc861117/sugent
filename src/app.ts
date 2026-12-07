@@ -1075,6 +1075,11 @@ export class App {
           ...(input.nowMs !== undefined ? { nowIso: new Date(input.nowMs).toISOString() } : {}),
         })
         .catch((e) => log.warn("autonomous initiative tick failed", { message: (e as Error).message }));
+      if (!this.stewardService.getWorkbench("owner_private").quietHoursActive) {
+        await this.stewardService
+          .curateHistoricalPortraitBatch({ minIntervalMs: 30 * 60_000, maxConversations: 5, maxFootprints: 50 })
+          .catch((e) => log.warn("historical portrait curation tick failed", { message: (e as Error).message }));
+      }
     }
     const res = this.stewardService.runScheduledPulse(input);
     if (

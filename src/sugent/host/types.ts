@@ -570,13 +570,14 @@ export interface StewardMemoryPort {
   ingestDomainWorkNode(input: { id: string; projectKey: string; kind: string; stratum: "verified_fact" | "digested_state" | "crystallized_wisdom"; name: string; summary: string; tags: string[] }): void;
   runGardener(partial?: Record<string, unknown>): GardenerCycleOutput;
   runGardenerAsync(partial?: Record<string, unknown>): Promise<GardenerCycleOutput>;
-  curateHistoricalPortraitBatch(opts?: { maxConversations?: number; maxFootprints?: number }): Promise<{
+  curateHistoricalPortraitBatch(opts?: { maxConversations?: number; maxFootprints?: number; minIntervalMs?: number }): Promise<{
     ok: true;
     processedConversations: number;
     processedFootprints: number;
     added: number;
     removed: number;
     caughtUp: boolean;
+    throttled?: boolean;
   }>;
   getOwnerDuoAnchors(spaceId?: string): OwnerDuoAnchor[];
   collectConfidentialCanaryTokens(partnerLabels?: { M?: string; W?: string }): string[];
