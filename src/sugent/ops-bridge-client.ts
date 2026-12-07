@@ -394,6 +394,7 @@ export interface OpsStewardVitalSnapshot {
   updatedAtIso: string;
   weixinConnected: boolean;
   envoyConnected: boolean;
+  envoyState?: string;
   inFlightTurns: number;
   pendingNeeds: number;
   redlineStatus: "GREEN" | "RED_VETO";

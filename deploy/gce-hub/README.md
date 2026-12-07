@@ -81,6 +81,19 @@ docker exec -it agent-wechat-native wx --data-dir /var/lib/agent-wechat --accoun
 docker exec agent-wechat-native sh -ceu 'find /var/cache/agent-wechat -mindepth 1 -mtime +3 -exec rm -rf {} +'
 ```
 
+### 5.5 会话过期重登与防静默掉线机制
+
+1. **版本锁死与受控升级**：`compose.wechat-envoy.yml` 默认锁定 `ghcr.io/thisnick/agent-wechat-native:v4.0.0`（杜绝 `:latest` 夜间自动跨大版本更新触发协议变更或掉线），同时保留 Watchtower `depends-on=sugent-gce-hub` 以维持共享环回网络命名空间随动重建。如需主动升级边车版本，请先验证新标签后再更新 `AGENT_WECHAT_IMAGE` 并执行：
+   ```bash
+   docker compose -f compose.yml -f compose.wechat-envoy.yml up -d --force-recreate agent-wechat
+   ```
+2. **手机在身边时的一行命令快速重登**：当主号收到掉线告警、`local-mac` 桌面通知弹出提示、或 `/ops` / `#/steward` 显示 `auth_required` 时，可在本地终端直接执行（备用机点确认或扫码即可瞬间恢复）：
+   ```bash
+   gcloud compute ssh airtoken-micro --zone=us-central1-a -- -t \
+     "docker exec -it agent-wechat-native wx --data-dir /var/lib/agent-wechat --account envoy auth login"
+   ```
+   也可在 Sugent 网页端「管家总览 (`#/steward`)」或「需要你」页面点击 **「尝试免扫码重连」** 或 **「扫码重登」**。
+
 ## 6. 零常驻内存「云端直发 `agy --remote-agent`」叠加挂载（Wave P7.4 补丁）
 
 若希望 Mac 合盖或关机时，手机微信发一句话即可让云端 `sugent-gce-hub` 直接拉起 Google 托管的 Antigravity Remote 云端沙盒（无需通过 Mac 跳板、平时 `0 MB` 额外常驻内存、且 `SUGENT_REMOTE_AGENT_ONLY=1` 物理禁止在 GCE 本地跑重编码），请按以下三步挂载：

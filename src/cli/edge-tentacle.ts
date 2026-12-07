@@ -324,6 +324,11 @@ export async function runEdgeTentacleMain(
         onCycle: (cycle) => {
           if (cfg.once) return;
           const ts = new Date().toISOString();
+          if (cycle.alertsDelivered?.length) {
+            for (const a of cycle.alertsDelivered) {
+              errOut(`[${ts}] [edge-tentacle:${cfg.nodeId}] ALERT: ${a.title}${a.recoveryCommand ? ` | cmd: ${a.recoveryCommand}` : ""}`);
+            }
+          }
           if (cycle.errors.length > 0) {
             lastHealthy = false;
             errOut(`[${ts}] [edge-tentacle:${cfg.nodeId}] hub=${cfg.hubUrl} projects=${cycle.projectCount} errors=${cycle.errors.join(" | ")}`);

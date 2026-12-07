@@ -461,6 +461,56 @@ export class SugentDecisionHub {
         ? this.recallContextAndGuardrails(queryText, peerName, ledgerSnap)
         : { relatedFacts: [], guardrails: [] };
     const conciergeWb = this.deps.conciergeBridge?.getWorkbench(now);
+    const envoyHealth = this.deps.stewardService.getWeChatEnvoyHealthSnapshot();
+    if (envoyHealth.state === "auth_required" || envoyHealth.state === "unreachable") {
+      const id = "steward:wechat-envoy:login";
+      const linked = linkedMap.get(id);
+      const isAuth = envoyHealth.state === "auth_required";
+      const reasonText = envoyHealth.reason || "云端微信小号会话已断开";
+      out.push({
+        id,
+        source: "steward",
+        category: "login",
+        severity: "err",
+        botId: bot.id,
+        botName: bot.name,
+        title: isAuth ? "微信小号（Envoy）登录已过期，需重新确认" : "微信小号（Envoy）边车连接中断",
+        summary: `${reasonText} · 快捷命令：${envoyHealth.recoveryCommand}`,
+        createdAt: (envoyHealth.disconnectedSinceIso && Date.parse(envoyHealth.disconnectedSinceIso)) || this.nowFn(),
+        whyAndOrigin: {
+          triggerSource: "微信 Envoy 边车活体巡检",
+          originChannel: "wechat_envoy",
+          originHash: "/steward",
+          stepsTaken: [
+            `当前状态：${envoyHealth.state}${envoyHealth.serviceCode !== undefined ? ` (code ${envoyHealth.serviceCode})` : ""}`,
+            `自动重连尝试：${envoyHealth.autoReconnectAttempts} 次`,
+            `终端一键重登：${envoyHealth.recoveryCommand}`,
+          ],
+          detailText: reasonText,
+        },
+        contextAndGuardrails: getCtx(`微信小号 掉线 Envoy ${reasonText}`),
+        recommendation: {
+          recommendedActionId: "reconnect_saved",
+          rationale: "优先尝试已保存设备信任免扫码重连（备用机直接点确认）；若会话需重扫，可在管家总览打开二维码或执行终端命令。",
+        },
+        options: [
+          {
+            actionId: "reconnect_saved",
+            label: "尝试免扫码重连",
+            variant: "primary",
+            recommended: true,
+            consequencePreview: "调用边车保存的设备信任尝试恢复连接，若备用机弹出确认点一下即可",
+          },
+          {
+            actionId: "open_relogin_qr",
+            label: "打开扫码重登",
+            consequencePreview: "拉取最新微信登录二维码并跳转管家总览扫码（同时展示可复制的一行终端命令）",
+          },
+        ],
+        ...(linked ? { linkedThreadId: linked.threadId, linkedConversationId: linked.conversationId } : {}),
+        metadata: { incidentId: envoyHealth.incidentId, recoveryCommand: envoyHealth.recoveryCommand },
+      });
+    }
 
     for (const d of conciergeWb?.pendingDispatches ?? []) {
       const id = `steward:cooling:${d.dispatchId}`;
@@ -802,7 +852,9 @@ export class SugentDecisionHub {
           ? "suggest"
           : d.category === "ag_pause" || d.category === "autonomy"
             ? "question"
-            : "approval";
+            : d.category === "login"
+              ? "login"
+              : "approval";
       return {
         id: d.id,
         kind,
@@ -1182,6 +1234,30 @@ export class SugentDecisionHub {
       const outcome = actionId === "falsified" || actionId === "deny" || actionId === "dismiss" ? "falsified" : "confirmed";
       const res = this.deps.stewardService.reconcileMindJudgment({ id: String(meta.mindEntryId), outcome });
       return { ok: Boolean(res.ok), resultSummary: outcome === "confirmed" ? "已确认为有效准则并结晶入库。" : "已证伪该假设并立碑防重犯。" };
+    }
+    if (item.category === "login" && item.id === "steward:wechat-envoy:login") {
+      if (actionId === "reconnect_saved") {
+        const res = await this.deps.stewardService.triggerWeChatEnvoyRelogin({ mode: "saved_device" });
+        if (res.reconnected) {
+          return {
+            ok: true,
+            resultSummary: "微信小号已通过设备信任恢复在线。",
+            nextStateHint: "外联接待与主理人私聊已恢复",
+          };
+        }
+        return {
+          ok: false,
+          resultSummary: "免扫码重连未直接恢复，请使用扫码重登或在终端执行一键重登命令。",
+        };
+      }
+      if (actionId === "open_relogin_qr") {
+        const envoyHealth = this.deps.stewardService.getWeChatEnvoyHealthSnapshot();
+        return {
+          ok: true,
+          resultSummary: `请前往管家总览（#/steward）点击「扫码重登」，或在终端执行：${envoyHealth.recoveryCommand}`,
+          nextStateHint: "打开 #/steward 扫码或终端重登",
+        };
+      }
     }
     return { ok: false, resultSummary: `未知幕僚决策类型：${item.category}` };
   }

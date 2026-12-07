@@ -962,7 +962,22 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
             }
           }
         }
-        return send(res, 200, pulseOut);
+        const envoyHealth = app.stewardService.getWeChatEnvoyHealthSnapshot();
+        const hubAlerts =
+          (envoyHealth.state === "auth_required" || envoyHealth.state === "unreachable") &&
+          !app.stewardService.getWorkbench("owner_private").quietHoursActive
+            ? [
+                {
+                  id: envoyHealth.incidentId || `envoy_${envoyHealth.state}`,
+                  kind: `wechat_envoy_${envoyHealth.state}`,
+                  title: "Sugent 微信小号已掉线",
+                  message: `${envoyHealth.reason || "需重新确认登录"}（可打开管家总览扫码或终端一键重登）`,
+                  recoveryCommand: envoyHealth.recoveryCommand,
+                  sinceIso: envoyHealth.disconnectedSinceIso || new Date().toISOString(),
+                },
+              ]
+            : [];
+        return send(res, 200, { ...pulseOut, ...(hubAlerts.length ? { hubAlerts } : {}) });
       }
       if (sub === "edge/session-stop" && m === "POST") {
         const b = await readJson(req);
@@ -1069,6 +1084,11 @@ export async function startWebServer(app: App, opts: { port?: number; host?: str
       if (sub === "wechat-envoy/poll" && m === "POST") {
         await readJson(req);
         return send(res, 200, { ok: true, cycle: await app.stewardService.pollWeChatEnvoyOnce() });
+      }
+      if (sub === "wechat-envoy/relogin" && m === "POST") {
+        const b = await readJson(req);
+        const mode = b?.mode === "qr" ? "qr" : b?.mode === "saved_device" ? "saved_device" : "auto";
+        return send(res, 200, await app.stewardService.triggerWeChatEnvoyRelogin({ mode }));
       }
       if (sub === "wechat-envoy/allowlist" && m === "POST") {
         const b = await readJson(req);

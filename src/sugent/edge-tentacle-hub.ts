@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -272,10 +272,20 @@ export interface EdgeAckCommandResult {
   ownerNotifyText?: string;
 }
 
+export interface EdgeHubSystemAlert {
+  id: string;
+  kind: string;
+  title: string;
+  message: string;
+  recoveryCommand?: string;
+  sinceIso: string;
+}
+
 export interface EdgeTentacleRunnerCycleResult {
   pulseOk: boolean;
   projectCount: number;
   commandsExecuted: number;
+  alertsDelivered?: EdgeHubSystemAlert[];
   errors: string[];
 }
 
@@ -303,6 +313,8 @@ export interface EdgeTentacleRunnerOptions {
     cmd: EdgeQueuedCommand,
   ) => Promise<{ ok: boolean; summary?: string }>;
   probeHostPresence?: () => HostPresenceSnapshot;
+  notifyDesktopAlert?: (alert: EdgeHubSystemAlert) => Promise<void> | void;
+  alertCooldownMs?: number;
   onCycle?: (result: EdgeTentacleRunnerCycleResult) => void;
   intervalMs?: number;
   nowIso?: () => string;
@@ -2350,6 +2362,7 @@ export class EdgeTentacleRunner {
     );
 
     let pulseOk = false;
+    const alertsDelivered: EdgeHubSystemAlert[] = [];
     const hostPresence = this.opts.probeHostPresence?.();
     try {
       const pulseRes = await this.fetchWithTransientRetry(`${this.hubUrl}/amb/api/steward/edge/pulse`, () => ({
@@ -2367,7 +2380,59 @@ export class EdgeTentacleRunner {
         signal: AbortSignal.timeout(20_000),
       }));
       pulseOk = pulseRes.ok;
-      if (!pulseRes.ok) errors.push(`PULSE_HTTP_${pulseRes.status}`);
+      if (!pulseRes.ok) {
+        errors.push(`PULSE_HTTP_${pulseRes.status}`);
+      } else if (!hostPresence?.ownerAwayFromDesk) {
+        const pulseJson = (await pulseRes.json().catch(() => null)) as { hubAlerts?: EdgeHubSystemAlert[] } | null;
+        const incomingAlerts = Array.isArray(pulseJson?.hubAlerts) ? pulseJson.hubAlerts : [];
+        if (incomingAlerts.length > 0) {
+          const receiptsPath = path.join(this.opts.homeDir || os.homedir(), ".sugent", "edge-alert-receipts.json");
+          const cooldownMs = Math.max(60_000, this.opts.alertCooldownMs ?? 12 * 3_600_000);
+          const nowMs = Date.parse(this.nowIsoFn()) || Date.now();
+          let receipts: Record<string, number> = {};
+          try {
+            if (fs.existsSync(receiptsPath)) {
+              const raw = JSON.parse(fs.readFileSync(receiptsPath, "utf8")) as Record<string, number>;
+              if (raw && typeof raw === "object") receipts = raw;
+            }
+          } catch {
+            receipts = {};
+          }
+          let receiptsDirty = false;
+          for (const alert of incomingAlerts) {
+            if (!alert?.id || !alert?.title) continue;
+            const prevAt = typeof receipts[alert.id] === "number" ? receipts[alert.id]! : 0;
+            if (prevAt > 0 && nowMs - prevAt < cooldownMs) continue;
+            receipts[alert.id] = nowMs;
+            receiptsDirty = true;
+            alertsDelivered.push(alert);
+            if (this.opts.notifyDesktopAlert) {
+              await Promise.resolve(this.opts.notifyDesktopAlert(alert)).catch(() => {});
+            } else if ((this.opts.platform ?? process.platform) === "darwin" && !process.env.VITEST) {
+              execFile(
+                "/usr/bin/osascript",
+                [
+                  "-e",
+                  "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
+                  alert.title,
+                  alert.message,
+                ],
+                { timeout: 3_000 },
+                () => {},
+              );
+            }
+          }
+          if (receiptsDirty) {
+            try {
+              fs.mkdirSync(path.dirname(receiptsPath), { recursive: true, mode: 0o700 });
+              fs.writeFileSync(receiptsPath, `${JSON.stringify(receipts, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+              fs.chmodSync(receiptsPath, 0o600);
+            } catch {
+              /* ignore receipt write failure */
+            }
+          }
+        }
+      }
     } catch (e) {
       errors.push(`PULSE_ERR:${this.formatFetchError(e)}`);
     }
@@ -2508,6 +2573,7 @@ export class EdgeTentacleRunner {
       pulseOk,
       projectCount: projects.length,
       commandsExecuted,
+      ...(alertsDelivered.length > 0 ? { alertsDelivered } : {}),
       errors,
     };
     this.opts.onCycle?.(result);
