@@ -418,4 +418,78 @@ describe("Sugent Edge-Tentacle Hub & Local Governance Scanner", () => {
     expect(byKey.get("repo:ldc861117/airtoken")?.boardStatus).toBe("monitoring");
     expect(byKey.get("repo:ldc861117/andy-web")?.boardStatus).toBe("idle_untracked");
   });
+
+  it("delivers hubAlerts once via notifyDesktopAlert when owner is active, suppresses while away, and persists 0o600 cooldown receipts", async () => {
+    const dir = makeTempDir("sugent-edge-alerts-");
+    const homeDir = path.join(dir, "home");
+    const projectsRoot = path.join(dir, "Projects");
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(projectsRoot, { recursive: true });
+
+    let nowIso = "2026-12-07T02:00:00.000Z";
+    let away = true;
+    const delivered: Array<{ id: string; title: string; message: string }> = [];
+
+    const runner = new EdgeTentacleRunner({
+      hubUrl: "https://sugent.example.com",
+      edgeToken: "tok-edge-alert",
+      nodeId: "local-mac",
+      projectsRootDirs: [projectsRoot],
+      homeDir,
+      nowIso: () => nowIso,
+      alertCooldownMs: 12 * 3_600_000,
+      probeHostPresence: () => ({ ownerAwayFromDesk: away }),
+      notifyDesktopAlert: (a) => {
+        delivered.push({ id: a.id, title: a.title, message: a.message });
+      },
+      fetchImpl: async (input) => {
+        const u = String(input);
+        if (u.endsWith("/amb/api/steward/edge/pulse")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              hubAlerts: [
+                {
+                  id: "envoy_auth_101",
+                  kind: "wechat_envoy_auth_required",
+                  title: "Sugent 微信小号已掉线",
+                  message: "会话过期 (code -13)",
+                  recoveryCommand: "docker exec -it agent-wechat-native wx auth login",
+                  sinceIso: "2026-12-07T01:55:00.000Z",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, commands: [] }), { status: 200 });
+      },
+    });
+
+    // Away from desk -> skipped
+    const r1 = await runner.runOnce();
+    expect(r1.pulseOk).toBe(true);
+    expect(delivered).toHaveLength(0);
+
+    // Owner returns -> delivered once and receipt written with 0o600
+    away = false;
+    const r2 = await runner.runOnce();
+    expect(r2.alertsDelivered).toHaveLength(1);
+    expect(delivered).toHaveLength(1);
+    const receiptsPath = path.join(homeDir, ".sugent", "edge-alert-receipts.json");
+    expect(fs.existsSync(receiptsPath)).toBe(true);
+    expect(fs.statSync(receiptsPath).mode & 0o777).toBe(0o600);
+
+    // Within 12h cooldown -> deduplicated
+    nowIso = "2026-12-07T04:00:00.000Z";
+    const r3 = await runner.runOnce();
+    expect(r3.alertsDelivered).toBeUndefined();
+    expect(delivered).toHaveLength(1);
+
+    // After 12h cooldown -> notifies again
+    nowIso = "2026-12-07T15:00:00.000Z";
+    const r4 = await runner.runOnce();
+    expect(r4.alertsDelivered).toHaveLength(1);
+    expect(delivered).toHaveLength(2);
+  });
 });

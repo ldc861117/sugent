@@ -2,11 +2,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { App } from "../src/app.js";
+import { loadConfig } from "../src/config.js";
 import {
   WeChatEnvoyPoller,
   WeChatEnvoySidecarClient,
   assertSafeEnvoyTransportUrl,
   resolveWeChatEnvoyConfig,
+  type WeChatEnvoyHealthTransition,
 } from "../src/sugent/wechat-envoy-sidecar.js";
 import { ConciergeChannelBridge } from "../src/sugent/concierge-channel-bridge.js";
 import { SugentKnowledgeGraph } from "../src/sugent/knowledge-graph.js";
@@ -198,6 +201,9 @@ describe("Wave P3.3 — External agent-wechat Sidecar Client & Poller", () => {
       path.resolve("deploy", "gce-hub", "compose.wechat-envoy.yml"),
       "utf8",
     );
+    expect(composeText).toContain("ghcr.io/thisnick/agent-wechat-native:v4.0.0");
+    expect(composeText).not.toContain("agent-wechat-native:latest");
+    expect(composeText).toContain("com.centurylinklabs.watchtower.depends-on=sugent-gce-hub");
     expect(composeText).toContain("mem_limit: 384m");
     expect(composeText).toContain('network_mode: "service:sugent-hub"');
     expect(composeText).toContain("no-new-privileges:true");
@@ -436,5 +442,175 @@ describe("Wave P3.3 — External agent-wechat Sidecar Client & Poller", () => {
     });
     expect(bridge.getStatus().enabled).toBe(false);
     expect(bridge.interceptRuntimeReply({ id: "ev1", channel: "weixin", botId: "b1", conversation: { id: "owner", kind: "dm" }, sender: { id: "owner" }, parts: [{ type: "text", text: "/send A card_1 a1b2c3d4" }], replyHandle: {}, receivedAt: nowMs })?.handled).toBe(true);
+  });
+
+  it("extracts accountSignal (-13), supports reconnectSavedSession & 4.0.0 account-operations QR, and enforces grace + bounded auto-heal", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-envoy-heal-"));
+    tmpDirs.push(dir);
+
+    let nowMs = 1_796_600_000_000;
+    let phase: "transient_err" | "soft_disconnect" | "online" | "logged_out_13" = "transient_err";
+    let connectCalls = 0;
+
+    const client = new WeChatEnvoySidecarClient(
+      { enabled: true, baseUrl: LOOPBACK_ENVOY, apiToken: "tok-heal" },
+      {
+        nowFn: () => nowMs,
+        fetchFn: async (input, init) => {
+          const u = String(input);
+          if (phase === "transient_err") {
+            return new Response("bad gateway", { status: 502 });
+          }
+          if (u.endsWith("/v1/status")) {
+            return new Response(JSON.stringify({ serverId: "srv_heal_1", state: "ready" }), { status: 200 });
+          }
+          if (u.endsWith("/v1/accounts")) {
+            const auth = phase !== "logged_out_13";
+            const conn = phase === "online" ? "online" : "disconnected";
+            return new Response(
+              JSON.stringify({ items: [{ id: "acc_h", authenticated: auth, connection: conn, ownUsername: "wxid_bot" }] }),
+              { status: 200 },
+            );
+          }
+          if (u.includes("/v1/accounts/acc_h/events")) {
+            if (phase === "soft_disconnect") {
+              return new Response(
+                JSON.stringify({ items: [{ cursor: "10", kind: "account.updated", data: { connection: "disconnected" } }], nextCursor: "10" }),
+                { status: 200 },
+              );
+            }
+            if (phase === "logged_out_13") {
+              return new Response(
+                JSON.stringify({
+                  items: [
+                    { cursor: "11", kind: "account.updated", data: { authentication: "logged_out", autoLoginSuppressed: true } },
+                    { cursor: "12", kind: "account.connection", data: { state: "auth_required", serviceCode: -13 } },
+                  ],
+                  nextCursor: "12",
+                }),
+                { status: 200 },
+              );
+            }
+            return new Response(JSON.stringify({ items: [], nextCursor: "12" }), { status: 200 });
+          }
+          if (u.endsWith("/v1/accounts/acc_h/connect") && init?.method === "POST") {
+            connectCalls += 1;
+            phase = "online";
+            return new Response(JSON.stringify({ id: "op_conn_1", state: "succeeded" }), { status: 200 });
+          }
+          if (u.endsWith("/v1/accounts/acc_h/auth/login") && init?.method === "POST") {
+            return new Response(JSON.stringify({ id: "op_qr_400", state: "awaiting_scan" }), { status: 202 });
+          }
+          if (u.endsWith("/v1/accounts/acc_h/operations/op_qr_400/qr")) {
+            return new Response("not found", { status: 404 });
+          }
+          if (u.endsWith("/v1/accounts/acc_h/account-operations/op_qr_400/qr")) {
+            return new Response(Uint8Array.from([137, 80, 78, 71]), { status: 200, headers: { "content-type": "image/png" } });
+          }
+          return new Response("{}", { status: 404 });
+        },
+      },
+    );
+
+    const transitions: WeChatEnvoyHealthTransition[] = [];
+    const poller = new WeChatEnvoyPoller({
+      config: resolveWeChatEnvoyConfig({ SUGENT_WECHAT_ENVOY_ENABLED: "true", SUGENT_WECHAT_ENVOY_TOKEN: "tok-heal" }),
+      client,
+      dataDir: dir,
+      nowFn: () => nowMs,
+      disconnectAlertGraceMs: 45_000,
+      onHealthTransition: (tr) => { transitions.push(tr); },
+    });
+
+    await poller.runCycleOnce();
+    expect(poller.getHealthSnapshot().state).toBe("unknown");
+    nowMs += 50_000;
+    await poller.runCycleOnce();
+    expect(poller.getHealthSnapshot().state).toBe("unreachable");
+
+    phase = "soft_disconnect";
+    await poller.runCycleOnce();
+    expect(connectCalls).toBe(1);
+    expect(poller.getHealthSnapshot().state).toBe("online");
+    expect(poller.getHealthSnapshot().connected).toBe(true);
+
+    const qr400 = await client.getLoginQr();
+    expect(qr400.ok && qr400.operationId === "op_qr_400" && Boolean(qr400.qrImageBase64)).toBe(true);
+
+    phase = "logged_out_13";
+    await poller.runCycleOnce();
+    expect(connectCalls).toBe(1);
+    expect(poller.getHealthSnapshot().state).toBe("auth_required");
+    expect(poller.getHealthSnapshot().serviceCode).toBe(-13);
+    expect(transitions.map((t) => t.current)).toEqual(["unreachable", "online", "auth_required"]);
+  });
+
+  it("wires App + DecisionHub login item + single alert on -13 and clears with recovery DM when online", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sugent-envoy-app-health-"));
+    tmpDirs.push(dir);
+    let loggedOut = true;
+    const sentTexts: string[] = [];
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = String(input);
+      if (u.endsWith("/v1/status")) return new Response(JSON.stringify({ serverId: "srv_app_1" }), { status: 200 });
+      if (u.endsWith("/v1/accounts")) {
+        return new Response(JSON.stringify({ items: [{ id: "acc_a1", authenticated: !loggedOut, connection: loggedOut ? "disconnected" : "online", ownUsername: "wxid_envoy" }] }), { status: 200 });
+      }
+      if (u.includes("/v1/accounts/acc_a1/events")) {
+        return new Response(
+          JSON.stringify({
+            items: loggedOut ? [{ cursor: "406", kind: "account.connection", data: { state: "auth_required", serviceCode: -13 } }] : [],
+            nextCursor: "406",
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/v1/accounts/acc_a1/sends") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as { text?: string };
+        if (body.text) sentTexts.push(body.text);
+        return new Response(JSON.stringify({ id: "snd_rec", state: "accepted" }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+
+    const appCfg = loadConfig({
+      dataDir: dir,
+      env: { AMB_MAGPIE_BASE_URL: `${HTTP_SCHEME}127.0.0.1:43199/v1`, AMB_UI_PORT: "0", AMB_AGENT: "off", AMB_WEIXIN_API_BASE: `${HTTP_SCHEME}127.0.0.1:9` },
+    });
+    const app = new App(appCfg, {
+      printQrToTerminal: false,
+      fileLog: false,
+      noWeb: true,
+      enableWeChatEnvoyPoller: false,
+      enableStewardPulseTimer: false,
+      opsEnv: {
+        SUGENT_WECHAT_ENVOY_ENABLED: "true",
+        SUGENT_WECHAT_ENVOY_URL: LOOPBACK_ENVOY,
+        SUGENT_WECHAT_ENVOY_TOKEN: "tok-app-h",
+        SUGENT_WECHAT_ENVOY_OWNER_WXIDS: "owner_wx",
+      },
+    });
+    await app.start();
+    try {
+      await app.stewardService.pollWeChatEnvoyOnce();
+      await app.stewardService.pollWeChatEnvoyOnce();
+      const healthDown = app.stewardService.getWeChatEnvoyHealthSnapshot();
+      expect(healthDown.state).toBe("auth_required");
+      expect(healthDown.connected).toBe(false);
+      expect(app.recentNotices.filter((n) => n.text.includes("code -13"))).toHaveLength(1);
+      expect(app.decisionHub.listDecisions().items.some((d) => d.id === "steward:wechat-envoy:login")).toBe(true);
+
+      loggedOut = false;
+      await app.stewardService.pollWeChatEnvoyOnce();
+      const healthUp = app.stewardService.getWeChatEnvoyHealthSnapshot();
+      expect(healthUp.state).toBe("online");
+      expect(healthUp.connected).toBe(true);
+      expect(app.decisionHub.listDecisions().items.some((d) => d.id === "steward:wechat-envoy:login")).toBe(false);
+      expect(sentTexts.some((t) => t.includes("小苏微信连接已恢复在线"))).toBe(true);
+    } finally {
+      globalThis.fetch = prevFetch;
+      await app.stop();
+    }
   });
 });

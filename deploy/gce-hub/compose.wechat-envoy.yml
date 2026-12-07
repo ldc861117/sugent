@@ -10,7 +10,9 @@
 
 services:
   agent-wechat:
-    image: ${AGENT_WECHAT_IMAGE:-ghcr.io/thisnick/agent-wechat-native:latest}
+    # 锁定具体语义化版本标签（v4.0.0），防止 Watchtower 在半夜自动跨大版本升级破坏既有会话；
+    # 仍保留下方 Watchtower 与 depends-on 标签，确保每次 sugent-gce-hub 滚动重建网络命名空间时边车同步随动重建。
+    image: ${AGENT_WECHAT_IMAGE:-ghcr.io/thisnick/agent-wechat-native:v4.0.0}
     container_name: agent-wechat-native
     restart: unless-stopped
     network_mode: "service:sugent-hub"

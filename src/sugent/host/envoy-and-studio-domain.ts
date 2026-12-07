@@ -38,6 +38,8 @@ import {
   type WeChatEnvoyDmPolicy,
   type WeChatEnvoyGroupAutoClaimedEvent,
   type WeChatEnvoyGroupPolicy,
+  type WeChatEnvoyHealthSnapshot,
+  type WeChatEnvoyHealthTransition,
   type WeChatEnvoyInboundMessage,
   type WeChatEnvoyPollCycleResult,
   type WeChatEnvoyPoller,
@@ -78,6 +80,7 @@ export class StewardEnvoyAndStudioDomain {
   private readonly pendingSlowBrainHandoffs = new Map<string, { alreadySaidUtterance?: string; slowBrainFocus?: string }>();
   private publicBaseUrlOverride?: string;
   private weixinRemainingQuotaProvider?: () => number | undefined;
+  private lastRecoveryNoticeAtMs = 0;
 
   constructor(
     private readonly ctx: StewardHostCoreContext,
@@ -625,9 +628,90 @@ export class StewardEnvoyAndStudioDomain {
     }
   }
 
+  getWeChatEnvoyHealthSnapshot(): WeChatEnvoyHealthSnapshot {
+    return this.ctx.wechatEnvoyPoller.getHealthSnapshot();
+  }
+
+  async handleWeChatEnvoyHealthTransition(tr: WeChatEnvoyHealthTransition): Promise<void> {
+    this.ctx.opts.onEnvoyHealthChanged?.(tr);
+    if (tr.current === "auth_required" || tr.current === "unreachable") {
+      const alertText = [
+        `【微信小号掉线告警】${tr.snapshot.reason || "云端微信小号边车已断开"}。`,
+        `手机在手边可执行一键重登：${tr.snapshot.recoveryCommand}`,
+        "或打开管家总览 / 需要你页面直接扫码恢复。",
+      ].join("\n");
+      if (this.ctx.getQuietHoursActive()) {
+        this.ctx.directorDomain().recordDeferredOwnerNotice({
+          dedupeKey: `envoy-down:${tr.snapshot.incidentId || tr.current}`,
+          title: "微信小号掉线待重登",
+          summary: alertText,
+        });
+      }
+      if (this.ctx.opts.notifyOwner) {
+        await Promise.resolve(
+          this.ctx.opts.notifyOwner(alertText, { urgency: "urgent", title: "微信小号掉线告警" }),
+        ).catch(() => {});
+      }
+      return;
+    }
+    if (tr.current === "online" && (tr.previous === "auth_required" || tr.previous === "unreachable")) {
+      const nowMs = Date.parse(this.ctx.nowIsoFn()) || Date.now();
+      if (nowMs - this.lastRecoveryNoticeAtMs >= 5 * 60_000) {
+        this.lastRecoveryNoticeAtMs = nowMs;
+        await this.notifyOwnerViaWeChatEnvoy(
+          "小苏微信连接已恢复在线～（刚掉线期间若有漏接消息，可在备用机微信扫一眼）",
+        ).catch(() => false);
+      }
+    }
+  }
+
+  async triggerWeChatEnvoyRelogin(opts?: { mode?: "auto" | "saved_device" | "qr" }): Promise<Record<string, unknown>> {
+    if (!this.ctx.wechatEnvoyClient.isConfigured()) {
+      return { ok: false, error: "WECHAT_ENVOY_NOT_CONFIGURED", health: this.getWeChatEnvoyHealthSnapshot() };
+    }
+    const mode = opts?.mode ?? "auto";
+    if (mode === "saved_device") {
+      const rec = await this.ctx.wechatEnvoyClient.reconnectSavedSession();
+      await this.pollWeChatEnvoyOnce().catch(() => undefined);
+      const health = this.getWeChatEnvoyHealthSnapshot();
+      return {
+        ok: rec.ok,
+        reconnected: health.state === "online",
+        reconnectResult: rec,
+        health,
+      };
+    }
+    if (mode === "auto") {
+      const rec = await this.ctx.wechatEnvoyClient.reconnectSavedSession();
+      if (rec.ok && rec.authenticated && rec.connectionState !== "disconnected") {
+        await this.pollWeChatEnvoyOnce().catch(() => undefined);
+        return { ok: true, reconnected: true, health: this.getWeChatEnvoyHealthSnapshot() };
+      }
+    }
+    const qr = await this.ctx.wechatEnvoyClient.getLoginQr({ forceQr: mode === "qr" });
+    if (qr.ok && qr.reconnectedWithoutQr) {
+      await this.pollWeChatEnvoyOnce().catch(() => undefined);
+      return { ok: true, reconnected: true, health: this.getWeChatEnvoyHealthSnapshot() };
+    }
+    return {
+      ok: qr.ok,
+      reconnected: false,
+      ...(qr.ok
+        ? {
+            ...(qr.qrImageBase64 ? { qrImageBase64: qr.qrImageBase64 } : {}),
+            ...(qr.qrUrl ? { qrUrl: qr.qrUrl } : {}),
+            ...(qr.qrAscii ? { qrAscii: qr.qrAscii } : {}),
+            ...(qr.operationId ? { operationId: qr.operationId } : {}),
+          }
+        : { error: "error" in qr ? qr.error : "QR_FAILED" }),
+      health: this.getWeChatEnvoyHealthSnapshot(),
+    };
+  }
+
   getWeChatEnvoyOverview(): {
     configured: boolean;
     pollerRunning: boolean;
+    health: WeChatEnvoyHealthSnapshot;
     config: Omit<ReturnType<WeChatEnvoyPoller["getConfig"]>, "apiToken"> & { hasToken: boolean };
     whitelistedGroups: string[];
     pendingGroupDigests: GroupScribeDigestCard[];
@@ -639,6 +723,7 @@ export class StewardEnvoyAndStudioDomain {
     return {
       configured: this.ctx.wechatEnvoyClient.isConfigured(),
       pollerRunning: this.ctx.wechatEnvoyPoller.isRunning(),
+      health: this.getWeChatEnvoyHealthSnapshot(),
       config: { ...restCfg, hasToken: Boolean(apiToken) },
       whitelistedGroups: this.ctx.groupScribe.getWhitelistedGroupIds(),
       pendingGroupDigests: this.ctx.groupScribe.listDigests({ status: "pending_approval" }),
@@ -721,6 +806,7 @@ export class StewardEnvoyAndStudioDomain {
     action:
       | "status"
       | "poll_now"
+      | "relogin"
       | "list_threads"
       | "steer_peer"
       | "distill_group"
@@ -753,6 +839,9 @@ export class StewardEnvoyAndStudioDomain {
     }
     if (input.action === "poll_now") {
       return { ok: true, cycle: await this.pollWeChatEnvoyOnce(), ...this.getWeChatEnvoyOverview() };
+    }
+    if (input.action === "relogin") {
+      return this.triggerWeChatEnvoyRelogin({ mode: "auto" });
     }
     if (input.action === "list_threads") {
       return { ok: true, threads: this.ctx.wechatEnvoyCoordinator.listThreads(15) };

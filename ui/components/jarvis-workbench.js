@@ -246,6 +246,42 @@ export function FolderPreviewDialog({ preview, onClose }) {
   </dialog>`;
 }
 
+export function EnvoyReloginDialog({ modal, onClose, onCopyCmd }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const dlg = ref.current;
+    if (!dlg) return;
+    if (modal && !dlg.open) dlg.showModal?.();
+    else if (!modal && dlg.open) dlg.close?.();
+  }, [modal]);
+  return html`<dialog ref=${ref} class="sg-mind-dialog" closedby="any" aria-labelledby="sg-envoy-qr-title"
+    onClose=${(e) => { e.currentTarget.returnValue = ""; onClose?.(); }}>
+    <div class="sg-mind-head">
+      <div>
+        <h1 id="sg-envoy-qr-title" class="sg-mind-title">${t("steward.hub.envoyQrDialogTitle")}</h1>
+        <p class="sg-card-hint">${t("steward.hub.envoyQrDialogHint")}</p>
+      </div>
+      <button type="button" class="btn sm" onClick=${() => ref.current?.close?.()}>${t("steward.mind.closeBtn")}</button>
+    </div>
+    <div class="sg-mind-body">
+      ${modal?.qrImageBase64
+        ? html`<div style="display:flex;justify-content:center;padding:var(--space-2) 0;"><img src=${`data:image/png;base64,${modal.qrImageBase64}`} alt="WeChat Envoy Login QR" style="max-width:240px;border-radius:var(--r-lg);" /></div>`
+        : modal?.qrAscii
+          ? html`<pre class="sg-preview-pre">${modal.qrAscii}</pre>`
+          : modal?.qrUrl
+            ? html`<div class="sg-draft-box">${modal.qrUrl}</div>`
+            : html`<div class="sg-card-hint">${modal?.error || t("steward.hub.envoyQrUnavailable")}</div>`}
+      ${modal?.recoveryCommand && html`<div class="sg-item-block">
+        <div class="sg-card-head">
+          <strong>${t("steward.hub.envoyCliFallbackLabel")}</strong>
+          <button type="button" class="btn sm" onClick=${() => onCopyCmd?.(modal.recoveryCommand)}>${t("steward.hub.envoyCopyCmdBtn")}</button>
+        </div>
+        <pre class="sg-preview-pre">${modal.recoveryCommand}</pre>
+      </div>`}
+    </div>
+  </dialog>`;
+}
+
 export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
   const [wb, setWb] = useState(null);
   const [board, setBoard] = useState(null);
@@ -255,6 +291,7 @@ export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
   const [mindOpen, setMindOpen] = useState(false);
   const [duoOpen, setDuoOpen] = useState(false);
   const [folderPreview, setFolderPreview] = useState(null);
+  const [envoyQrModal, setEnvoyQrModal] = useState(null);
   const [dissentDismissed, setDissentDismissed] = useState(false);
 
   const refresh = async () => {
@@ -339,6 +376,41 @@ export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
   const rtDecs = (rt?.recentDecisions || []).slice(0, 4);
   const rtBoard = Object.entries(rt?.leaderboard || {}).filter(([, rows]) => Array.isArray(rows) && rows.length > 0).slice(0, 3);
   const lv = board?.liveness;
+  const envoyHealth = lv?.wechatEnvoy?.health;
+  const envoyDisconnected = Boolean(
+    lv?.wechatEnvoy?.configured && (envoyHealth?.state === "auth_required" || envoyHealth?.state === "unreachable"),
+  );
+  const copyRecoveryCmd = async (cmd) => {
+    if (!cmd) return;
+    try {
+      await navigator.clipboard?.writeText(cmd);
+      toast(t("steward.hub.envoyCopyCmdToast"));
+    } catch {
+      toast(cmd);
+    }
+  };
+  const triggerEnvoyRelogin = async (mode) => {
+    setBusy(true);
+    try {
+      const res = await api("/steward/wechat-envoy/relogin", { method: "POST", body: { mode } });
+      if (res?.reconnected) {
+        setEnvoyQrModal(null);
+        await refresh();
+        toast(t("steward.hub.envoyReconnectedToast"));
+      } else if (mode === "qr") {
+        setEnvoyQrModal({
+          ...(res?.qrImageBase64 ? { qrImageBase64: res.qrImageBase64 } : {}),
+          ...(res?.qrAscii ? { qrAscii: res.qrAscii } : {}),
+          ...(res?.qrUrl ? { qrUrl: res.qrUrl } : {}),
+          ...(res?.error ? { error: res.error } : {}),
+          recoveryCommand: res?.health?.recoveryCommand || envoyHealth?.recoveryCommand || "",
+        });
+      } else {
+        failed(res?.error || t("steward.hub.envoySavedReconnectPending"));
+        await refresh();
+      }
+    } catch (e) { failed(e); } finally { setBusy(false); }
+  };
   const la = board?.liveActions;
   const cf = board?.connectedFolders;
   const rl = board?.safety?.redlines;
@@ -388,12 +460,21 @@ export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
         ${t("steward.hub.needsConsolidatedLead", { count: consolidatedCount })}
       </${Notice}>`}
 
+      ${envoyDisconnected && html`<${Notice} tone="amber"
+        action=${html`<div class="sg-actions">
+          <button type="button" class="btn sm primary" disabled=${busy} onClick=${() => triggerEnvoyRelogin("saved_device")}>${t("steward.hub.envoyReconnectSavedBtn")}</button>
+          <button type="button" class="btn sm" disabled=${busy} onClick=${() => triggerEnvoyRelogin("qr")}>${t("steward.hub.envoyReloginQrBtn")}</button>
+          ${envoyHealth?.recoveryCommand && html`<button type="button" class="btn sm" onClick=${() => copyRecoveryCmd(envoyHealth.recoveryCommand)}>${t("steward.hub.envoyCopyCmdBtn")}</button>`}
+        </div>`}>
+        ${t("steward.hub.envoyDisconnectBanner", { reason: envoyHealth?.reason || t("steward.hub.envoyDisconnectDefault") })}
+      </${Notice}>`}
+
       <div class="sg-bento-grid">
         <${HubCard} title=${t("steward.hub.livenessTitle")}
           hint=${t("steward.hub.livenessHint", { dsh: lv?.dshHost?.available ? "UP" : "OFF", min: Math.max(1, Math.round((la?.pulseScheduler?.intervalMs || 900000) / 60000)) })}>
           <div class="sg-card-hint">
             ${t("steward.hub.livenessWeixinOwner", { state: lv?.weixinGuard?.blocked ? "standby" : "active", owner: lv?.weixinGuard?.ownerNodeId || lv?.nodeId || "gce-hub" })}
-            ${" · "}${t("steward.hub.livenessEnvoy", { state: lv?.wechatEnvoy?.configured ? (lv.wechatEnvoy.pollerRunning ? "polling" : "ready") : "off" })}
+            ${" · "}${t("steward.hub.livenessEnvoy", { state: !lv?.wechatEnvoy?.configured ? "off" : envoyHealth?.state && envoyHealth.state !== "unknown" ? envoyHealth.state : (lv.wechatEnvoy.pollerRunning ? "polling" : "ready") })}
           </div>
           <div class="sg-card-hint">
             ${la?.pulseScheduler?.nextWakeupAtMs
@@ -642,5 +723,6 @@ export function StewardHubScreen({ onOpenNeeds, pendingCount = 0 } = {}) {
     <${MindJournalDialog} open=${mindOpen} onClose=${() => setMindOpen(false)} />
     <${DuoCapsuleDialog} open=${duoOpen} duoSummary=${wb?.duoSummary} onClose=${() => setDuoOpen(false)} />
     <${FolderPreviewDialog} preview=${folderPreview} onClose=${() => setFolderPreview(null)} />
+    <${EnvoyReloginDialog} modal=${envoyQrModal} onClose=${() => setEnvoyQrModal(null)} onCopyCmd=${copyRecoveryCmd} />
   </section>`;
 }

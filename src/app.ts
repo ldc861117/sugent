@@ -388,6 +388,13 @@ export class App {
       duoBridgeTokens: [duoBridgeToken].filter(Boolean),
       allowedDuoEnvoyGroupIds: duoAllowedGroups,
       wechatEnvoyEnv: this.opsEnv,
+      onEnvoyHealthChanged: (tr) => {
+        this.decisionHub?.invalidateCache();
+        this.attention.kick();
+        if (tr.current === "auth_required" || tr.current === "unreachable") {
+          this.notice("warn", tr.snapshot.reason || "WeChat Envoy disconnected");
+        }
+      },
       onOwnerWeChatEnvoyMessage: async ({ senderId, senderName, chatId, text }) => {
         const peerId = senderId || chatId;
         const conv = this.store.ensureConversation("default", "wechat_envoy", peerId, senderName || "Owner", "dm");
@@ -960,11 +967,13 @@ export class App {
       }
       const pendingCommitmentUpdates = this.stewardService.peekPendingOpsCommitmentUpdates();
       const pendingConfirmedProjects = this.stewardService.peekPendingConfirmedStatusProjects();
+      const envoyHealth = this.stewardService.getWeChatEnvoyHealthSnapshot();
       const stewardVital: OpsStewardVitalSnapshot = {
         hubOnline: true,
         updatedAtIso: new Date(nowMs).toISOString(),
         weixinConnected: this.channelAccounts().some((a) => a.channel === "weixin" && a.status?.state === "connected"),
-        envoyConnected: this.stewardService.wechatEnvoyClient.isConfigured(),
+        envoyConnected: envoyHealth.connected,
+        envoyState: envoyHealth.state,
         inFlightTurns: this.agent.turnsInProgress.size,
         pendingNeeds: this.attention.list().length,
         redlineStatus: this.stewardService.getRedlineScoreboard().status,
@@ -1938,6 +1947,7 @@ export class App {
       this.opts.enableWeChatEnvoyPoller ?? (!process.env.VITEST && !this.opts.noWeb);
     if (enableEnvoyPoller && this.stewardService.wechatEnvoyClient.isConfigured()) {
       this.stewardService.wechatEnvoyPoller.start();
+      void this.stewardService.pollWeChatEnvoyOnce().catch(() => undefined);
     }
     const enablePulse = this.opts.enableStewardPulseTimer ?? (!process.env.VITEST && !this.opts.noWeb);
     if (enablePulse) {

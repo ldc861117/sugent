@@ -16,11 +16,15 @@ import {
   WeChatEnvoySidecarClient,
   assertSafeEnvoyTransportUrl,
   isWeChatEnvoyOwner,
+  type WeChatEnvoyAccountEventSignal,
   type WeChatEnvoyActionableInboundEvent,
   type WeChatEnvoyClientLike,
   type WeChatEnvoyConfig,
   type WeChatEnvoyEnvelope,
   type WeChatEnvoyGroupAutoClaimedEvent,
+  type WeChatEnvoyHealthSnapshot,
+  type WeChatEnvoyHealthState,
+  type WeChatEnvoyHealthTransition,
   type WeChatEnvoyInboundMessage,
   type WeChatEnvoyPersistedState,
   type WeChatEnvoyPollCycleResult,
@@ -40,6 +44,9 @@ export type {
 export const WECHAT_ENVOY_KV_NAMESPACE = "wechat_envoy";
 const WECHAT_ENVOY_POLLER_KV_KEY = "poller_state_v1";
 const DEFAULT_POLL_INTERVAL_MS = 3_000;
+const DEFAULT_HEALTH_PROBE_INTERVAL_MS = 60_000;
+const DEFAULT_DISCONNECT_ALERT_GRACE_MS = 45_000;
+const DEFAULT_AUTO_RECONNECT_COOLDOWN_MS = 120_000;
 const DEFAULT_MAX_PROCESSED_IDS = 500;
 
 export interface EnvoyLightweightEndpoint {
@@ -144,11 +151,15 @@ export class WeChatEnvoyPoller {
   private readonly atlas?: AtlasKvStorePort;
   private readonly atlasOnly: boolean;
   private readonly pollIntervalMs: number;
+  private readonly healthProbeIntervalMs: number;
+  private readonly disconnectAlertGraceMs: number;
+  private readonly nowFn: () => number;
   private readonly maxProcessedIds: number;
   private readonly sealEventFn: typeof sealExternalEvent;
   private readonly onGroupSilentMessage?: WeChatEnvoyPollerOptions["onGroupSilentMessage"];
   private readonly onGroupAutoClaimed?: WeChatEnvoyPollerOptions["onGroupAutoClaimed"];
   private readonly onActionableInbound?: WeChatEnvoyPollerOptions["onActionableInbound"];
+  private readonly onHealthTransition?: WeChatEnvoyPollerOptions["onHealthTransition"];
   private readonly onError?: WeChatEnvoyPollerOptions["onError"];
   private cursor: string | undefined;
   private serverId: string | undefined;
@@ -157,6 +168,18 @@ export class WeChatEnvoyPoller {
   private readonly managedGroups = new Map<string, ManagedGroupProfile>();
   private timer: NodeJS.Timeout | undefined;
   private inflightCycle: Promise<WeChatEnvoyPollCycleResult> | undefined;
+  private healthState: WeChatEnvoyHealthState = "unknown";
+  private lastCheckedAtIso: string | undefined;
+  private lastHealthyAtIso: string | undefined;
+  private disconnectedSinceIso: string | undefined;
+  private incidentId: string | undefined;
+  private disconnectReason: string | undefined;
+  private serviceCode: number | undefined;
+  private autoReconnectAttempts = 0;
+  private lastAutoReconnectAtMs = 0;
+  private lastAutoReconnectAtIso: string | undefined;
+  private lastStatusProbeAtMs = 0;
+  private unhealthyCandidateSinceMs: number | undefined;
 
   constructor(opts: WeChatEnvoyPollerOptions) {
     this.config = {
@@ -172,13 +195,20 @@ export class WeChatEnvoyPoller {
     this.atlas = opts.atlas;
     this.atlasOnly = Boolean(opts.atlasOnly && opts.atlas);
     this.pollIntervalMs = Math.max(500, Math.trunc(opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS));
+    this.healthProbeIntervalMs = Math.max(5_000, Math.trunc(opts.healthProbeIntervalMs ?? DEFAULT_HEALTH_PROBE_INTERVAL_MS));
+    this.disconnectAlertGraceMs = Math.max(0, Math.trunc(opts.disconnectAlertGraceMs ?? DEFAULT_DISCONNECT_ALERT_GRACE_MS));
+    this.nowFn = opts.nowFn ?? (() => Date.now());
     this.maxProcessedIds = Math.max(20, Math.trunc(opts.maxProcessedIds ?? DEFAULT_MAX_PROCESSED_IDS));
     this.sealEventFn = opts.sealEventFn ?? sealExternalEvent;
     this.onGroupSilentMessage = opts.onGroupSilentMessage;
     this.onGroupAutoClaimed = opts.onGroupAutoClaimed;
     this.onActionableInbound = opts.onActionableInbound;
+    this.onHealthTransition = opts.onHealthTransition;
     this.onError = opts.onError;
     this.loadState();
+    if (!this.config.enabled || !this.client.isConfigured()) {
+      this.healthState = "disabled";
+    }
   }
 
   private applyPersistedState(parsed: Partial<WeChatEnvoyPersistedState>): void {
@@ -193,6 +223,17 @@ export class WeChatEnvoyPoller {
       for (const [gid, prof] of Object.entries(parsed.managedGroups)) {
         if (prof?.groupId) this.managedGroups.set(gid, { ...prof });
       }
+    }
+    if (parsed.health && typeof parsed.health === "object") {
+      const h = parsed.health;
+      if (h.state === "online" || h.state === "auth_required" || h.state === "unreachable") {
+        this.healthState = h.state;
+      }
+      if (typeof h.disconnectedSinceIso === "string") this.disconnectedSinceIso = h.disconnectedSinceIso;
+      if (typeof h.incidentId === "string") this.incidentId = h.incidentId;
+      if (typeof h.reason === "string") this.disconnectReason = h.reason;
+      if (typeof h.serviceCode === "number") this.serviceCode = h.serviceCode;
+      if (typeof h.lastHealthyAtIso === "string") this.lastHealthyAtIso = h.lastHealthyAtIso;
     }
   }
 
@@ -215,12 +256,24 @@ export class WeChatEnvoyPoller {
   private persistState(): void {
     const managedObj: Record<string, ManagedGroupProfile> = {};
     for (const [gid, prof] of this.managedGroups.entries()) managedObj[gid] = prof;
-    const nowIso = new Date().toISOString();
+    const nowIso = new Date(this.nowFn()).toISOString();
+    const healthObj =
+      this.healthState !== "disabled" && this.healthState !== "unknown"
+        ? {
+            state: this.healthState,
+            ...(this.disconnectedSinceIso ? { disconnectedSinceIso: this.disconnectedSinceIso } : {}),
+            ...(this.incidentId ? { incidentId: this.incidentId } : {}),
+            ...(this.disconnectReason ? { reason: this.disconnectReason } : {}),
+            ...(this.serviceCode !== undefined ? { serviceCode: this.serviceCode } : {}),
+            ...(this.lastHealthyAtIso ? { lastHealthyAtIso: this.lastHealthyAtIso } : {}),
+          }
+        : undefined;
     const state: WeChatEnvoyPersistedState = {
       ...(this.cursor ? { cursor: this.cursor } : {}),
       ...(this.serverId ? { serverId: this.serverId } : {}),
       processedMessageIds: [...this.processedIds],
       ...(this.managedGroups.size > 0 ? { managedGroups: managedObj } : {}),
+      ...(healthObj ? { health: healthObj } : {}),
       updatedAt: nowIso,
     };
     if (this.atlas) {
@@ -289,11 +342,78 @@ export class WeChatEnvoyPoller {
     if (patch.allowedDmPeerIds !== undefined) this.config.allowedDmPeerIds = patch.allowedDmPeerIds.map((s) => s.trim()).filter(Boolean);
     if (patch.groupPolicy !== undefined) this.config.groupPolicy = patch.groupPolicy;
     if (patch.allowedGroupIds !== undefined) this.config.allowedGroupIds = patch.allowedGroupIds.map((s) => s.trim()).filter(Boolean);
+    if (patch.reloginCommand !== undefined) this.config.reloginCommand = patch.reloginCommand.trim() || undefined;
+    if (!this.config.enabled || !this.client.isConfigured()) {
+      this.healthState = "disabled";
+    } else if (this.healthState === "disabled") {
+      this.healthState = "unknown";
+    }
     return this.getConfig();
   }
 
   isRunning(): boolean {
     return Boolean(this.timer);
+  }
+
+  private defaultRecoveryCommand(): string {
+    return (
+      this.config.reloginCommand?.trim() ||
+      `docker exec -it agent-wechat-native wx --data-dir /var/lib/agent-wechat --account ${this.config.accountId || "envoy"} auth login`
+    );
+  }
+
+  getHealthSnapshot(): WeChatEnvoyHealthSnapshot {
+    const recoveryCommand = this.defaultRecoveryCommand();
+    if (!this.config.enabled || !this.client.isConfigured()) {
+      return {
+        state: "disabled",
+        connected: false,
+        loggedIn: false,
+        autoReconnectAttempts: 0,
+        recoveryCommand,
+      };
+    }
+    const connected = this.healthState === "online" || this.healthState === "unknown";
+    const loggedIn = this.healthState === "online" || this.healthState === "unknown";
+    return {
+      state: this.healthState,
+      connected,
+      loggedIn,
+      ...(this.lastCheckedAtIso ? { lastCheckedAtIso: this.lastCheckedAtIso } : {}),
+      ...(this.lastHealthyAtIso ? { lastHealthyAtIso: this.lastHealthyAtIso } : {}),
+      ...(this.disconnectedSinceIso ? { disconnectedSinceIso: this.disconnectedSinceIso } : {}),
+      ...(this.incidentId ? { incidentId: this.incidentId } : {}),
+      ...(this.disconnectReason ? { reason: this.disconnectReason } : {}),
+      ...(this.serviceCode !== undefined ? { serviceCode: this.serviceCode } : {}),
+      autoReconnectAttempts: this.autoReconnectAttempts,
+      ...(this.lastAutoReconnectAtIso ? { lastAutoReconnectAtIso: this.lastAutoReconnectAtIso } : {}),
+      recoveryCommand,
+    };
+  }
+
+  private async commitHealthState(nextState: WeChatEnvoyHealthState): Promise<void> {
+    const previous = this.healthState;
+    this.healthState = nextState;
+    if (previous !== nextState) {
+      this.persistState();
+      await Promise.resolve(
+        this.onHealthTransition?.({
+          previous,
+          current: nextState,
+          snapshot: this.getHealthSnapshot(),
+        }),
+      ).catch(() => {});
+    }
+  }
+
+  private async recordFetchFailureHealth(errMsg: string, nowMs: number): Promise<void> {
+    this.lastCheckedAtIso = new Date(nowMs).toISOString();
+    this.unhealthyCandidateSinceMs ??= nowMs;
+    if (nowMs - this.unhealthyCandidateSinceMs < this.disconnectAlertGraceMs) return;
+    this.disconnectedSinceIso ??= new Date(this.unhealthyCandidateSinceMs).toISOString();
+    this.incidentId ??= `envoy_unreachable_${this.unhealthyCandidateSinceMs}`;
+    this.disconnectReason = `云端微信小号边车不可达：${errMsg}`;
+    await this.commitHealthState("unreachable");
   }
 
   private isExplicitAtMention(msg: WeChatEnvoyInboundMessage): boolean {
@@ -354,18 +474,98 @@ export class WeChatEnvoyPoller {
     return { profile, shouldGreetInGroup };
   }
 
+  private async markOnlineHealth(nowMs: number): Promise<void> {
+    this.unhealthyCandidateSinceMs = undefined;
+    this.autoReconnectAttempts = 0;
+    this.lastHealthyAtIso = new Date(nowMs).toISOString();
+    this.disconnectedSinceIso = undefined;
+    this.incidentId = undefined;
+    this.disconnectReason = undefined;
+    this.serviceCode = undefined;
+    await this.commitHealthState("online");
+  }
+
+  private async evaluateHealthAfterFetch(
+    fetchedSignal: WeChatEnvoyAccountEventSignal | undefined,
+    nowMs: number,
+  ): Promise<void> {
+    this.lastCheckedAtIso = new Date(nowMs).toISOString();
+    let signal = fetchedSignal;
+    const isDegraded =
+      this.healthState === "auth_required" || this.healthState === "unreachable" || this.healthState === "reconnecting";
+    const probeInterval = isDegraded ? Math.min(15_000, this.healthProbeIntervalMs) : this.healthProbeIntervalMs;
+    const needsProbe =
+      (!signal && (this.lastStatusProbeAtMs === 0 || nowMs - this.lastStatusProbeAtMs >= probeInterval)) ||
+      (signal?.state === "disconnected" && signal.authenticated === undefined);
+    if (needsProbe && typeof this.client.getStatus === "function") {
+      this.lastStatusProbeAtMs = nowMs;
+      const st = await this.client.getStatus();
+      if (!st.ok) {
+        if ("skipped" in st && st.skipped) return;
+        await this.recordFetchFailureHealth("error" in st ? st.error : "STATUS_CHECK_FAILED", nowMs);
+        return;
+      }
+      if (st.loggedIn && st.connectionState !== "disconnected") {
+        signal = { state: "online", authenticated: true };
+      } else if (!st.loggedIn) {
+        signal = { state: "auth_required", authenticated: false };
+      } else {
+        signal = { state: "disconnected", authenticated: st.loggedIn };
+      }
+    } else if (!signal && typeof this.client.getStatus !== "function") {
+      signal = { state: "online", authenticated: true };
+    }
+    if (!signal) return;
+    if (signal.state === "online") {
+      await this.markOnlineHealth(nowMs);
+      return;
+    }
+    const hardAuthRequired =
+      signal.autoLoginSuppressed === true ||
+      signal.serviceCode === -13 ||
+      this.serviceCode === -13 ||
+      this.healthState === "auth_required";
+    const cooldownOk =
+      this.autoReconnectAttempts === 0 || nowMs - this.lastAutoReconnectAtMs >= DEFAULT_AUTO_RECONNECT_COOLDOWN_MS;
+    if (!hardAuthRequired && typeof this.client.reconnectSavedSession === "function" && this.autoReconnectAttempts < 2 && cooldownOk) {
+      this.autoReconnectAttempts += 1;
+      this.lastAutoReconnectAtMs = nowMs;
+      this.lastAutoReconnectAtIso = new Date(nowMs).toISOString();
+      const rec = await this.client.reconnectSavedSession();
+      if (rec.ok && rec.authenticated && rec.connectionState !== "disconnected") {
+        await this.markOnlineHealth(nowMs);
+        return;
+      }
+      if (this.autoReconnectAttempts < 2 && signal.state === "disconnected" && rec.ok) {
+        this.healthState = "reconnecting";
+        return;
+      }
+    }
+    this.unhealthyCandidateSinceMs = undefined;
+    this.disconnectedSinceIso ??= signal.atIso ?? new Date(nowMs).toISOString();
+    this.incidentId ??= `envoy_auth_${Date.parse(this.disconnectedSinceIso) || nowMs}`;
+    this.serviceCode = signal.serviceCode ?? this.serviceCode;
+    this.disconnectReason =
+      this.serviceCode === -13
+        ? "微信服务端会话过期，需在备用机重新确认登录 (code -13)"
+        : "云端微信小号登录态已断开，需重新确认登录";
+    await this.commitHealthState("auth_required");
+  }
+
   async runCycleOnce(): Promise<WeChatEnvoyPollCycleResult> {
     if (this.inflightCycle) return this.inflightCycle;
     const exec = async (): Promise<WeChatEnvoyPollCycleResult> => {
       if (!this.config.enabled || !this.client.isConfigured()) {
         return { ok: false, skipped: true, fetchedCount: 0, droppedSelf: 0, droppedPolicy: 0, routedGroupSilent: 0, routedConcierge: 0, deduplicated: 0, decisions: [] };
       }
+      const nowMs = this.nowFn();
       const fetched = await this.client.fetchUnreadEvents(this.cursor, this.serverId);
       if (!fetched.ok) {
         if ("skipped" in fetched && fetched.skipped) {
           return { ok: false, skipped: true, fetchedCount: 0, droppedSelf: 0, droppedPolicy: 0, routedGroupSilent: 0, routedConcierge: 0, deduplicated: 0, decisions: [] };
         }
         const errMsg = "error" in fetched ? fetched.error : "FETCH_FAILED";
+        await this.recordFetchFailureHealth(errMsg, nowMs);
         this.onError?.(new Error(errMsg));
         return { ok: false, fetchedCount: 0, droppedSelf: 0, droppedPolicy: 0, routedGroupSilent: 0, routedConcierge: 0, deduplicated: 0, decisions: [], error: errMsg };
       }
@@ -467,6 +667,7 @@ export class WeChatEnvoyPoller {
       }
       if (fetched.nextCursor !== undefined) this.cursor = fetched.nextCursor;
       if (fetched.messages.length > 0 || fetched.nextCursor !== undefined || serverChanged) this.persistState();
+      await this.evaluateHealthAfterFetch(fetched.accountSignal, nowMs);
       return {
         ok: true, fetchedCount: fetched.messages.length, droppedSelf, droppedPolicy, routedGroupSilent, routedConcierge, deduplicated, decisions,
         ...(autoClaimedGroups.length > 0 ? { autoClaimedGroups } : {}),

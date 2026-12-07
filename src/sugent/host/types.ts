@@ -71,6 +71,7 @@ import type {
   EnvoyPeerCircle,
   EnvoyPeerSession,
   WeChatEnvoyAutonomousCoordinator,
+  WeChatEnvoyHealthTransition,
   WeChatEnvoyPoller,
   WeChatEnvoySidecarClient,
 } from "../wechat-envoy-sidecar.js";
@@ -156,6 +157,7 @@ export interface SugentStewardHostServiceOptions {
   wechatEnvoyEnv?: Record<string, string | undefined>;
   wechatEnvoyFetch?: typeof fetch;
   wechatEnvoyBriefingCoalesceMs?: number;
+  onEnvoyHealthChanged?: (transition: WeChatEnvoyHealthTransition) => void;
   onOwnerWeChatEnvoyMessage?: (input: {
     senderId: string;
     senderName: string;

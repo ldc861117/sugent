@@ -45,7 +45,7 @@ import { E2eeOfflineDigestVault, PowerSaveBlockerController, type OfflineLedgerD
 import { WeixinAdaptiveQuotaGuard, type IngestForwardedBriefingResult, type ThreeSecondForwardedBriefingResult } from "./weixin-quota-and-briefing.js";
 import { EdgeTentacleHub, type EdgeAckCommandInput, type EdgeIngestPulseInput } from "./edge-tentacle-hub.js";
 import { ChatTranscriptRecallService, type ChatHistoryRecallResult, type RecallChatHistoryInput } from "./chat-transcript-recall.js";
-import { WeChatEnvoyAutonomousCoordinator, WeChatEnvoyPoller, WeChatEnvoySidecarClient, resolveWeChatEnvoyConfig, selectLightweightEnvoyModel, type EnvoyLightweightEndpoint, type WeChatEnvoyActionableInboundEvent, type WeChatEnvoyDmPolicy, type WeChatEnvoyGroupPolicy, type WeChatEnvoyPollCycleResult } from "./wechat-envoy-sidecar.js";
+import { WeChatEnvoyAutonomousCoordinator, WeChatEnvoyPoller, WeChatEnvoySidecarClient, resolveWeChatEnvoyConfig, selectLightweightEnvoyModel, type EnvoyLightweightEndpoint, type WeChatEnvoyActionableInboundEvent, type WeChatEnvoyDmPolicy, type WeChatEnvoyGroupPolicy, type WeChatEnvoyHealthSnapshot, type WeChatEnvoyPollCycleResult } from "./wechat-envoy-sidecar.js";
 import { GroupChatScribe, type GroupScribeDigestCard } from "./group-chat-scribe.js";
 import { AirTokenOpsBridgeClient, buildAirTokenBridgeMethods, type AirTokenOpsToolInput } from "./airtoken-ops-bridge.js";
 import { WebDialogThreadRegistry } from "./dialog-threads.js";
@@ -380,6 +380,7 @@ export class SugentStewardHostService {
       onGroupAutoClaimed: (ev) => this.envoyDomainImpl.handleWeChatEnvoyAutoClaimed(ev),
       onGroupSilentMessage: (m) => this.envoyDomainImpl.handleWeChatEnvoySilentGroupMessage(m),
       onActionableInbound: (ev) => this.envoyDomainImpl.dispatchWeChatEnvoyPollerInbound(ev),
+      onHealthTransition: (tr) => this.envoyDomainImpl.handleWeChatEnvoyHealthTransition(tr),
     });
     for (const mg of this.wechatEnvoyPoller.listManagedGroups()) {
       this.groupScribe.allowGroup(mg.groupId);
@@ -1418,6 +1419,8 @@ export class SugentStewardHostService {
   recallWeChatEnvoyPeerContext(peerId: string) { return this.envoyDomainImpl.recallWeChatEnvoyPeerContext(peerId); }
   handleWeChatEnvoyInbound(ev: WeChatEnvoyActionableInboundEvent): Promise<void> { return this.envoyDomainImpl.handleWeChatEnvoyInbound(ev); }
   getWeChatEnvoyOverview() { return this.envoyDomainImpl.getWeChatEnvoyOverview(); }
+  getWeChatEnvoyHealthSnapshot(): WeChatEnvoyHealthSnapshot { return this.envoyDomainImpl.getWeChatEnvoyHealthSnapshot(); }
+  triggerWeChatEnvoyRelogin(opts?: { mode?: "auto" | "saved_device" | "qr" }) { return this.envoyDomainImpl.triggerWeChatEnvoyRelogin(opts); }
   pollWeChatEnvoyOnce(): Promise<WeChatEnvoyPollCycleResult> { return this.envoyDomainImpl.pollWeChatEnvoyOnce(); }
   updateWeChatEnvoyAllowlist(patch: Parameters<StewardEnvoyAndStudioDomain["updateWeChatEnvoyAllowlist"]>[0]) { return this.envoyDomainImpl.updateWeChatEnvoyAllowlist(patch); }
   distillGroupScribeDigest(input: Parameters<StewardEnvoyAndStudioDomain["distillGroupScribeDigest"]>[0]): Promise<GroupScribeDigestCard> { return this.envoyDomainImpl.distillGroupScribeDigest(input); }

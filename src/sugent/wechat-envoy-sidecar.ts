@@ -22,6 +22,7 @@ export interface WeChatEnvoyConfig {
   allowedGroupIds: string[];
   allowRemoteHttps: boolean;
   liveMaxAgeMs?: number;
+  reloginCommand?: string;
 }
 
 export interface WeChatEnvoyInboundMessage {
@@ -65,13 +66,64 @@ export type WeChatEnvoyErrorResult = {
   error: string;
 };
 
+export interface WeChatEnvoyAccountEventSignal {
+  state: "online" | "disconnected" | "auth_required";
+  authenticated?: boolean;
+  autoLoginSuppressed?: boolean;
+  serviceCode?: number;
+  atIso?: string;
+}
+
+export type WeChatEnvoyHealthState =
+  | "disabled"
+  | "unknown"
+  | "online"
+  | "reconnecting"
+  | "auth_required"
+  | "unreachable";
+
+export interface WeChatEnvoyHealthSnapshot {
+  state: WeChatEnvoyHealthState;
+  connected: boolean;
+  loggedIn: boolean;
+  lastCheckedAtIso?: string;
+  lastHealthyAtIso?: string;
+  disconnectedSinceIso?: string;
+  incidentId?: string;
+  reason?: string;
+  serviceCode?: number;
+  autoReconnectAttempts: number;
+  lastAutoReconnectAtIso?: string;
+  recoveryCommand: string;
+}
+
+export interface WeChatEnvoyHealthTransition {
+  previous: WeChatEnvoyHealthState;
+  current: WeChatEnvoyHealthState;
+  snapshot: WeChatEnvoyHealthSnapshot;
+}
+
+export type WeChatEnvoyReconnectResult =
+  | WeChatEnvoySkippedResult
+  | WeChatEnvoyErrorResult
+  | {
+      ok: true;
+      mode: "v1_connect" | "v1_saved_device_login";
+      operationId?: string;
+      authenticated?: boolean;
+      connectionState?: string;
+      data: unknown;
+    };
+
 export type WeChatEnvoyStatusResult =
   | WeChatEnvoySkippedResult
   | WeChatEnvoyErrorResult
   | {
       ok: true;
       online: boolean;
+      connected?: boolean;
       loggedIn: boolean;
+      connectionState?: string;
       serverId?: string;
       accountId?: string;
       selfWxid?: string;
@@ -85,6 +137,7 @@ export type WeChatEnvoyLoginQrResult =
   | WeChatEnvoyErrorResult
   | {
       ok: true;
+      reconnectedWithoutQr?: boolean;
       qrUrl?: string;
       qrImageBase64?: string;
       qrAscii?: string;
@@ -102,6 +155,7 @@ export type WeChatEnvoyFetchUnreadResult =
       serverId?: string;
       cursorResetOnServerChange?: boolean;
       ignoredStaleOrHistory?: number;
+      accountSignal?: WeChatEnvoyAccountEventSignal;
       mode: "v1_events" | "events" | "chats_fallback";
     };
 
@@ -132,6 +186,9 @@ export type WeChatEnvoyClientInit = Partial<WeChatEnvoyConfig> & WeChatEnvoyClie
 export interface WeChatEnvoyClientLike {
   isConfigured(): boolean;
   fetchUnreadEvents(cursor?: string, serverIdHint?: string): Promise<WeChatEnvoyFetchUnreadResult>;
+  getStatus?(): Promise<WeChatEnvoyStatusResult>;
+  reconnectSavedSession?(): Promise<WeChatEnvoyReconnectResult>;
+  getLoginQr?(opts?: { forceQr?: boolean }): Promise<WeChatEnvoyLoginQrResult>;
 }
 
 export type WeChatEnvoySealedEvent = ReturnType<typeof sealExternalEvent>;
@@ -194,6 +251,14 @@ export interface WeChatEnvoyPersistedState {
   serverId?: string;
   processedMessageIds: string[];
   managedGroups?: Record<string, ManagedGroupProfile>;
+  health?: {
+    state?: WeChatEnvoyHealthState;
+    disconnectedSinceIso?: string;
+    incidentId?: string;
+    reason?: string;
+    serviceCode?: number;
+    lastHealthyAtIso?: string;
+  };
   updatedAt: string;
 }
 
@@ -205,11 +270,15 @@ export interface WeChatEnvoyPollerOptions {
   atlas?: AtlasKvStorePort;
   atlasOnly?: boolean;
   pollIntervalMs?: number;
+  healthProbeIntervalMs?: number;
+  disconnectAlertGraceMs?: number;
+  nowFn?: () => number;
   maxProcessedIds?: number;
   sealEventFn?: typeof sealExternalEvent;
   onGroupSilentMessage?: (message: WeChatEnvoyInboundMessage) => Promise<void> | void;
   onGroupAutoClaimed?: (event: WeChatEnvoyGroupAutoClaimedEvent) => Promise<void> | void;
   onActionableInbound?: (event: WeChatEnvoyActionableInboundEvent) => Promise<void> | void;
+  onHealthTransition?: (event: WeChatEnvoyHealthTransition) => Promise<void> | void;
   onError?: (error: unknown) => void;
 }
 
@@ -383,6 +452,7 @@ export function resolveWeChatEnvoyConfig(
   const ownerWxids = parseCommaList(
     [env.SUGENT_WECHAT_ENVOY_OWNER_WXIDS, env.SUGENT_WECHAT_ENVOY_OWNER_WXID].filter(Boolean).join(","),
   );
+  const reloginCommand = (env.SUGENT_WECHAT_ENVOY_RELOGIN_CMD ?? "").trim();
 
   return {
     enabled,
@@ -398,6 +468,7 @@ export function resolveWeChatEnvoyConfig(
     allowedGroupIds: parseCommaList(env.SUGENT_WECHAT_ENVOY_ALLOW_GROUPS),
     allowRemoteHttps,
     ...(liveMaxAgeMs ? { liveMaxAgeMs } : {}),
+    ...(reloginCommand ? { reloginCommand } : {}),
   };
 }
 
@@ -528,6 +599,52 @@ function parseSseFrames(rawSse: string): ParsedSseEventFrame[] {
     frames.push({ ...(id ? { id } : {}), ...(event ? { event } : {}), data: parsed });
   }
   return frames;
+}
+
+function extractAccountSignalFromEvent(
+  kind: string,
+  evData: Record<string, unknown>,
+  createdAt?: string,
+): WeChatEnvoyAccountEventSignal | undefined {
+  if (kind === "account.connection" || kind === "account.updated") {
+    const auth = asNonEmptyString(evData.authentication)?.toLowerCase();
+    const st = asNonEmptyString(evData.state)?.toLowerCase();
+    const conn = asNonEmptyString(evData.connection)?.toLowerCase();
+    const suppressed = evData.autoLoginSuppressed === true;
+    const serviceCode = typeof evData.serviceCode === "number" ? evData.serviceCode : undefined;
+    if (auth === "logged_out" || st === "auth_required" || suppressed || evData.authenticated === false) {
+      return {
+        state: "auth_required",
+        authenticated: false,
+        ...(suppressed ? { autoLoginSuppressed: true } : {}),
+        ...(serviceCode !== undefined ? { serviceCode } : {}),
+        ...(createdAt ? { atIso: createdAt } : {}),
+      };
+    }
+    if (conn === "disconnected") {
+      return {
+        state: "disconnected",
+        ...(typeof evData.authenticated === "boolean" ? { authenticated: evData.authenticated } : {}),
+        ...(createdAt ? { atIso: createdAt } : {}),
+      };
+    }
+    if (conn === "online" || conn === "connected" || auth === "authenticated" || evData.authenticated === true) {
+      return {
+        state: "online",
+        authenticated: true,
+        ...(createdAt ? { atIso: createdAt } : {}),
+      };
+    }
+    return undefined;
+  }
+  if (kind === "account.push" || kind === "sync.received" || kind === "message.committed") {
+    return {
+      state: "online",
+      authenticated: true,
+      ...(createdAt ? { atIso: createdAt } : {}),
+    };
+  }
+  return undefined;
 }
 
 export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
@@ -698,10 +815,13 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
                   selfWxid,
               )
             : Boolean(selfWxid);
+      const online = v1Rec?.online !== false;
       return {
         ok: true,
-        online: v1Rec?.online !== false,
+        online,
+        connected: loggedIn && online,
         loggedIn,
+        ...(connState ? { connectionState: connState } : {}),
         ...(v1ServerId ? { serverId: v1ServerId } : {}),
         ...(accountId ? { accountId } : {}),
         ...(selfWxid ? { selfWxid } : {}),
@@ -744,9 +864,11 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
           : primaryAcct
             ? primaryAcct.online !== false && primaryAcct.loggedIn !== false
             : Boolean(selfWxid);
+    const online = rec?.online !== false;
     return {
       ok: true,
-      online: rec?.online !== false,
+      online,
+      connected: loggedIn && online,
       loggedIn,
       ...(selfWxid ? { selfWxid } : {}),
       ...(selfName ? { selfName } : {}),
@@ -756,21 +878,29 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
   }
 
   private async pollV1OperationQrPng(accountId: string, opId: string): Promise<string | undefined> {
-    const qrPath = `/v1/accounts/${encodeURIComponent(accountId)}/operations/${encodeURIComponent(opId)}/qr`;
+    const encAcct = encodeURIComponent(accountId);
+    const encOp = encodeURIComponent(opId);
+    const paths = [
+      `/v1/accounts/${encAcct}/operations/${encOp}/qr`,
+      `/v1/accounts/${encAcct}/account-operations/${encOp}/qr`,
+    ];
     for (let attempt = 0; attempt < 8; attempt += 1) {
-      try {
-        const qrRes = await this.fetchFn(`${this.baseUrl}${qrPath}`, {
-          method: "GET",
-          headers: { authorization: `Bearer ${this.apiToken}`, accept: "image/png" },
-          signal: AbortSignal.timeout(this.timeoutMs),
-        });
-        const ct = qrRes.headers?.get("content-type") ?? "";
-        if (qrRes.ok && ct.toLowerCase().startsWith("image/png")) {
-          const buf = await qrRes.arrayBuffer();
-          return Buffer.from(buf).toString("base64");
+      for (const qrPath of paths) {
+        try {
+          const qrRes = await this.fetchFn(`${this.baseUrl}${qrPath}`, {
+            method: "GET",
+            headers: { authorization: `Bearer ${this.apiToken}`, accept: "image/png" },
+            signal: AbortSignal.timeout(this.timeoutMs),
+          });
+          const ct = qrRes.headers?.get("content-type") ?? "";
+          if (qrRes.ok && ct.toLowerCase().startsWith("image/png")) {
+            const buf = await qrRes.arrayBuffer();
+            return Buffer.from(buf).toString("base64");
+          }
+          if (qrRes.status !== 404) break;
+        } catch {
+          // retry shortly while login operation prepares QR
         }
-      } catch {
-        // retry shortly while login operation prepares QR
       }
       if (attempt < 7) {
         await new Promise((r) => setTimeout(r, 400));
@@ -779,14 +909,57 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
     return undefined;
   }
 
-  async getLoginQr(): Promise<WeChatEnvoyLoginQrResult> {
+  async reconnectSavedSession(): Promise<WeChatEnvoyReconnectResult> {
     if (!this.isConfigured()) return { ok: false, skipped: true };
+    const v1AccountId = this.cachedAccountId || (await this.resolveV1AccountId());
+    if (!v1AccountId) {
+      return { ok: false, error: "NO_V1_ACCOUNT" };
+    }
+    const encAcct = encodeURIComponent(v1AccountId);
+    let mode: "v1_connect" | "v1_saved_device_login" = "v1_connect";
+    let res = await this.requestJson(
+      "POST",
+      `/v1/accounts/${encAcct}/connect`,
+      {},
+      { "idempotency-key": crypto.randomUUID() },
+    );
+    if (!res.ok && (res.status === 404 || res.status === 405)) {
+      mode = "v1_saved_device_login";
+      res = await this.requestJson(
+        "POST",
+        `/v1/accounts/${encAcct}/auth/login`,
+        { strategy: "saved-device", allowQr: false, forceQr: false, timeoutSeconds: 30, computerName: "Sugent-Envoy" },
+        { "idempotency-key": crypto.randomUUID() },
+      );
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        ...(res.status ? { status: res.status } : {}),
+        error: res.error ?? "RECONNECT_FAILED",
+      };
+    }
+    const opId = asNonEmptyString(asRecord(res.data)?.id);
+    const st = await this.getStatus();
+    return {
+      ok: true,
+      mode,
+      ...(opId ? { operationId: opId } : {}),
+      ...(st.ok ? { authenticated: st.loggedIn, ...(st.connectionState ? { connectionState: st.connectionState } : {}) } : {}),
+      data: res.data,
+    };
+  }
+
+  async getLoginQr(opts?: { forceQr?: boolean }): Promise<WeChatEnvoyLoginQrResult> {
+    if (!this.isConfigured()) return { ok: false, skipped: true };
+    const forceQr = opts?.forceQr ?? true;
+    const strategy = forceQr ? "qr" : "auto";
     const v1AccountId = this.cachedAccountId || (await this.resolveV1AccountId());
     if (v1AccountId) {
       const loginRes = await this.requestJson(
         "POST",
         `/v1/accounts/${encodeURIComponent(v1AccountId)}/auth/login`,
-        { strategy: "qr", allowQr: true, forceQr: true, timeoutSeconds: 300, computerName: "Sugent-Envoy" },
+        { strategy, allowQr: true, forceQr, timeoutSeconds: 300, computerName: "Sugent-Envoy" },
         { "idempotency-key": crypto.randomUUID() },
       );
       if (loginRes.ok) {
@@ -794,6 +967,17 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
         const qrImageBase64 = opId ? await this.pollV1OperationQrPng(v1AccountId, opId) : undefined;
         if (qrImageBase64) {
           return { ok: true, qrImageBase64, ...(opId ? { operationId: opId } : {}), data: loginRes.data };
+        }
+        if (!forceQr) {
+          const st = await this.getStatus();
+          if (st.ok && st.loggedIn) {
+            return {
+              ok: true,
+              reconnectedWithoutQr: true,
+              ...(opId ? { operationId: opId } : {}),
+              data: loginRes.data,
+            };
+          }
         }
       } else if (loginRes.status !== 404 && loginRes.status !== 405) {
         return {
@@ -898,6 +1082,7 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
     let nextCursor = asNonEmptyString(pageRec?.nextCursor ?? pageRec?.next_cursor ?? pageRec?.cursor) ?? cursor;
     const recalledIds = new Set<string>();
     const candidateItems: Record<string, unknown>[] = [];
+    let accountSignal: WeChatEnvoyAccountEventSignal | undefined;
     for (const rawEv of pageRec.items) {
       const evRec = asRecord(rawEv);
       if (!evRec) continue;
@@ -905,6 +1090,9 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
       if (evCursor) nextCursor = evCursor;
       const kind = asNonEmptyString(evRec.kind ?? evRec.type ?? evRec.event) ?? "";
       const evData = asRecord(evRec.data) ?? {};
+      const createdAt = asNonEmptyString(evRec.createdAt);
+      const sig = extractAccountSignalFromEvent(kind, evData, createdAt);
+      if (sig) accountSignal = sig;
       const rId = asNonEmptyString(evData.messageId ?? evData.message_id ?? evData.id);
       if (kind === "message.recalled" || evData.recalled === true) {
         if (rId) recalledIds.add(rId);
@@ -914,7 +1102,7 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
         candidateItems.push({
           ...evData,
           ...(rId ? { id: rId } : {}),
-          ...(evRec.createdAt ? { createdAt: evRec.createdAt } : {}),
+          ...(createdAt ? { createdAt } : {}),
         });
       }
     }
@@ -953,6 +1141,7 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
       ...(nextCursor ? { nextCursor } : {}),
       ...(liveServerId ? { serverId: liveServerId } : {}),
       ...(ignoredStaleOrHistory > 0 ? { ignoredStaleOrHistory } : {}),
+      ...(accountSignal ? { accountSignal } : {}),
       mode: "v1_events",
     };
   }
@@ -1015,12 +1204,16 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
         const recalledIds = new Set<string>();
         const candidateItems: unknown[] = [];
         let nextCursor = cursor;
+        let accountSignal: WeChatEnvoyAccountEventSignal | undefined;
 
         if (isSse) {
           for (const frame of parseSseFrames(rawText)) {
             if (frame.id) nextCursor = frame.id;
             const dRec = asRecord(frame.data);
             const evType = frame.event ?? asNonEmptyString(dRec?.type ?? dRec?.event) ?? "";
+            const evData = asRecord(dRec?.data) ?? dRec ?? {};
+            const sig = extractAccountSignalFromEvent(evType, evData, asNonEmptyString(dRec?.createdAt));
+            if (sig) accountSignal = sig;
             if (evType === "message.recalled" || dRec?.recalled === true) {
               const rId = asNonEmptyString(dRec?.messageId ?? dRec?.message_id ?? dRec?.id);
               if (rId) recalledIds.add(rId);
@@ -1038,6 +1231,13 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
               ? rec.events
               : undefined;
           if (arr) {
+            for (const rawEv of arr) {
+              const evRec = asRecord(rawEv);
+              const kind = asNonEmptyString(evRec?.kind ?? evRec?.type ?? evRec?.event) ?? "";
+              const evData = asRecord(evRec?.data) ?? evRec ?? {};
+              const sig = extractAccountSignalFromEvent(kind, evData, asNonEmptyString(evRec?.createdAt));
+              if (sig) accountSignal = sig;
+            }
             candidateItems.push(...arr);
             nextCursor = asNonEmptyString(rec?.nextCursor ?? rec?.next_cursor ?? rec?.cursor) ?? nextCursor;
           }
@@ -1083,6 +1283,7 @@ export class WeChatEnvoySidecarClient implements WeChatEnvoyClientLike {
           ...(nextCursor ? { nextCursor } : {}),
           ...(liveServerId ? { serverId: liveServerId } : {}),
           ...(ignoredStaleOrHistory > 0 ? { ignoredStaleOrHistory } : {}),
+          ...(accountSignal ? { accountSignal } : {}),
           mode: "v1_events",
         };
       }

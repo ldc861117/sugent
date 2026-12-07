@@ -341,3 +341,12 @@
    - 本地文件关联采用 Gemini Task 风格的 [`connected-folders.ts`](../../src/sugent/connected-folders.ts)（父目录白名单扫描 + 禁止桌面/下载/密钥目录）：仅对安全纯文档（`.md`/`.txt`/`.yaml`/`.json` 等）提供原子写前备份与 1 键 `undoConnectedFolderSnapshot` 无损回滚，Git 仓内源码/配置自动转交 Antigravity；当 `local-mac` 合盖休眠时自动进入 `pendingWakeWrites` 待唤醒队列并在下一次 `EdgeTentacleRunner` 心跳执行回执。
 2. **为什么采用 `60s` 单次 HMAC `ops_ticket` + 暗黑玻璃 Auth Gate 替换裸 `401` 纯文本**：
    - 复用 `/ops` 与 `gce-hub` 既有的 `OPS_NODE_TOKEN` 共享密钥（zero new secrets）：`/ops` 顶栏展示由 [`syncOpsBridgeTick`](../../src/app.ts) 实时推入的 `stewardVital` 摘要并经 `GET /api/ops/steward-sso` 签发 60 秒单次票据跳转 `#/steward` 交换 `HttpOnly; SameSite=Lax; Secure` 会话 Cookie；直接访问浏览器首页 `/` 返回暗黑玻璃 Auth Gate，而 `/amb/api/*` 严格维持 `401` 纯文本拦截。
+
+## 2026-12-07 · 微信小号（Envoy）防静默掉线四层闭环与 v4.0.0 版本锁死
+
+1. **为什么之前会出现 47 小时静默掉线与 `/ops` 假绿**：
+   - 复盘 `2026-12-05T02:21Z` 实盘事故：① [compose.wechat-envoy.yml](../../deploy/gce-hub/compose.wechat-envoy.yml) 使用 `:latest` 且挂着 Watchtower，半夜自动从 `3.8.0` 跨大版本升至 `4.0.0`；② [`WeChatEnvoySidecarClient`](../../src/sugent/wechat-envoy-sidecar.ts) 吞掉了 `account.updated` / `account.connection`（`serviceCode: -13`、`autoLoginSuppressed: true`）事件，只靠无事空轮询 `ok: true`；③ [`syncOpsBridgeTick`](../../src/app.ts) 将 `envoyConnected` 硬编码取自 `isConfigured()` 导致永远假绿；④ 主号 iLink 超过 24 小时未发消息被协议层扣留，形成单一通道告警死区。
+2. **四层止血与多端逃生闭环**：
+   - **锁版本保随动**：`compose.wechat-envoy.yml` 锁定 `:v4.0.0`（保留 `depends-on=sugent-gce-hub` 维持共享环回重建）；
+   - **状态机 + 有界免扫码自愈**：[`WeChatEnvoyPoller`](../../src/sugent/envoy-group-etiquette.ts) 追踪 `disabled/unknown/online/reconnecting/auth_required/unreachable`（持久化至 `atlas_kv_store`），普通断线最多 2 次有界免扫码恢复，遇 `-13`/`autoLoginSuppressed` 立即熔断零高频重试防风控；
+   - **四通道跨端强提醒 + 一键重登**：同时修正 `/ops` `envoyConnected`/`envoyState`、写入 [`SugentDecisionHub`](../../src/sugent/decision-hub.ts) `steward:wechat-envoy:login`、经 `edge/pulse` `hubAlerts` 触发 [`EdgeTentacleRunner`](../../src/sugent/edge-tentacle-hub.ts) `local-mac` 桌面通知（12h 冷却 + 离席免打扰），并在 `#/steward` 驾驶舱展示「免扫码重连 / 扫码重登（兼容 `v4.0.0` `/account-operations/{id}/qr`）/ 复制终端命令」。
